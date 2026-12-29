@@ -4,7 +4,11 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 ## BSON (`mongo.bson`)
 
-- [ ] **Extended JSON** (canonical and relaxed) for debugging and logs.
+- [ ] **Extended JSON** (canonical and relaxed) for debugging and logs. Low priority: it is NOT part
+      of the BSON standard (bsonspec.org never mentions it), but a separate MongoDB specification
+      (`mongodb/specifications`, `extended-json.md`) that the official drivers bundle (js-bson
+      `EJSON`, Go `bson/extjson_*`, bson-rust `extjson`). The server protocol never uses it.
+      Oracle behaviour for both modes was already captured from `pymongo.json_util`.
 - [ ] **Typed encoding.** A `@derive`-style way to turn a struct into a `Document` and back, like
       `@derive(std.Json)`. Needs a look at how `@derive` is authored.
 - [ ] **Duplicate keys.** The reader keeps them (round trip preserves them) and `Document.get_view`
