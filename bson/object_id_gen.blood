@@ -1,0 +1,79 @@
+/// ObjectId generation (BSON spec): 4-byte big-endian Unix seconds, 5 random bytes fixed for the
+/// life of the generator, and a 3-byte big-endian counter that starts at a random value.
+///
+/// Generation is a service so callers choose the source: `ObjectIds.Live` reads the clock and the
+/// system random source, `ObjectIds.Sequential` is deterministic for tests.
+namespace mongo.bson
+
+/// Assembles an ObjectId from its three parts. Pure: the layers below supply the parts.
+pub fn ObjectId.assemble(secs: u32, process: [u8], counter: u32) -> ObjectId {
+    let out: [u8; 12] = [0u8; 12]
+    out[0] = (secs >> 24u32).to_u8()
+    out[1] = (secs >> 16u32).to_u8()
+    out[2] = (secs >> 8u32).to_u8()
+    out[3] = secs.to_u8()
+    for i in 0..5u64 { out[4u64 + i] = process[i] }
+    out[9] = (counter >> 16u32).to_u8()
+    out[10] = (counter >> 8u32).to_u8()
+    out[11] = counter.to_u8()
+    ObjectId { bytes: out }
+}
+
+/// The Unix seconds stored in the first four bytes.
+pub fn ObjectId.timestamp(id: ObjectId) -> u32 {
+    (id.bytes[0].to_u32() << 24u32) | (id.bytes[1].to_u32() << 16u32) | (id.bytes[2].to_u32() << 8u32) | id.bytes[3].to_u32()
+}
+
+/// The 3-byte counter in the last three bytes.
+pub fn ObjectId.counter(id: ObjectId) -> u32 {
+    (id.bytes[9].to_u32() << 16u32) | (id.bytes[10].to_u32() << 8u32) | id.bytes[11].to_u32()
+}
+
+/// Source of fresh ObjectIds.
+pub service ObjectIds {
+    fn next() -> ObjectId;
+}
+
+/// Deterministic generator for tests: fixed seconds, process bytes `1..=5`, counter `0, 1, 2, ...`.
+pub layer ObjectIds.Sequential: ObjectIds {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn next() -> ObjectId {
+        let c = std.sync.Shared.with_mutex(n, { mut v =>
+            let cur = v
+            v = v + 1u64
+            cur
+        })
+        ObjectId.assemble(1_700_000_000u32, [1u8, 2u8, 3u8, 4u8, 5u8], (c & 0xff_ffffu64).to_u32())
+    }
+}
+
+/// Draws the 8 random bytes the live generator needs: 5 process bytes and 3 counter-seed bytes.
+priv fn gen_seed() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(8u64)?
+}
+
+priv fn gen_counter_seed(seed: [u8]) -> u64 {
+    (seed[5].to_u64() << 16u64) | (seed[6].to_u64() << 8u64) | seed[7].to_u64()
+}
+
+priv fn gen_counter(seed: [u8]) -> std.sync.Shared<std.sync.Mutex<u64>> {
+    std.sync.Shared.new_mutex<u64>(gen_counter_seed(seed))
+}
+
+/// Real generator: wall-clock seconds, 5 process-random bytes and a randomly seeded counter,
+/// all drawn once when the layer is built.
+pub layer ObjectIds.Live: ObjectIds needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let seed: Vec<u8> = gen_seed()?
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = gen_counter(seed)
+
+    fn next() -> ObjectId {
+        let c = std.sync.Shared.with_mutex(n, { mut v =>
+            let cur = v
+            v = (v + 1u64) & 0xff_ffffu64
+            cur
+        })
+        let secs = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
+        ObjectId.assemble(secs, seed.slice(0u64, 5u64), c.to_u32())
+    }
+}

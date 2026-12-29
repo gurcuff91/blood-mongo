@@ -1,0 +1,40 @@
+namespace mongo.bson
+
+test "assemble lays out the 12 bytes per the spec" {
+    let id = ObjectId.assemble(0x01020304u32, [9u8, 8u8, 7u8, 6u8, 5u8], 0x0a0b0cu32)
+    assert id.to_hex() == "0102030409080706050a0b0c"
+}
+
+test "timestamp and counter read back what assemble wrote" {
+    let id = ObjectId.assemble(1_700_000_000u32, [1u8, 2u8, 3u8, 4u8, 5u8], 0x123456u32)
+    assert id.timestamp() == 1_700_000_000u32
+    assert id.counter() == 0x123456u32
+}
+
+test "counter keeps only 24 bits" {
+    let id = ObjectId.assemble(0u32, [0u8, 0u8, 0u8, 0u8, 0u8], 0xff_ffffu32)
+    assert id.counter() == 0xff_ffffu32
+    assert id.bytes[9] == 0xffu8
+}
+
+test "sequential generator counts up from zero" {
+    provide { ObjectIds.Sequential } {
+        let a = ObjectIds.next()
+        let b = ObjectIds.next()
+        assert a.counter() == 0u32
+        assert b.counter() == 1u32
+        assert a != b
+        assert a.timestamp() == 1_700_000_000u32
+    }
+}
+
+test "live generator stamps current time and yields distinct ids" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, ObjectIds.Live } {
+        let a = ObjectIds.next()
+        let b = ObjectIds.next()
+        assert a != b
+        assert a.timestamp() == 0u32
+        assert (b.counter() + 0x1000000u32 - a.counter()) % 0x1000000u32 == 1u32
+        assert a.bytes[4] == b.bytes[4]
+    }
+}

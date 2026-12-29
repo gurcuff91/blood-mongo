@@ -1,6 +1,10 @@
 /// `mongo.bson`: pure-Blood BSON codec. No host access.
+///
+/// `ObjectIds.Live` only declares `needs { std.sys.Clock, std.sys.Random }`; the consumer's
+/// `main` provides the real services. Tests get `test_caps` to exercise it.
 Package {
     name: "mongo.bson"
     version: "0.1.0"
     caps: []
+    test_caps: [.Clock, .Random]
 }
