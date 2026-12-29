@@ -1,0 +1,103 @@
+/// UUID helpers over `Binary`.
+///
+/// Subtype `0x04` stores the 16 UUID bytes as they are. Subtype `0x03` is the legacy form, and
+/// drivers disagreed on its byte order, so reading or writing it needs a [[UuidLayout]].
+namespace mongo.bson
+
+/// Byte order used by a legacy (subtype `0x03`) UUID.
+@derive(Copy, Eq, Show)
+pub enum UuidLayout {
+    /// Bytes as they are. What the Python and Go drivers wrote.
+    Plain,
+    /// First eight bytes reversed, last eight bytes reversed. The legacy Java driver.
+    Java,
+    /// First three fields little-endian. The legacy C# driver.
+    CSharp,
+}
+
+pub const BINARY_SUBTYPE_GENERIC: u8 = 0x00u8;
+pub const BINARY_SUBTYPE_UUID_LEGACY: u8 = 0x03u8;
+pub const BINARY_SUBTYPE_UUID: u8 = 0x04u8;
+
+/// Why a `Binary` is not a UUID.
+@derive(Copy, Eq, Show)
+pub enum UuidError {
+    /// The subtype is neither `0x03` nor `0x04`.
+    WrongSubtype,
+    /// The payload is not exactly 16 bytes.
+    WrongLength,
+    /// `0x04` stores no layout, so asking for one is a mistake.
+    LayoutOnStandard,
+    /// `0x03` cannot be read without knowing the layout.
+    LayoutRequired,
+}
+
+/// Reorders 16 bytes between a layout and the plain order. Every layout is its own inverse.
+priv fn reorder(b: [u8], layout: UuidLayout) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in b { out.push(x) }
+    if layout == UuidLayout.Java {
+        for i in 0..8u64 {
+            out[i] = b[7u64 - i]
+            out[8u64 + i] = b[15u64 - i]
+        }
+    }
+    if layout == UuidLayout.CSharp {
+        out[0] = b[3]
+        out[1] = b[2]
+        out[2] = b[1]
+        out[3] = b[0]
+        out[4] = b[5]
+        out[5] = b[4]
+        out[6] = b[7]
+        out[7] = b[6]
+    }
+    out
+}
+
+/// A standard (`0x04`) UUID from its 16 bytes.
+pub fn Binary.from_uuid(bytes: [u8]) -> Binary fails { UuidError } {
+    if bytes.len() != 16u64 { fail UuidError.WrongLength }
+    Binary { subtype: BINARY_SUBTYPE_UUID, data: bytes.to_vec() }
+}
+
+/// A legacy (`0x03`) UUID from its 16 plain bytes, stored in `layout` order.
+pub fn Binary.from_uuid_legacy(bytes: [u8], layout: UuidLayout) -> Binary fails { UuidError } {
+    if bytes.len() != 16u64 { fail UuidError.WrongLength }
+    Binary { subtype: BINARY_SUBTYPE_UUID_LEGACY, data: reorder(bytes, layout) }
+}
+
+/// The 16 plain UUID bytes. A `0x03` value needs `layout`; a `0x04` value must not pass one.
+pub fn Binary.uuid_bytes(b: Binary, layout: Option<UuidLayout>) -> Vec<u8> fails { UuidError } {
+    if b.data.len() != 16u64 { fail UuidError.WrongLength }
+    if b.subtype == BINARY_SUBTYPE_UUID {
+        if layout is .Some(_) { fail UuidError.LayoutOnStandard }
+        return b.data.clone()
+    }
+    if b.subtype == BINARY_SUBTYPE_UUID_LEGACY {
+        if layout is .Some(l) { return reorder(b.data, l) }
+        fail UuidError.LayoutRequired
+    }
+    fail UuidError.WrongSubtype
+}
+
+/// The canonical `8-4-4-4-12` lowercase text of 16 plain bytes.
+pub fn uuid_to_string(bytes: [u8]) -> str fails { UuidError } {
+    if bytes.len() != 16u64 { fail UuidError.WrongLength }
+    let h = std.enc.hex_str(bytes)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Parses the canonical text (case-insensitive, hyphens required) into 16 plain bytes.
+pub fn uuid_parse(s: str) -> Vec<u8> fails { UuidError } {
+    if s.len() != 36u64 { fail UuidError.WrongLength }
+    if s[8..9] != "-" || s[13..14] != "-" || s[18..19] != "-" || s[23..24] != "-" {
+        fail UuidError.WrongLength
+    }
+    let hex = "${s[0..8]}${s[9..13]}${s[14..18]}${s[19..23]}${s[24..36]}"
+    let raw = try std.enc.hex_decode_vec(hex)
+    match raw {
+        .Ok(b) => b,
+        .Err(_) => fail UuidError.WrongLength,
+    }
+}

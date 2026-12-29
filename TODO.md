@@ -4,7 +4,6 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 ## BSON (`mongo.bson`)
 
-- [ ] **UUID binary subtypes** (0x03 legacy, 0x04 standard): helpers over `Binary`.
 - [ ] **Extended JSON** (canonical and relaxed) for debugging and logs.
 - [ ] **Typed encoding.** A `@derive`-style way to turn a struct into a `Document` and back, like
       `@derive(std.Json)`. Needs a look at how `@derive` is authored.

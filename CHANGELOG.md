@@ -28,3 +28,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BsonError.KeyHasNul` is now `NulInCString` because regex parts are cstrings too.
 - Property tests over random documents (round trip, size prefix, array keys) and random or
   corrupted bytes (no crash, truncation, trailing bytes, wrong sizes), drawn from `std.Tape`.
+- UUID helpers over `Binary`: standard (`0x04`) and legacy (`0x03`, with `Plain`, `Java` and `CSharp`
+  layouts), plus canonical text conversion.

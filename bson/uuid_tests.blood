@@ -1,0 +1,86 @@
+namespace mongo.bson
+
+// Vectors from pymongo for 12345678-1234-5678-9abc-def012345678.
+priv fn plain() -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec("12345678123456789abcdef012345678")? }
+
+test "uuid: standard subtype 4 keeps the bytes as they are" {
+    let b = Binary.from_uuid(plain()?)?
+    assert b.subtype == 4u8
+    assert std.enc.hex_str(b.data) == "12345678123456789abcdef012345678"
+    assert std.enc.hex_str(b.uuid_bytes(.None)?) == "12345678123456789abcdef012345678"
+}
+
+test "uuid: legacy plain layout" {
+    let b = Binary.from_uuid_legacy(plain()?, UuidLayout.Plain)?
+    assert b.subtype == 3u8
+    assert std.enc.hex_str(b.data) == "12345678123456789abcdef012345678"
+}
+
+test "uuid: legacy java layout reverses each half" {
+    let b = Binary.from_uuid_legacy(plain()?, UuidLayout.Java)?
+    assert std.enc.hex_str(b.data) == "785634127856341278563412f0debc9a"
+}
+
+test "uuid: legacy csharp layout swaps the first three fields" {
+    let b = Binary.from_uuid_legacy(plain()?, UuidLayout.CSharp)?
+    assert std.enc.hex_str(b.data) == "78563412341278569abcdef012345678"
+}
+
+test "uuid: every layout reads back to the plain bytes" {
+    for l in [UuidLayout.Plain, UuidLayout.Java, UuidLayout.CSharp] {
+        let b = Binary.from_uuid_legacy(plain()?, l)?
+        assert std.enc.hex_str(b.uuid_bytes(.Some(l))?) == "12345678123456789abcdef012345678"
+    }
+}
+
+test "uuid: a standard uuid inside a document survives a round trip" {
+    let d = Document.new().with("u", Value.Binary(Binary.from_uuid(plain()?)?))
+    // Bytes produced by pymongo for the same value.
+    assert std.enc.hex_str(d.to_bytes()?) == "1d000000057500100000000412345678123456789abcdef01234567800"
+}
+
+test "uuid: wrong inputs are refused" {
+    let short: Vec<u8> = [1u8, 2u8]
+    assert (try Binary.from_uuid(short)) is .Err(e) && e == UuidError.WrongLength
+    let generic = Binary { subtype: 0u8, data: plain()? }
+    assert (try generic.uuid_bytes(.None)) is .Err(e) && e == UuidError.WrongSubtype
+    let std_uuid = Binary.from_uuid(plain()?)?
+    assert (try std_uuid.uuid_bytes(.Some(UuidLayout.Java))) is .Err(e) && e == UuidError.LayoutOnStandard
+    let legacy = Binary.from_uuid_legacy(plain()?, UuidLayout.Plain)?
+    assert (try legacy.uuid_bytes(.None)) is .Err(e) && e == UuidError.LayoutRequired
+    let truncated = Binary { subtype: 4u8, data: short }
+    assert (try truncated.uuid_bytes(.None)) is .Err(e) && e == UuidError.WrongLength
+}
+
+test "uuid: canonical text" {
+    assert uuid_to_string(plain()?)? == "12345678-1234-5678-9abc-def012345678"
+    assert std.enc.hex_str(uuid_parse("12345678-1234-5678-9abc-def012345678")?) == "12345678123456789abcdef012345678"
+    assert std.enc.hex_str(uuid_parse("ABCDEF01-2345-6789-ABCD-EF0123456789")?) == "abcdef0123456789abcdef0123456789"
+}
+
+test "uuid: malformed text is refused" {
+    assert (try uuid_parse("12345678123456781234567812345678")) is .Err(_)
+    assert (try uuid_parse("1234567-81234-5678-9abc-def012345678")) is .Err(_)
+    assert (try uuid_parse("zzzzzzzz-1234-5678-9abc-def012345678")) is .Err(_)
+    assert (try uuid_parse("")) is .Err(_)
+    // Right length, right digits, but a hyphen is missing or misplaced.
+    assert (try uuid_parse("12345678-1234-5678-9abcdef01234-5678")) is .Err(_)
+    assert (try uuid_parse("123456781-234-5678-9abc-def012345678")) is .Err(_)
+    assert (try uuid_parse("12345678-12345678-9abc-def012345678-")) is .Err(_)
+    assert (try uuid_parse("12345678 1234 5678 9abc def012345678")) is .Err(_)
+}
+
+test "uuid: property, legacy layouts round trip any 16 bytes" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(16u64)
+    if raw.len() == 16u64 {
+        for l in [UuidLayout.Plain, UuidLayout.Java, UuidLayout.CSharp] {
+            let b = Binary.from_uuid_legacy(raw, l)?
+            assert b.uuid_bytes(.Some(l))? == raw
+        }
+    }
+}
+
+test "uuid: property, text round trips any 16 bytes" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(16u64)
+    if raw.len() == 16u64 { assert uuid_parse(uuid_to_string(raw)?)? == raw }
+}
