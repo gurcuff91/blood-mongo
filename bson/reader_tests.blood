@@ -127,8 +127,8 @@ test "bytes after the document are rejected" {
 }
 
 test "unknown element tag" {
-    expect_err("090000001361000000", BsonError.UnknownTag { tag: 0x13u8 })?
-    expect_err("08000000ff610000", BsonError.UnknownTag { tag: 0xffu8 })?
+    expect_err("0800000014610000", BsonError.UnknownTag { tag: 0x14u8 })?
+    expect_err("0800000080610000", BsonError.UnknownTag { tag: 0x80u8 })?
 }
 
 // The vectors below were built with a script that computes every outer size correctly, so each
@@ -283,4 +283,95 @@ test "round trip of an empty string, empty binary and empty array" {
 
 test "round trip keeps duplicate keys" {
     roundtrip(Document.new().with("x", Value.Int32(1)).with("x", Value.Int32(2)))?
+}
+
+// ---- The remaining BSON types (bytes from pymongo, or hand-built and decoded by pymongo) ----
+
+test "decode: regex" {
+    let d = decode_hex("100000000b720061622b6300696d0000")?
+    assert d == Document.new().with("r", Value.Regex(Regex { pattern: "ab+c", options: "im" }))
+    let e = decode_hex("0a0000000b7200000000")?
+    assert e == Document.new().with("r", Value.Regex(Regex { pattern: "", options: "" }))
+}
+
+test "decode: javascript" {
+    assert decode_hex("100000000d6300040000006628290000")? == Document.new().with("c", Value.JavaScript("f()"))
+    assert decode_hex("190000000d63000d00000066756e6374696f6e28297b7d0000")? == Document.new().with("c", Value.JavaScript("function(){}"))
+}
+
+test "decode: javascript with scope" {
+    let scope = Document.new().with("x", Value.Int32(1))
+    let want = Document.new().with("c", Value.JavaScriptWithScope(CodeWithScope { code: "x+y", scope }))
+    assert decode_hex("200000000f63001800000004000000782b79000c000000107800010000000000")? == want
+}
+
+test "decode: min key and max key" {
+    assert decode_hex("08000000ff6b0000")? == Document.new().with("k", Value.MinKey)
+    assert decode_hex("080000007f6b0000")? == Document.new().with("k", Value.MaxKey)
+}
+
+test "decode: decimal128 keeps its sixteen bytes" {
+    let one_and_a_half = decode_hex("180000001364000f000000000000000000000000003e3000")?
+    if one_and_a_half.get_view("d") is .Some(v) {
+        match v {
+            .Decimal128(x) => {
+                assert x.bytes[0] == 0x0fu8
+                assert x.bytes[14] == 0x3eu8
+                assert x.bytes[15] == 0x30u8
+            }
+            _ => { assert false }
+        }
+    } else { assert false }
+}
+
+test "decode: deprecated types: undefined, symbol, dbpointer" {
+    assert decode_hex("0800000006750000")? == Document.new().with("u", Value.Undefined)
+    assert decode_hex("100000000e73000400000073796d0000")? == Document.new().with("s", Value.Symbol("sym"))
+    let id = ObjectId.parse("507f1f77bcf86cd799439011")?
+    let want = Document.new().with("p", Value.DbPointer(DbPointer { collection: "coll", id }))
+    assert decode_hex("1d0000000c700005000000636f6c6c00507f1f77bcf86cd79943901100")? == want
+}
+
+test "decode: malformed decimal128" {
+    expect_err("10000000136400000000000000000000", BsonError.Truncated)?
+}
+
+test "decode: malformed regex" {
+    expect_err("0b0000000b720061620069", BsonError.MissingNul)?
+    expect_err("0c0000000b7200c328000000", BsonError.BadUtf8)?
+}
+
+test "decode: malformed javascript" {
+    expect_err("0c0000000d63000000000000", BsonError.BadLength)?
+}
+
+test "decode: malformed dbpointer" {
+    // The ObjectId is cut short inside an otherwise well-sized document.
+    expect_err("130000000c7000020000006300507f1f77bc00", BsonError.Truncated)?
+    expect_err("1a0000000c7000e70300006300507f1f77bcf86cd79943901100", BsonError.BadLength)?
+}
+
+test "decode: malformed javascript with scope" {
+    // total larger than the parts, total smaller than the parts, below the minimum, scope overrun.
+    expect_err("200000000f63001b00000004000000782b79000c000000107800010000000000", BsonError.BadLength)?
+    expect_err("200000000f63001600000004000000782b79000c000000107800010000000000", BsonError.BadLength)?
+    expect_err("100000000f6300050000000000000000", BsonError.BadLength)?
+    expect_err("190000000f63001100000004000000782b79007f0000000000", BsonError.BadLength)?
+}
+
+test "decode: scope document counts toward max_depth" {
+    let bytes = unhex("200000000f63001800000004000000782b79000c000000107800010000000000")?
+    // The root is depth 1 and the scope is depth 2.
+    let r = try Document.decode(bytes, Limits { max_depth: 1, max_bytes: 1_000_000 })
+    assert r is .Err(e) && e == BsonError.TooDeep
+    assert Document.decode(bytes, Limits { max_depth: 2, max_bytes: 1_000_000 })?.len() == 1u64
+}
+
+test "decode: javascript with scope at its exact minimum of fourteen bytes" {
+    // Empty code string (5 bytes) plus empty scope (5 bytes) plus the 4-byte total.
+    let d = decode_hex("160000000f63000e0000000100000000050000000000")?
+    let want = Document.new().with("c", Value.JavaScriptWithScope(CodeWithScope { code: "", scope: Document.new() }))
+    assert d == want
+    // One byte less than the minimum is refused, even though the parts still parse.
+    expect_err("160000000f63000d0000000100000000050000000000", BsonError.BadLength)?
 }

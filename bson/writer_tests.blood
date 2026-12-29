@@ -97,7 +97,7 @@ test "multibyte utf8 length counts bytes, not characters" {
 test "a key with a NUL byte is rejected" {
     let d = Document.new().with("a\0b", Value.Null)
     let r = try d.to_bytes()
-    assert r is .Err(e) && e == BsonError.KeyHasNul
+    assert r is .Err(e) && e == BsonError.NulInCString
 }
 
 test "nesting beyond max_depth is rejected" {
@@ -116,4 +116,92 @@ test "output beyond max_bytes is rejected" {
     let tiny = Limits { max_depth: 10, max_bytes: 8 }
     let r = try d.encode(tiny)
     assert r is .Err(e) && e == BsonError.TooLarge
+}
+
+// ---- The remaining BSON types ----
+
+test "encode: regex writes pattern and options as cstrings" {
+    let d = Document.new().with("r", Value.Regex(Regex { pattern: "ab+c", options: "im" }))
+    assert hex(d.to_bytes()?) == "100000000b720061622b6300696d0000"
+}
+
+test "encode: regex options are written sorted" {
+    // pymongo also emits "imsx" for the unsorted input "xsmi".
+    let d = Document.new().with("r", Value.Regex(Regex { pattern: "x", options: "xsmi" }))
+    assert hex(d.to_bytes()?) == "0f0000000b72007800696d73780000"
+}
+
+test "encode: empty regex" {
+    let d = Document.new().with("r", Value.Regex(Regex { pattern: "", options: "" }))
+    assert hex(d.to_bytes()?) == "0a0000000b7200000000"
+}
+
+test "encode: regex pattern with a NUL is rejected" {
+    let d = Document.new().with("r", Value.Regex(Regex { pattern: "a\0b", options: "" }))
+    let r = try d.to_bytes()
+    assert r is .Err(e) && e == BsonError.NulInCString
+}
+
+test "encode: javascript" {
+    let d = Document.new().with("c", Value.JavaScript("function(){}"))
+    assert hex(d.to_bytes()?) == "190000000d63000d00000066756e6374696f6e28297b7d0000"
+}
+
+test "encode: javascript with scope" {
+    let scope = Document.new().with("x", Value.Int32(1))
+    let d = Document.new().with("c", Value.JavaScriptWithScope(CodeWithScope { code: "x+y", scope }))
+    assert hex(d.to_bytes()?) == "200000000f63001800000004000000782b79000c000000107800010000000000"
+}
+
+test "encode: min key and max key" {
+    assert hex(Document.new().with("k", Value.MinKey).to_bytes()?) == "08000000ff6b0000"
+    assert hex(Document.new().with("k", Value.MaxKey).to_bytes()?) == "080000007f6b0000"
+}
+
+test "encode: decimal128 writes its sixteen bytes unchanged" {
+    let raw = std.enc.hex_decode_vec("0f000000000000000000000000003e30")?
+    let mut_bytes: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { mut_bytes[i] = raw[i] }
+    let d = Document.new().with("d", Value.Decimal128(Decimal128 { bytes: mut_bytes }))
+    assert hex(d.to_bytes()?) == "180000001364000f000000000000000000000000003e3000"
+}
+
+test "encode: deprecated types" {
+    assert hex(Document.new().with("u", Value.Undefined).to_bytes()?) == "0800000006750000"
+    assert hex(Document.new().with("s", Value.Symbol("sym")).to_bytes()?) == "100000000e73000400000073796d0000"
+    let id = ObjectId.parse("507f1f77bcf86cd799439011")?
+    let p = Document.new().with("p", Value.DbPointer(DbPointer { collection: "coll", id }))
+    assert hex(p.to_bytes()?) == "1d0000000c700005000000636f6c6c00507f1f77bcf86cd79943901100"
+}
+
+test "encode: scope document counts toward max_depth when writing" {
+    let scope = Document.new().with("x", Value.Int32(1))
+    let d = Document.new().with("c", Value.JavaScriptWithScope(CodeWithScope { code: "x", scope }))
+    // The root is depth 1 and the scope is depth 2.
+    let r = try d.encode(Limits { max_depth: 1, max_bytes: 1_000_000 })
+    assert r is .Err(e) && e == BsonError.TooDeep
+    assert d.encode(Limits { max_depth: 2, max_bytes: 1_000_000 })?.len() > 0u64
+}
+
+
+test "encode: timestamp writes the increment first, then the time" {
+    // pymongo Timestamp(time=1, inc=2); our u64 is time in the high half, increment in the low.
+    let d = Document.new().with("t", Value.Timestamp(0x0000000100000002u64))
+    assert hex(d.to_bytes()?) == "10000000117400020000000100000000"
+    assert hex(Document.new().with("t", Value.Timestamp(0u64)).to_bytes()?) == "10000000117400000000000000000000"
+    assert hex(Document.new().with("t", Value.Timestamp(0xffffffffffffffffu64)).to_bytes()?) == "10000000117400ffffffffffffffff00"
+}
+
+test "encode: double special values and extremes" {
+    priv_check(0x7ff8000000000000u64, "10000000016100000000000000f87f00")?
+    priv_check(0x7ff0000000000000u64, "10000000016100000000000000f07f00")?
+    priv_check(0xfff0000000000000u64, "10000000016100000000000000f0ff00")?
+    priv_check(0x8000000000000000u64, "10000000016100000000000000008000")?
+    priv_check(0x0000000000000001u64, "10000000016100010000000000000000")?
+    priv_check(0x7fefffffffffffffu64, "10000000016100ffffffffffffef7f00")?
+}
+
+priv fn priv_check(bits: u64, want: str) fails { BsonError } {
+    let d = Document.new().with("a", Value.Double(std.f64.from_bits(bits)))
+    assert hex(d.to_bytes()?) == want
 }

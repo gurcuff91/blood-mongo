@@ -1,0 +1,208 @@
+/// Property tests: random documents and random bytes, drawn from `std.Tape` so failures shrink.
+namespace mongo.bson
+
+/// A key without NUL: printable ASCII is always valid.
+priv fn gen_key(mut t: std.Tape) -> str {
+    t.ascii(6u64)
+}
+
+priv fn gen_scalar(mut t: std.Tape) -> Value {
+    let pick = t.pick(17u64)
+    if pick == 0u64 { return Value.Null }
+    if pick == 1u64 { return Value.Bool(t.pick(2u64) == 1u64) }
+    if pick == 2u64 { return Value.Int32(t.int_span(-2_000_000_000i64, 2_000_000_000i64).to_i32()) }
+    if pick == 3u64 { return Value.Int64(t.int_span(-9_000_000_000_000i64, 9_000_000_000_000i64)) }
+    if pick == 4u64 { return Value.Double(std.f64.from_bits(t.pick_any())) }
+    if pick == 5u64 { return Value.String(t.utf8(8u64)) }
+    if pick == 6u64 { return Value.DateTime(t.int_span(-9_000_000_000_000i64, 9_000_000_000_000i64)) }
+    if pick == 7u64 { return Value.Timestamp(t.pick_any()) }
+    if pick == 8u64 {
+        let raw = t.bytes(12u64)
+        let out: [u8; 12] = [0u8; 12]
+        for i in 0..raw.len() { if i < 12u64 { out[i] = raw[i] } }
+        return Value.ObjectId(ObjectId { bytes: out })
+    }
+    if pick == 9u64 { return Value.Binary(Binary { subtype: t.pick(256u64).to_u8(), data: t.bytes(8u64) }) }
+    if pick == 10u64 {
+        let raw = t.bytes(16u64)
+        let out: [u8; 16] = [0u8; 16]
+        for i in 0..raw.len() { if i < 16u64 { out[i] = raw[i] } }
+        return Value.Decimal128(Decimal128 { bytes: out })
+    }
+    if pick == 11u64 { return Value.Regex(Regex { pattern: t.ascii(5u64), options: "imsx" }) }
+    if pick == 12u64 { return Value.JavaScript(t.utf8(6u64)) }
+    if pick == 13u64 { return Value.Symbol(t.ascii(6u64)) }
+    if pick == 14u64 { return Value.Undefined }
+    if pick == 15u64 { return Value.MinKey }
+    Value.MaxKey
+}
+
+priv fn gen_value(mut t: std.Tape, depth: u64) -> Value {
+    if depth >= 4u64 { return gen_scalar(mut t) }
+    let pick = t.pick(5u64)
+    if pick == 0u64 { return Value.Document(gen_document(mut t, depth + 1u64)) }
+    if pick == 1u64 {
+        let items: Vec<Value> = []
+        let n = t.pick(4u64)
+        for _ in 0..n { items.push(gen_value(mut t, depth + 1u64)) }
+        return Value.Array(items)
+    }
+    if pick == 2u64 {
+        let scope = gen_document(mut t, depth + 1u64)
+        return Value.JavaScriptWithScope(CodeWithScope { code: t.utf8(5u64), scope })
+    }
+    gen_scalar(mut t)
+}
+
+priv fn gen_document(mut t: std.Tape, depth: u64) -> Document {
+    let d = Document.new()
+    let n = t.pick(5u64)
+    for _ in 0..n {
+        d = d.with(gen_key(mut t), gen_value(mut t, depth))
+    }
+    d
+}
+
+/// Two documents are equal unless a value is a NaN, which is never equal to itself. The writer
+/// and reader keep every bit, so the byte forms must match exactly.
+test "property: encode then decode returns the same bytes" (seed: u64, mut t: std.Tape) {
+    let d = gen_document(mut t, 1u64)
+    let bytes = d.to_bytes()?
+    let back = Document.from_bytes(bytes)?
+    let again = back.to_bytes()?
+    assert bytes == again
+}
+
+test "property: decoded documents equal the original when no NaN is present" (seed: u64, mut t: std.Tape) {
+    let d = gen_document(mut t, 1u64)
+    let bytes = d.to_bytes()?
+    let back = Document.from_bytes(bytes)?
+    if !has_nan(d) { assert back == d }
+}
+
+priv fn has_nan(d: Document) -> bool {
+    for f in d.fields { if value_has_nan(f.1) { return true } }
+    false
+}
+
+priv fn value_has_nan(v: Value) -> bool {
+    match v {
+        .Double(x) => { x != x }
+        .Document(inner) => { has_nan(inner) }
+        .Array(items) => {
+            for i in items { if value_has_nan(i) { return true } }
+            false
+        }
+        .JavaScriptWithScope(cs) => { has_nan(cs.scope) }
+        _ => { false }
+    }
+}
+
+test "property: the encoded size matches the length prefix" (seed: u64, mut t: std.Tape) {
+    let d = gen_document(mut t, 1u64)
+    let bytes = d.to_bytes()?
+    let declared = std.bytes.load_u32_le(bytes, 0u64).to_u64()
+    assert declared == bytes.len()
+    assert bytes[bytes.len() - 1u64] == 0u8
+}
+
+test "property: arbitrary bytes never crash the decoder" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(64u64)
+    let r = try Document.from_bytes(raw)
+    // Either outcome is fine; reaching this line means it neither trapped nor looped.
+    assert r is .Ok(_) || r is .Err(_)
+}
+
+test "property: flipping one byte of a valid document never crashes the decoder" (seed: u64, mut t: std.Tape) {
+    let d = gen_document(mut t, 1u64)
+    let bytes = d.to_bytes()?
+    if bytes.len() > 0u64 {
+        let at = t.pick(bytes.len())
+        let flip = t.pick(255u64).to_u8() + 1u8
+        bytes[at] = bytes[at] ^ flip
+        let r = try Document.from_bytes(bytes)
+        assert r is .Ok(_) || r is .Err(_)
+    }
+}
+
+test "property: every strict prefix of a valid document is rejected" (seed: u64, mut t: std.Tape) {
+    let d = gen_document(mut t, 1u64)
+    let bytes = d.to_bytes()?
+    let cut = t.pick(bytes.len())
+    let r = try Document.from_bytes(bytes.slice(0u64, cut))
+    assert r is .Err(_)
+}
+
+test "property: appending any byte to a valid document is rejected" (seed: u64, mut t: std.Tape) {
+    let d = gen_document(mut t, 1u64)
+    let bytes = d.to_bytes()?
+    bytes.push(t.pick(256u64).to_u8())
+    let r = try Document.from_bytes(bytes)
+    assert r is .Err(e) && e == BsonError.TrailingBytes
+}
+
+test "property: a boolean byte above one is rejected" (seed: u64, mut t: std.Tape) {
+    let bad = 2u8 + t.pick(254u64).to_u8()
+    let raw: Vec<u8> = [9u8, 0u8, 0u8, 0u8, 8u8, 97u8, 0u8, bad, 0u8]
+    let r = try Document.from_bytes(raw)
+    assert r is .Err(e) && e == BsonError.BadBool
+}
+
+test "property: declaring a larger size than the bytes present is rejected" (seed: u64, mut t: std.Tape) {
+    let d = gen_document(mut t, 1u64)
+    let bytes = d.to_bytes()?
+    let extra = 1u32 + t.pick(1000u64).to_u32()
+    let declared = std.bytes.load_u32_le(bytes, 0u64) + extra
+    bytes.put_u32_le(0u64, declared)
+    let r = try Document.from_bytes(bytes)
+    assert r is .Err(_)
+}
+
+test "property: declaring a smaller size than the bytes present is rejected" (seed: u64, mut t: std.Tape) {
+    let d = gen_document(mut t, 1u64)
+    let bytes = d.to_bytes()?
+    let declared = std.bytes.load_u32_le(bytes, 0u64)
+    if declared > 5u32 {
+        let less = 1u32 + t.pick((declared - 5u32).to_u64()).to_u32()
+        bytes.put_u32_le(0u64, declared - less)
+        let r = try Document.from_bytes(bytes)
+        assert r is .Err(_)
+    }
+}
+
+/// The keys inside an array body, read straight off the wire.
+priv fn array_keys(bytes: [u8]) -> Vec<str> fails { BsonError } {
+    // Root document holding one array under "a": skip size(4) tag(1) "a\0"(2) = 7, then the array.
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(7u64) ?? fail BsonError.Truncated
+    let _size = r.i32_le() ?? fail BsonError.Truncated
+    let keys: Vec<str> = []
+    loop () {
+        let tag = r.u8() ?? fail BsonError.Truncated
+        if tag == 0u8 { break }
+        let name: Vec<u8> = []
+        loop () {
+            let b = r.u8() ?? fail BsonError.Truncated
+            if b == 0u8 { break }
+            name.push(b)
+            continue()
+        }
+        keys.push(std.text.from_utf8(name) ?? fail BsonError.BadUtf8)
+        // Every element in this test is a null, which has no payload.
+        continue()
+    }
+    keys
+}
+
+test "property: array elements are keyed by their decimal index" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(25u64)
+    let items: Vec<Value> = []
+    for _ in 0..n { items.push(Value.Null) }
+    let d = Document.new().with("a", Value.Array(items))
+    let keys = array_keys(d.to_bytes()?)?
+    assert keys.len() == n
+    for i in 0..n {
+        let want = "$i"
+        assert keys[i] == want
+    }
+}

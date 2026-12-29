@@ -21,10 +21,17 @@ pub fn Document.to_bytes(d: Document) -> Vec<u8> fails { BsonError } {
 priv fn write_cstring(mut out: std.bytes.Bytes, s: str) fails { BsonError } {
     let raw = std.bytes.of_str(s)
     for b in raw {
-        if b == 0u8 { fail BsonError.KeyHasNul }
+        if b == 0u8 { fail BsonError.NulInCString }
     }
     out.push_bytes(raw)
     out.push_byte(0u8)
+}
+
+/// Regex options are stored sorted, as the specification asks.
+priv fn sorted_options(opts: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(opts)
+    raw.sort()
+    raw
 }
 
 priv fn write_string(mut out: std.bytes.Bytes, s: str) {
@@ -125,6 +132,60 @@ priv fn write_element(mut out: std.bytes.Bytes, key: str, v: Value, depth: u64, 
             out.push_byte(TAG_INT64)
             write_cstring(mut out, key)?
             out.push_u64_le(n.to_u64())
+        }
+        .Decimal128(d) => {
+            out.push_byte(TAG_DECIMAL128)
+            write_cstring(mut out, key)?
+            out.push_bytes(d.bytes)
+        }
+        .Regex(re) => {
+            out.push_byte(TAG_REGEX)
+            write_cstring(mut out, key)?
+            write_cstring(mut out, re.pattern)?
+            let opts = sorted_options(re.options)
+            for b in opts {
+                if b == 0u8 { fail BsonError.NulInCString }
+            }
+            out.push_bytes(opts)
+            out.push_byte(0u8)
+        }
+        .JavaScript(code) => {
+            out.push_byte(TAG_JAVASCRIPT)
+            write_cstring(mut out, key)?
+            write_string(mut out, code)
+        }
+        .JavaScriptWithScope(cs) => {
+            out.push_byte(TAG_JAVASCRIPT_SCOPE)
+            write_cstring(mut out, key)?
+            // int32 total, string code, document scope. The total counts its own four bytes.
+            let start = out.len()
+            out.push_u32_le(0u32)
+            write_string(mut out, cs.code)
+            write_document(mut out, cs.scope, depth + 1u64, limits)?
+            out.put_u32_le(start, (out.len() - start).to_u32())
+        }
+        .Symbol(sym) => {
+            out.push_byte(TAG_SYMBOL)
+            write_cstring(mut out, key)?
+            write_string(mut out, sym)
+        }
+        .Undefined => {
+            out.push_byte(TAG_UNDEFINED)
+            write_cstring(mut out, key)?
+        }
+        .DbPointer(p) => {
+            out.push_byte(TAG_DB_POINTER)
+            write_cstring(mut out, key)?
+            write_string(mut out, p.collection)
+            out.push_bytes(p.id.bytes)
+        }
+        .MinKey => {
+            out.push_byte(TAG_MIN_KEY)
+            write_cstring(mut out, key)?
+        }
+        .MaxKey => {
+            out.push_byte(TAG_MAX_KEY)
+            write_cstring(mut out, key)?
         }
     }
 }

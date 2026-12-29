@@ -23,3 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prefix is checked against the bytes left before allocating, nesting and total size are capped, and
   trailing bytes are rejected. Tested with pymongo-generated vectors, hostile inputs, and writer
   round trips.
+- All 21 BSON element types: `Decimal128` (kept as its 16 wire bytes), `Regex` (options written
+  sorted), `JavaScript`, `JavaScriptWithScope`, `Symbol`, `Undefined`, `DbPointer`, `MinKey`, `MaxKey`.
+  `BsonError.KeyHasNul` is now `NulInCString` because regex parts are cstrings too.
+- Property tests over random documents (round trip, size prefix, array keys) and random or
+  corrupted bytes (no crash, truncation, trailing bytes, wrong sizes), drawn from `std.Tape`.

@@ -23,7 +23,6 @@ pub fn Document.from_bytes(bytes: [u8]) -> Document fails { BsonError } {
 priv fn read_cstring(mut r: std.bytes.Reader) -> str fails { BsonError } {
     let rest = r.view_of()
     let start = r.pos()
-    let i = start
     let end: u64 = loop (i: u64 = start) {
         if i >= rest.len() { break rest.len() + 1u64 }
         if rest[i] == 0u8 { break i }
@@ -61,7 +60,7 @@ priv fn read_string(mut r: std.bytes.Reader) -> str fails { BsonError } {
 
 /// Reads a document or an array body. `total` is the declared size, which includes the length
 /// prefix itself and the closing NUL, so it can never be less than 5.
-priv fn read_fields(mut r: std.bytes.Reader, depth: u64, limits: Limits, is_array: bool) -> Vec<(str, Value)> fails { BsonError } {
+priv fn read_fields(mut r: std.bytes.Reader, depth: u64, limits: Limits) -> Vec<(str, Value)> fails { BsonError } {
     if depth > limits.max_depth { fail BsonError.TooDeep }
     let start = r.pos()
     let total = r.i32_le() ?? fail BsonError.Truncated
@@ -87,7 +86,7 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u64, limits: Limits, is_arra
 }
 
 priv fn read_document(mut r: std.bytes.Reader, depth: u64, limits: Limits) -> Document fails { BsonError } {
-    Document { fields: read_fields(mut r, depth, limits, false)? }
+    Document { fields: read_fields(mut r, depth, limits)? }
 }
 
 priv fn read_value(mut r: std.bytes.Reader, tag: u8, depth: u64, limits: Limits) -> Value fails { BsonError } {
@@ -98,7 +97,7 @@ priv fn read_value(mut r: std.bytes.Reader, tag: u8, depth: u64, limits: Limits)
     if tag == TAG_STRING { return Value.String(read_string(mut r)?) }
     if tag == TAG_DOCUMENT { return Value.Document(read_document(mut r, depth + 1u64, limits)?) }
     if tag == TAG_ARRAY {
-        let fields = read_fields(mut r, depth + 1u64, limits, true)?
+        let fields = read_fields(mut r, depth + 1u64, limits)?
         let items: Vec<Value> = []
         for f in move fields { items.push(f.1) }
         return Value.Array(items)
@@ -129,5 +128,45 @@ priv fn read_value(mut r: std.bytes.Reader, tag: u8, depth: u64, limits: Limits)
     if tag == TAG_INT32 { return Value.Int32(r.i32_le() ?? fail BsonError.Truncated) }
     if tag == TAG_TIMESTAMP { return Value.Timestamp(r.u64_le() ?? fail BsonError.Truncated) }
     if tag == TAG_INT64 { return Value.Int64(r.i64_le() ?? fail BsonError.Truncated) }
+    if tag == TAG_DECIMAL128 {
+        let raw = r.take(16u64) ?? fail BsonError.Truncated
+        let out: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { out[i] = raw[i] }
+        return Value.Decimal128(Decimal128 { bytes: out })
+    }
+    if tag == TAG_REGEX {
+        let pattern = read_cstring(mut r)?
+        let options = read_cstring(mut r)?
+        return Value.Regex(Regex { pattern, options })
+    }
+    if tag == TAG_JAVASCRIPT { return Value.JavaScript(read_string(mut r)?) }
+    if tag == TAG_JAVASCRIPT_SCOPE { return read_code_with_scope(mut r, depth, limits)? }
+    if tag == TAG_SYMBOL { return Value.Symbol(read_string(mut r)?) }
+    if tag == TAG_UNDEFINED { return Value.Undefined }
+    if tag == TAG_DB_POINTER {
+        let collection = read_string(mut r)?
+        let raw = r.take(12u64) ?? fail BsonError.Truncated
+        let id = ObjectId.from_bytes(raw) ?? fail BsonError.Truncated
+        return Value.DbPointer(DbPointer { collection, id })
+    }
+    if tag == TAG_MIN_KEY { return Value.MinKey }
+    if tag == TAG_MAX_KEY { return Value.MaxKey }
     fail BsonError.UnknownTag { tag }
+}
+
+/// `int32 total, string code, document scope`. `total` counts its own four bytes, and the three
+/// parts must add up to it exactly.
+priv fn read_code_with_scope(mut r: std.bytes.Reader, depth: u64, limits: Limits) -> Value fails { BsonError } {
+    let start = r.pos()
+    let total = r.i32_le() ?? fail BsonError.Truncated
+    // Early rejection: 4 (total) + 5 (empty string) + 5 (empty document). The final position check
+    // below would also catch anything smaller, so this only fails sooner, before reading anything.
+    if total < 14i32 { fail BsonError.BadLength }
+    let size = total.to_u64()
+    if size > limits.max_bytes { fail BsonError.TooLarge }
+    if size - 4u64 > r.remaining() { fail BsonError.BadLength }
+    let code = read_string(mut r)?
+    let scope = read_document(mut r, depth + 1u64, limits)?
+    if r.pos() != start + size { fail BsonError.BadLength }
+    Value.JavaScriptWithScope(CodeWithScope { code, scope })
 }
