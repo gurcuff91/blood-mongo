@@ -1,0 +1,133 @@
+/// BSON decoder: wire bytes to `Document`.
+///
+/// Input may come from the network, so nothing is trusted. Every length prefix is checked against
+/// the bytes actually left before anything is allocated, nesting is capped by `Limits.max_depth`,
+/// and the whole document is capped by `Limits.max_bytes`.
+namespace mongo.bson
+
+/// Decodes one standalone document. Fails `TrailingBytes` if anything follows it.
+pub fn Document.decode(bytes: [u8], limits: Limits) -> Document fails { BsonError } {
+    if bytes.len() > limits.max_bytes { fail BsonError.TooLarge }
+    let r = std.bytes.Reader.new(bytes)
+    let doc = read_document(mut r, 1u64, limits)?
+    if r.remaining() != 0u64 { fail BsonError.TrailingBytes }
+    doc
+}
+
+/// Decodes with [[Limits.standard]].
+pub fn Document.from_bytes(bytes: [u8]) -> Document fails { BsonError } {
+    Document.decode(bytes, Limits.standard())?
+}
+
+/// Reads a NUL-terminated string and consumes the NUL.
+priv fn read_cstring(mut r: std.bytes.Reader) -> str fails { BsonError } {
+    let rest = r.view_of()
+    let start = r.pos()
+    let i = start
+    let end: u64 = loop (i: u64 = start) {
+        if i >= rest.len() { break rest.len() + 1u64 }
+        if rest[i] == 0u8 { break i }
+        continue(i + 1u64)
+    }
+    if end > rest.len() { fail BsonError.MissingNul }
+    let raw = r.take(end - start) ?? fail BsonError.Truncated
+    // Finish with the view before moving the cursor again.
+    let text = decode_utf8(raw)?
+    let _nul = r.u8() ?? fail BsonError.Truncated
+    text
+}
+
+/// Validates `raw` as UTF-8 and returns an owned copy.
+priv fn decode_utf8(raw: [u8]) -> str fails { BsonError } {
+    let text = try std.bytes.to_str(raw)
+    match text {
+        .Ok(s) => s,
+        .Err(_) => fail BsonError.BadUtf8,
+    }
+}
+
+/// Reads `int32 len, bytes, 0x00`. The length counts the trailing NUL.
+priv fn read_string(mut r: std.bytes.Reader) -> str fails { BsonError } {
+    let len = r.i32_le() ?? fail BsonError.Truncated
+    if len < 1i32 { fail BsonError.BadLength }
+    let n = len.to_u64()
+    if n > r.remaining() { fail BsonError.BadLength }
+    let raw = r.take(n - 1u64) ?? fail BsonError.Truncated
+    let text = decode_utf8(raw)?
+    let nul = r.u8() ?? fail BsonError.Truncated
+    if nul != 0u8 { fail BsonError.MissingNul }
+    text
+}
+
+/// Reads a document or an array body. `total` is the declared size, which includes the length
+/// prefix itself and the closing NUL, so it can never be less than 5.
+priv fn read_fields(mut r: std.bytes.Reader, depth: u64, limits: Limits, is_array: bool) -> Vec<(str, Value)> fails { BsonError } {
+    if depth > limits.max_depth { fail BsonError.TooDeep }
+    let start = r.pos()
+    let total = r.i32_le() ?? fail BsonError.Truncated
+    if total < 5i32 { fail BsonError.BadLength }
+    let size = total.to_u64()
+    if size > limits.max_bytes { fail BsonError.TooLarge }
+    // `size` counts the four bytes already read; the rest must still be in the buffer.
+    if size - 4u64 > r.remaining() { fail BsonError.BadLength }
+    let end = start + size
+    let fields: Vec<(str, Value)> = []
+    loop () {
+        let tag = r.u8() ?? fail BsonError.Truncated
+        if tag == 0u8 { break }
+        if r.pos() >= end { fail BsonError.BadLength }
+        let key = read_cstring(mut r)?
+        let v = read_value(mut r, tag, depth, limits)?
+        fields.push((key, v))
+        if r.pos() > end { fail BsonError.BadLength }
+        continue()
+    }
+    if r.pos() != end { fail BsonError.BadLength }
+    fields
+}
+
+priv fn read_document(mut r: std.bytes.Reader, depth: u64, limits: Limits) -> Document fails { BsonError } {
+    Document { fields: read_fields(mut r, depth, limits, false)? }
+}
+
+priv fn read_value(mut r: std.bytes.Reader, tag: u8, depth: u64, limits: Limits) -> Value fails { BsonError } {
+    if tag == TAG_DOUBLE {
+        let bits = r.u64_le() ?? fail BsonError.Truncated
+        return Value.Double(std.f64.from_bits(bits))
+    }
+    if tag == TAG_STRING { return Value.String(read_string(mut r)?) }
+    if tag == TAG_DOCUMENT { return Value.Document(read_document(mut r, depth + 1u64, limits)?) }
+    if tag == TAG_ARRAY {
+        let fields = read_fields(mut r, depth + 1u64, limits, true)?
+        let items: Vec<Value> = []
+        for f in move fields { items.push(f.1) }
+        return Value.Array(items)
+    }
+    if tag == TAG_BINARY {
+        let len = r.i32_le() ?? fail BsonError.Truncated
+        // `to_u64` sign-extends, so a negative length would also fail the bounds check below;
+        // the explicit test keeps the intent visible.
+        if len < 0i32 { fail BsonError.BadLength }
+        let subtype = r.u8() ?? fail BsonError.Truncated
+        let n = len.to_u64()
+        if n > r.remaining() { fail BsonError.BadLength }
+        let raw = r.take(n) ?? fail BsonError.Truncated
+        return Value.Binary(Binary { subtype, data: raw.to_vec() })
+    }
+    if tag == TAG_OBJECT_ID {
+        let raw = r.take(12u64) ?? fail BsonError.Truncated
+        let id = ObjectId.from_bytes(raw) ?? fail BsonError.Truncated
+        return Value.ObjectId(id)
+    }
+    if tag == TAG_BOOL {
+        let b = r.u8() ?? fail BsonError.Truncated
+        if b > 1u8 { fail BsonError.BadBool }
+        return Value.Bool(b == 1u8)
+    }
+    if tag == TAG_DATETIME { return Value.DateTime(r.i64_le() ?? fail BsonError.Truncated) }
+    if tag == TAG_NULL { return Value.Null }
+    if tag == TAG_INT32 { return Value.Int32(r.i32_le() ?? fail BsonError.Truncated) }
+    if tag == TAG_TIMESTAMP { return Value.Timestamp(r.u64_le() ?? fail BsonError.Truncated) }
+    if tag == TAG_INT64 { return Value.Int64(r.i64_le() ?? fail BsonError.Truncated) }
+    fail BsonError.UnknownTag { tag }
+}

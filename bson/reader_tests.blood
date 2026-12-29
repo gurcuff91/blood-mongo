@@ -1,0 +1,286 @@
+namespace mongo.bson
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(s)?
+}
+
+priv fn decode_hex(s: str) -> Document fails { std.Malformed, BsonError } {
+    Document.from_bytes(unhex(s)?)?
+}
+
+/// Asserts that decoding `s` fails with exactly `want`.
+priv fn expect_err(s: str, want: BsonError) fails { std.Malformed } {
+    let bytes = unhex(s)?
+    let r = try Document.from_bytes(bytes)
+    assert r is .Err(e) && e == want
+}
+
+priv fn double_bits(d: Document, key: str) -> u64 {
+    if d.get_view(key) is .Some(v) {
+        match v {
+            .Double(x) => { return x.to_bits() }
+            _ => { return 0u64 }
+        }
+    }
+    0u64
+}
+
+// Every expected input below was produced by the official pymongo `bson` package.
+
+test "empty document" {
+    assert decode_hex("0500000000")?.len() == 0u64
+}
+
+test "hello world" {
+    let d = decode_hex("160000000268656c6c6f0006000000776f726c640000")?
+    assert d == Document.new().with("hello", Value.String("world"))
+}
+
+test "the specification's array example" {
+    let d = decode_hex("310000000442534f4e002600000002300008000000617765736f6d65000131003333333333331440103200c20700000000")?
+    let want = Document.new().with("BSON", Value.Array([
+        Value.String("awesome"),
+        Value.Double(5.05),
+        Value.Int32(1986),
+    ]))
+    assert d == want
+}
+
+test "scalars" {
+    assert decode_hex("0c0000001061000100000000")? == Document.new().with("a", Value.Int32(1))
+    assert decode_hex("0c000000106100ffffffff00")? == Document.new().with("a", Value.Int32(-1))
+    assert decode_hex("10000000126100010000000000000000")? == Document.new().with("a", Value.Int64(1))
+    assert decode_hex("090000000861000100")? == Document.new().with("a", Value.Bool(true))
+    assert decode_hex("090000000861000000")? == Document.new().with("a", Value.Bool(false))
+    assert decode_hex("080000000a610000")? == Document.new().with("a", Value.Null)
+    assert decode_hex("10000000097400e80300000000000000")? == Document.new().with("t", Value.DateTime(1000))
+}
+
+test "integer extremes" {
+    assert decode_hex("0c0000001061000000008000")? == Document.new().with("a", Value.Int32(-2147483648))
+    assert decode_hex("10000000126100000000000000008000")? == Document.new().with("a", Value.Int64(-9223372036854775808))
+}
+
+test "timestamp keeps the increment in the low half" {
+    // pymongo Timestamp(time=1, inc=2): wire is the increment, then the time.
+    let d = decode_hex("10000000117400020000000100000000")?
+    assert d == Document.new().with("t", Value.Timestamp(0x0000000100000002u64))
+}
+
+test "double special values keep their bits" {
+    assert double_bits(decode_hex("10000000016100000000000000f87f00")?, "a") == 0x7ff8000000000000u64
+    assert double_bits(decode_hex("10000000016100000000000000f07f00")?, "a") == 0x7ff0000000000000u64
+    assert double_bits(decode_hex("10000000016100000000000000f0ff00")?, "a") == 0xfff0000000000000u64
+    assert double_bits(decode_hex("10000000016100000000000000008000")?, "a") == 0x8000000000000000u64
+}
+
+test "object id, binary and utf8" {
+    let id = ObjectId.parse("507f1f77bcf86cd799439011")?
+    assert decode_hex("16000000075f696400507f1f77bcf86cd79943901100")? == Document.new().with("_id", Value.ObjectId(id))
+    let b = Binary { subtype: 0u8, data: [1u8, 2u8, 3u8] }
+    assert decode_hex("10000000056200030000000001020300")? == Document.new().with("b", Value.Binary(b))
+    assert decode_hex("0f00000002610003000000c3a90000")? == Document.new().with("a", Value.String("é"))
+}
+
+test "nested documents and arrays" {
+    let inner = Document.new().with("x", Value.Int32(1))
+    assert decode_hex("140000000364000c000000107800010000000000")? == Document.new().with("d", Value.Document(inner))
+    assert decode_hex("0d000000046100050000000000")? == Document.new().with("a", Value.Array([]))
+    let want = Document.new().with("a", Value.Array([
+        Value.Array([Value.Int32(1)]),
+        Value.Array([Value.Int32(2), Value.Int32(3)]),
+    ]))
+    assert decode_hex("320000000461002a0000000430000c0000001030000100000000043100130000001030000200000010310003000000000000")? == want
+}
+
+test "fields keep wire order" {
+    let d = decode_hex("13000000106200020000001061000100000000")?
+    assert d.fields[0].0 == "b"
+    assert d.fields[1].0 == "a"
+}
+
+// ---- Hostile and malformed input ----
+
+test "empty input is truncated" {
+    expect_err("", BsonError.Truncated)?
+    expect_err("05", BsonError.Truncated)?
+}
+
+test "declared size below the minimum of five" {
+    expect_err("0400000000", BsonError.BadLength)?
+    expect_err("0000000000", BsonError.BadLength)?
+    expect_err("ffffffff00", BsonError.BadLength)?
+}
+
+test "declared size larger than the bytes present" {
+    expect_err("ff00000000", BsonError.BadLength)?
+    expect_err("0600000000", BsonError.BadLength)?
+}
+
+test "declared size smaller than the content" {
+    // Says 5 bytes but an int32 element follows.
+    expect_err("050000001061000100000000", BsonError.BadLength)?
+}
+
+test "bytes after the document are rejected" {
+    expect_err("050000000000", BsonError.TrailingBytes)?
+}
+
+test "unknown element tag" {
+    expect_err("090000001361000000", BsonError.UnknownTag { tag: 0x13u8 })?
+    expect_err("08000000ff610000", BsonError.UnknownTag { tag: 0xffu8 })?
+}
+
+// The vectors below were built with a script that computes every outer size correctly, so each
+// one reaches the specific inner check named by its test instead of failing the outer size first.
+
+test "string length of zero is invalid because the NUL is counted" {
+    expect_err("0c0000000261000000000000", BsonError.BadLength)?
+}
+
+test "string length beyond the buffer" {
+    expect_err("0e000000026100e8030000780000", BsonError.BadLength)?
+}
+
+test "negative string length" {
+    expect_err("0e000000026100fbffffff780000", BsonError.BadLength)?
+}
+
+test "string without its terminating NUL" {
+    expect_err("0f0000000261000300000061620100", BsonError.MissingNul)?
+}
+
+test "string with invalid utf8" {
+    expect_err("0f00000002610003000000c3280000", BsonError.BadUtf8)?
+}
+
+test "key that never terminates" {
+    expect_err("0700000010616161", BsonError.MissingNul)?
+}
+
+test "boolean byte other than 0 or 1" {
+    expect_err("090000000861000200", BsonError.BadBool)?
+}
+
+test "binary length beyond the buffer" {
+    expect_err("0e000000056200e8030000000100", BsonError.BadLength)?
+}
+
+test "negative binary length" {
+    expect_err("0e000000056200ffffffff000100", BsonError.BadLength)?
+}
+
+test "nested document claiming more bytes than its parent has" {
+    expect_err("140000000364007f000000107800010000000000", BsonError.BadLength)?
+}
+
+test "declared size far beyond max_bytes is refused before reading further" {
+    expect_err("ffffff7f00", BsonError.TooLarge)?
+}
+
+test "document missing its closing NUL" {
+    expect_err("0c00000010610001000000", BsonError.BadLength)?
+}
+
+test "declared size longer than the real content" {
+    // Terminator arrives early; three padding bytes follow inside the declared size.
+    expect_err("0f0000001061000100000000aaaaaa", BsonError.BadLength)?
+}
+
+test "input larger than max_bytes is rejected before parsing" {
+    let bytes = unhex("0500000000")?
+    let tiny = Limits { max_depth: 10, max_bytes: 4 }
+    let r = try Document.decode(bytes, tiny)
+    assert r is .Err(e) && e == BsonError.TooLarge
+}
+
+test "declared size larger than max_bytes is rejected" {
+    let bytes = unhex("0c0000001061000100000000")?
+    let tiny = Limits { max_depth: 10, max_bytes: 8 }
+    let r = try Document.decode(bytes, tiny)
+    assert r is .Err(e) && e == BsonError.TooLarge
+}
+
+test "decode rejects nesting beyond max_depth" {
+    let bytes = unhex("1c000000036100140000000362000c00000010630001000000000000")?
+    let two = Limits { max_depth: 2, max_bytes: 1_000_000 }
+    let r = try Document.decode(bytes, two)
+    assert r is .Err(e) && e == BsonError.TooDeep
+    let three = Limits { max_depth: 3, max_bytes: 1_000_000 }
+    assert Document.decode(bytes, three)?.len() == 1u64
+}
+
+test "every truncation of a valid document fails cleanly" {
+    let full = unhex("310000000442534f4e002600000002300008000000617765736f6d65000131003333333333331440103200c20700000000")?
+    for n in 0..full.len() {
+        let r = try Document.from_bytes(full.slice(0u64, n))
+        assert r is .Err(_)
+    }
+}
+
+/// Builds `levels` nested documents, each `{"a": <next>}`, around an empty leaf.
+priv fn nested_bytes(levels: u64) -> Vec<u8> {
+    // Innermost: an empty document (5 bytes). Each wrapper adds 1 tag + 2 key bytes + 4 size + 1 NUL.
+    let cur: Vec<u8> = [5u8, 0u8, 0u8, 0u8, 0u8]
+    for _ in 0..levels {
+        let out = std.bytes.Bytes.new()
+        out.push_u32_le((cur.len() + 8u64).to_u32())
+        out.push_byte(0x03u8)
+        out.push_byte(0x61u8)
+        out.push_byte(0u8)
+        out.push_bytes(cur)
+        out.push_byte(0u8)
+        cur = std.bytes.Bytes.into_vec(move out)
+    }
+    cur
+}
+
+test "deeply nested hostile input is refused instead of overflowing the stack" {
+    let bytes = nested_bytes(5000u64)
+    let r = try Document.decode(bytes, Limits { max_depth: 100, max_bytes: 100_000_000 })
+    assert r is .Err(e) && e == BsonError.TooDeep
+}
+
+test "nesting exactly at the limit still decodes" {
+    let bytes = nested_bytes(99u64)
+    let ok = Document.decode(bytes, Limits { max_depth: 100, max_bytes: 1_000_000 })?
+    assert ok.len() == 1u64
+}
+
+// ---- Round trip with the writer ----
+
+priv fn roundtrip(d: Document) fails { BsonError } {
+    let bytes = d.to_bytes()?
+    let back = Document.from_bytes(bytes)?
+    assert back == d
+}
+
+test "round trip of every value type" {
+    let id = ObjectId.parse("507f1f77bcf86cd799439011")?
+    let inner = Document.new().with("k", Value.String("v")).with("n", Value.Null)
+    let d = Document.new()
+        .with("double", Value.Double(3.14159))
+        .with("string", Value.String("héllo wörld"))
+        .with("doc", Value.Document(inner))
+        .with("array", Value.Array([Value.Int32(1), Value.String("two"), Value.Bool(false)]))
+        .with("bin", Value.Binary(Binary { subtype: 5u8, data: [0u8, 255u8, 7u8] }))
+        .with("oid", Value.ObjectId(id))
+        .with("bool", Value.Bool(true))
+        .with("date", Value.DateTime(1_700_000_000_000i64))
+        .with("null", Value.Null)
+        .with("i32", Value.Int32(-123456))
+        .with("ts", Value.Timestamp(42u64))
+        .with("i64", Value.Int64(-9_000_000_000i64))
+    roundtrip(d)?
+}
+
+test "round trip of an empty string, empty binary and empty array" {
+    roundtrip(Document.new()
+        .with("s", Value.String(""))
+        .with("b", Value.Binary(Binary { subtype: 0u8, data: [] }))
+        .with("a", Value.Array([])))?
+}
+
+test "round trip keeps duplicate keys" {
+    roundtrip(Document.new().with("x", Value.Int32(1)).with("x", Value.Int32(2)))?
+}

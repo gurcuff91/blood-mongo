@@ -8,18 +8,26 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       tag fails with `BsonError.UnknownTag`. Missing: `Decimal128` (0x13), `Regex` (0x0B),
       `JavaScript` (0x0D), `JavaScript with scope` (0x0F), `MinKey` (0xFF), `MaxKey` (0x7F),
       `DBPointer` (0x0C, deprecated), `Symbol` (0x0E, deprecated), `Undefined` (0x06, deprecated).
-- [ ] **`Timestamp` has no oracle vector.** The writer implements it; add a pymongo-generated
-      vector and cover it in the round-trip tests.
-- [ ] **`Double` special values.** `NaN`, `+Inf`, `-Inf` and `-0.0` are untested.
 - [ ] **UUID binary subtypes** (0x03 legacy, 0x04 standard): helpers over `Binary`.
 - [ ] **Extended JSON** (canonical and relaxed) for debugging and logs.
 - [ ] **Typed encoding.** A `@derive`-style way to turn a struct into a `Document` and back, like
       `@derive(std.Json)`. Needs a look at how `@derive` is authored.
 - [ ] **Property-based round-trip tests** with `pkg/verify` (random documents, `decode(encode(x)) == x`).
-- [ ] **Duplicate keys.** Decide whether the reader rejects them or keeps both; `Document.get_view`
-      returns the first.
+- [ ] **Duplicate keys.** The reader keeps them (round trip preserves them) and `Document.get_view`
+      returns the first. Decide whether a strict mode should reject them.
 - [ ] **Strict mode for the reader.** Option to reject non-minimal or non-canonical input.
 - [ ] **Benchmarks** with `blood bench`; the writer copies each string once.
+
+- [ ] **Writer `Timestamp` byte order.** Reader decodes the pymongo vector (`inc` low, `time` high);
+      add a writer-side oracle test for it.
+- [ ] **Writer test for `Double` specials** (`NaN`, `±Inf`, `-0.0`): reader side is covered.
+- [ ] **Reader error precision.** An unterminated document reports `BadLength` rather than
+      `Truncated`; consider more specific errors if drivers need to tell them apart.
+- [ ] **Fuzzing.** Truncation of one valid document is covered; add random byte-flip fuzzing with
+      `blood test --fuzz` once `pkg/verify` is wired in.
+- [ ] **Reader allocates each key and string.** A borrowed (`view`) decoder would avoid copies.
+- [ ] **Pre-validation of array keys.** The reader ignores array index keys (`"0"`, `"1"`...) like
+      the reference decoders; a strict mode could verify they are sequential.
 
 ## Driver (`mongo`)
 
