@@ -70,17 +70,22 @@ test "uuid: malformed text is refused" {
     assert (try uuid_parse("12345678 1234 5678 9abc def012345678")) is .Err(_)
 }
 
+/// Exactly sixteen bytes, so no case is skipped.
+priv fn sixteen(mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..16u64 { out.push(t.pick(256u64).to_u8()) }
+    out
+}
+
 test "uuid: property, legacy layouts round trip any 16 bytes" (seed: u64, mut t: std.Tape) {
-    let raw = t.bytes(16u64)
-    if raw.len() == 16u64 {
-        for l in [UuidLayout.Plain, UuidLayout.Java, UuidLayout.CSharp] {
-            let b = Binary.from_uuid_legacy(raw, l)?
-            assert b.uuid_bytes(.Some(l))? == raw
-        }
+    let raw = sixteen(mut t)
+    for l in [UuidLayout.Plain, UuidLayout.Java, UuidLayout.CSharp] {
+        let b = Binary.from_uuid_legacy(raw, l)?
+        assert b.uuid_bytes(.Some(l))? == raw
     }
 }
 
 test "uuid: property, text round trips any 16 bytes" (seed: u64, mut t: std.Tape) {
-    let raw = t.bytes(16u64)
-    if raw.len() == 16u64 { assert uuid_parse(uuid_to_string(raw)?)? == raw }
+    let raw = sixteen(mut t)
+    assert uuid_parse(uuid_to_string(raw)?)? == raw
 }
