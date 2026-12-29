@@ -68,8 +68,14 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u64, limits: Limits) -> Vec<
     let size = total.to_u64()
     if size > limits.max_bytes { fail BsonError.TooLarge }
     // `size` counts the four bytes already read; the rest must still be in the buffer.
-    if size - 4u64 > r.remaining() { fail BsonError.BadLength }
+    if size - 4u64 > r.remaining() {
+        // At the top level the input is simply incomplete; a nested document overrunning is corrupt.
+        if depth == 1u64 { fail BsonError.Truncated }
+        fail BsonError.BadLength
+    }
     let end = start + size
+    // The byte the declared size ends on must be the terminator.
+    if r.view_of()[end - 1u64] != 0u8 { fail BsonError.MissingNul }
     let fields: Vec<(str, Value)> = []
     loop () {
         let tag = r.u8() ?? fail BsonError.Truncated
@@ -82,7 +88,36 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u64, limits: Limits) -> Vec<
         continue()
     }
     if r.pos() != end { fail BsonError.BadLength }
+    if limits.reject_duplicate_keys { check_unique(fields)? }
     fields
+}
+
+/// Sorting keeps this `n log n` for any input; hostile keys cannot degrade it as they could a hash
+/// set.
+priv fn check_unique(fields: Vec<(str, Value)>) fails { BsonError } {
+    let keys: Vec<str> = []
+    for f in fields { keys.push(f.0.clone()) }
+    keys.sort()
+    for i in 1..keys.len() {
+        if keys[i - 1u64] == keys[i] { fail BsonError.DuplicateKey }
+    }
+}
+
+/// Array keys must be `"0"`, `"1"`, `"2"`, ...
+priv fn check_array_keys(fields: Vec<(str, Value)>) fails { BsonError } {
+    let i: u64 = 0u64
+    for f in fields {
+        let want = "$i"
+        if f.0 != want { fail BsonError.BadArrayKey }
+        i = i + 1u64
+    }
+}
+
+/// Subtype `0x02` repeats the length inside the payload. It must match, and is not part of the data.
+priv fn old_binary_payload(raw: [u8]) -> Vec<u8> fails { BsonError } {
+    if raw.len() < 4u64 { fail BsonError.BadLength }
+    if std.bytes.load_u32_le(raw, 0u64).to_u64() != raw.len() - 4u64 { fail BsonError.BadLength }
+    raw[4u64..raw.len()].to_vec()
 }
 
 priv fn read_document(mut r: std.bytes.Reader, depth: u64, limits: Limits) -> Document fails { BsonError } {
@@ -98,6 +133,7 @@ priv fn read_value(mut r: std.bytes.Reader, tag: u8, depth: u64, limits: Limits)
     if tag == TAG_DOCUMENT { return Value.Document(read_document(mut r, depth + 1u64, limits)?) }
     if tag == TAG_ARRAY {
         let fields = read_fields(mut r, depth + 1u64, limits)?
+        if limits.strict_array_keys { check_array_keys(fields)? }
         let items: Vec<Value> = []
         for f in move fields { items.push(f.1) }
         return Value.Array(items)
@@ -111,6 +147,7 @@ priv fn read_value(mut r: std.bytes.Reader, tag: u8, depth: u64, limits: Limits)
         let n = len.to_u64()
         if n > r.remaining() { fail BsonError.BadLength }
         let raw = r.take(n) ?? fail BsonError.Truncated
+        if subtype == BINARY_SUBTYPE_OLD { return Value.Binary(Binary { subtype, data: old_binary_payload(raw)? }) }
         return Value.Binary(Binary { subtype, data: raw.to_vec() })
     }
     if tag == TAG_OBJECT_ID {

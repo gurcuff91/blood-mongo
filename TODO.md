@@ -14,16 +14,11 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
       (`EJSON`) all ship it inside their BSON package. Low priority. Oracle behaviour for both
       modes was captured from `pymongo.json_util`.
-- [ ] **Duplicate keys.** The reader keeps them (round trip preserves them) and `Document.get_view`
-      returns the first. Decide whether a strict mode should reject them.
-- [ ] **Strict mode for the reader.** Option to reject non-minimal or non-canonical input.
 - [ ] **Benchmarks** with `blood bench`; the writer copies each string once.
 
-- [ ] **Reader error precision.** An unterminated document reports `BadLength` rather than
-      `Truncated`; consider more specific errors if drivers need to tell them apart.
 - [ ] **Reader allocates each key and string.** A borrowed (`view`) decoder would avoid copies.
-- [ ] **Pre-validation of array keys.** The reader ignores array index keys (`"0"`, `"1"`...) like
-      the reference decoders; a strict mode could verify they are sequential.
+- [ ] **Corpus `parseErrors` and Extended JSON cases** run only the binary `valid` and
+      `decodeErrors` sections; the string-parsing sections wait for Extended JSON and Decimal128 text.
 
 ## Driver (`mongo`)
 

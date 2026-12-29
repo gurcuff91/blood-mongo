@@ -1,0 +1,57 @@
+namespace mongo.bson
+
+priv fn decode_with(h: str, limits: Limits) -> Document fails { BsonError, std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(h)?
+    Document.decode(bytes, limits)?
+}
+
+priv fn refused_with(h: str, limits: Limits, want: BsonError) fails { std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(h)?
+    let r = try Document.decode(bytes, limits)
+    assert r is .Err(e) && e == want
+}
+
+test "strict: duplicate keys are kept by default and refused on request" {
+    let d = Document.new().with("a", Value.Int32(1)).with("b", Value.Null).with("a", Value.Int32(2))
+    let bytes = d.to_bytes()?
+    assert Document.from_bytes(bytes)?.len() == 3u64
+    let r = try Document.decode(bytes, Limits.strict())
+    assert r is .Err(e) && e == BsonError.DuplicateKey
+}
+
+test "strict: duplicate keys are found in nested documents" {
+    let inner = Document.new().with("k", Value.Null).with("k", Value.Null)
+    let d = Document.new().with("x", Value.Array([Value.Document(inner)]))
+    let r = try Document.decode(d.to_bytes()?, Limits.strict())
+    assert r is .Err(e) && e == BsonError.DuplicateKey
+}
+
+test "strict: array keys are checked only on request" {
+    // {"a": [ "1": null ]}
+    let h = "10000000046100080000000a31000000"
+    assert decode_with(h, Limits.standard())?.len() == 1u64
+    refused_with(h, Limits.strict(), BsonError.BadArrayKey)?
+}
+
+test "strict: a valid document passes both checks" {
+    let d = Document.new().with("a", Value.Array([Value.Int32(1), Value.Int32(2), Value.Int32(3)]))
+    assert Document.decode(d.to_bytes()?, Limits.strict())? == d
+}
+
+test "reader: a document whose last declared byte is not zero is a missing NUL" {
+    refused_with("0500000001", Limits.standard(), BsonError.MissingNul)?
+    refused_with("0c0000001061000100000007", Limits.standard(), BsonError.MissingNul)?
+}
+
+test "binary: the old subtype carries its length twice" {
+    let d = Document.new().with("x", Value.Binary(Binary { subtype: 2u8, data: [255u8, 255u8] }))
+    let h = "13000000057800060000000202000000ffff00"
+    assert std.enc.hex_str(d.to_bytes()?) == h
+    assert decode_with(h, Limits.standard())? == d
+}
+
+test "binary: an old subtype with a wrong inner length is refused" {
+    refused_with("13000000057800060000000203000000ffff00", Limits.standard(), BsonError.BadLength)?
+    refused_with("13000000057800060000000201000000ffff00", Limits.standard(), BsonError.BadLength)?
+    refused_with("10000000057800030000000200000000", Limits.standard(), BsonError.BadLength)?
+}

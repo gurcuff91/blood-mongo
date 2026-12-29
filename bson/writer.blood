@@ -95,8 +95,15 @@ priv fn write_element(mut out: std.bytes.Bytes, key: str, v: Value, depth: u64, 
         .Binary(b) => {
             out.push_byte(TAG_BINARY)
             write_cstring(mut out, key)?
-            out.push_u32_le(b.data.len().to_u32())
-            out.push_byte(b.subtype)
+            if b.subtype == BINARY_SUBTYPE_OLD {
+                // The old form carries the length twice.
+                out.push_u32_le((b.data.len() + 4u64).to_u32())
+                out.push_byte(b.subtype)
+                out.push_u32_le(b.data.len().to_u32())
+            } else {
+                out.push_u32_le(b.data.len().to_u32())
+                out.push_byte(b.subtype)
+            }
             out.push_bytes(b.data)
         }
         .ObjectId(id) => {

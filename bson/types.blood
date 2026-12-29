@@ -177,6 +177,10 @@ pub enum BsonError {
     BadBool,
     /// Bytes remain after the top-level document.
     TrailingBytes,
+    /// Strict reading: a document uses a key twice.
+    DuplicateKey,
+    /// Strict reading: an array key is not its position.
+    BadArrayKey,
 }
 
 /// Bounds applied while decoding, so hostile input cannot exhaust memory or the stack.
@@ -185,6 +189,18 @@ pub struct Limits {
     pub max_depth: u64 = 100,
     /// MongoDB's maximum document size is 16 MiB.
     pub max_bytes: u64 = 16_777_216,
+    /// Refuse a document that uses a key twice. Off by default: BSON allows it.
+    pub reject_duplicate_keys: bool = false,
+    /// Refuse an array whose keys are not `"0"`, `"1"`, `"2"`, ...
+    pub strict_array_keys: bool = false,
+}
+
+/// The old generic binary subtype, whose payload starts with a second length.
+pub const BINARY_SUBTYPE_OLD: u8 = 0x02u8;
+
+/// The default limits, plus both strict checks.
+pub fn Limits.strict() -> Limits {
+    Limits { reject_duplicate_keys: true, strict_array_keys: true }
 }
 
 /// The default limits.

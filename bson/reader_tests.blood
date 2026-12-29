@@ -113,13 +113,13 @@ test "declared size below the minimum of five" {
 }
 
 test "declared size larger than the bytes present" {
-    expect_err("ff00000000", BsonError.BadLength)?
-    expect_err("0600000000", BsonError.BadLength)?
+    expect_err("ff00000000", BsonError.Truncated)?
+    expect_err("0600000000", BsonError.Truncated)?
 }
 
 test "declared size smaller than the content" {
     // Says 5 bytes but an int32 element follows.
-    expect_err("050000001061000100000000", BsonError.BadLength)?
+    expect_err("050000001061000100000000", BsonError.MissingNul)?
 }
 
 test "bytes after the document are rejected" {
@@ -179,12 +179,12 @@ test "declared size far beyond max_bytes is refused before reading further" {
 }
 
 test "document missing its closing NUL" {
-    expect_err("0c00000010610001000000", BsonError.BadLength)?
+    expect_err("0c00000010610001000000", BsonError.Truncated)?
 }
 
 test "declared size longer than the real content" {
     // Terminator arrives early; three padding bytes follow inside the declared size.
-    expect_err("0f0000001061000100000000aaaaaa", BsonError.BadLength)?
+    expect_err("0f0000001061000100000000aaaaaa", BsonError.MissingNul)?
 }
 
 test "input larger than max_bytes is rejected before parsing" {

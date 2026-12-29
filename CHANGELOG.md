@@ -63,6 +63,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Bson` for `Set<T>` (an array), `Map<str, T>`, `Map<u64, T>` and `Map<i64, T>` (a document;
   integer keys as canonical decimal text) and `std.text.Char` (a one-character string).
 - Generic structs and enums (`Page<T>`) work with `@derive(mongo.bson.Bson)`, now covered by tests.
+- `Limits.reject_duplicate_keys`, `Limits.strict_array_keys` and `Limits.strict()`, with the errors
+  `BsonError.DuplicateKey` and `BadArrayKey`.
+- `tools/bson_corpus.py` generates tests from the official MongoDB BSON corpus; all its binary
+  `valid` and `decodeErrors` cases pass.
 
 ### Fixed
 - A missing field inside an enum variant now takes the value declared in the variant.
+- Binary subtype `0x02` (old generic) now checks and strips its inner length, and writes it back.
+- The reader reports `Truncated` for incomplete input and `MissingNul` for a wrong terminator,
+  instead of `BadLength`.
+
