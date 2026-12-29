@@ -4,10 +4,16 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 ## BSON (`mongo.bson`)
 
-- [ ] **Typed encoding (`@derive`), lives in `bson/`.** Map structs and enums to `Document` and
-      back. The official Go (`encoder.go`, `decoder.go`), Rust (`ser.rs`, `de.rs`) and JS drivers
-      all keep this inside their BSON package. Design first; see how `@derive(std.Json)` and
-      `@derive(bind.Pack)` are authored.
+- [ ] **Typed encoding: enums.** Structs are done. Enums need a decision on representation
+      (externally tagged document, a `type` field, or a plain string for unit variants).
+- [ ] **Typed encoding: more field types.** Missing `i8`, `i16`, `u8`, `u16`, `f32`, `Map<str, T>`,
+      `DateTime`, `Timestamp`, `Decimal128`, `Regex`, tuples, `Box<T>`, `Vec<u8>` as `Binary`.
+- [ ] **Typed encoding: attributes.** Only `rename` and `skip` exist. Candidates: `default` (value
+      for a missing field), `flatten`, `skip_if` and `deny_unknown_fields`.
+- [ ] **Typed encoding: unknown fields.** Extra keys in the document are ignored when decoding;
+      add an opt-in strict mode.
+- [ ] **Typed encoding: generic structs** (`struct Page<T>`) are untested.
+- [ ] **Typed encoding: error context.** Errors do not say which field failed; add the field path.
 - [ ] **Extended JSON (canonical and relaxed), lives in `bson/`.** NOT part of the BSON standard
       (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
       (`EJSON`) all ship it inside their BSON package. Low priority. Oracle behaviour for both

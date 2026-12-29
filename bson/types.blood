@@ -131,6 +131,12 @@ pub enum BsonError {
     BadBool,
     /// Bytes remain after the top-level document.
     TrailingBytes,
+    /// Typed decoding: a required field is not in the document.
+    MissingField,
+    /// Typed decoding: a value has a different BSON type than the Blood type expects.
+    TypeMismatch,
+    /// Typed decoding: a number does not fit the target Blood type.
+    OutOfRange,
 }
 
 /// Bounds applied while decoding, so hostile input cannot exhaust memory or the stack.

@@ -30,3 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   corrupted bytes (no crash, truncation, trailing bytes, wrong sizes), drawn from `std.Tape`.
 - UUID helpers over `Binary`: standard (`0x04`) and legacy (`0x03`, with `Plain`, `Java` and `CSharp`
   layouts), plus canonical text conversion.
+- `Bson` trait with `to_bson` and `from_bson`, and `@derive(mongo.bson.Bson)` for structs, with
+  `@mongo.bson.Bson(rename: ..., skip)` field attributes. Impls for `i32`, `i64`, `u32`, `u64`,
+  `f64`, `bool`, `str`, `ObjectId`, `Binary`, `Document`, `Value`, `Vec<T>` and `Option<T>`.
+  A `None` option is left out of the document and a missing field decodes to `None`. A `u64`
+  above `i64::MAX` fails `OutOfRange`; decoding accepts any numeric BSON type that holds the value
+  exactly. New errors: `MissingField`, `TypeMismatch`, `OutOfRange`.
+

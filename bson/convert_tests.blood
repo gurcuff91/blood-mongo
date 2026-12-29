@@ -1,0 +1,218 @@
+namespace mongo.bson
+
+priv fn rejects<T: Bson>(v: Value, want: BsonError) {
+    let r: Result<T, BsonError> = try Bson.from_bson(v)
+    assert r is .Err(e) && e == want
+}
+
+// ---- i32 ----
+
+test "bson: i32 is written as Int32 and read back" {
+    assert Bson.to_bson(5i32)? == Value.Int32(5)
+    let n: i32 = Bson.from_bson(Value.Int32(-7))?
+    assert n == -7i32
+}
+
+test "bson: i32 reads any numeric type that fits exactly" {
+    let a: i32 = Bson.from_bson(Value.Int64(100))?
+    assert a == 100i32
+    let b: i32 = Bson.from_bson(Value.Double(42.0))?
+    assert b == 42i32
+}
+
+test "bson: i32 boundaries" {
+    let lo: i32 = Bson.from_bson(Value.Int64(-2147483648i64))?
+    let hi: i32 = Bson.from_bson(Value.Int64(2147483647i64))?
+    assert lo == -2147483648i32
+    assert hi == 2147483647i32
+    rejects<i32>(Value.Int64(2147483648i64), BsonError.OutOfRange)
+    rejects<i32>(Value.Int64(-2147483649i64), BsonError.OutOfRange)
+}
+
+test "bson: i32 refuses fractions, non-numbers and other types" {
+    rejects<i32>(Value.Double(1.5), BsonError.OutOfRange)
+    rejects<i32>(Value.Double(std.f64.from_bits(0x7ff8000000000000u64)), BsonError.OutOfRange)
+    rejects<i32>(Value.Double(std.f64.from_bits(0x7ff0000000000000u64)), BsonError.OutOfRange)
+    rejects<i32>(Value.String("1"), BsonError.TypeMismatch)
+    rejects<i32>(Value.Null, BsonError.TypeMismatch)
+    rejects<i32>(Value.Bool(true), BsonError.TypeMismatch)
+}
+
+// ---- i64 ----
+
+test "bson: i64 is written as Int64 and keeps its extremes" {
+    assert Bson.to_bson(7i64)? == Value.Int64(7)
+    let lo: i64 = Bson.from_bson(Value.Int64(-9223372036854775808i64))?
+    let hi: i64 = Bson.from_bson(Value.Int64(9223372036854775807i64))?
+    assert lo == -9223372036854775808i64
+    assert hi == 9223372036854775807i64
+}
+
+test "bson: i64 from a double only when exact" {
+    let a: i64 = Bson.from_bson(Value.Double(9007199254740992.0))?
+    assert a == 9007199254740992i64
+    rejects<i64>(Value.Double(1e19), BsonError.OutOfRange)
+    rejects<i64>(Value.Double(9223372036854775808.0), BsonError.OutOfRange)
+    let min: i64 = Bson.from_bson(Value.Double(-9223372036854775808.0))?
+    assert min == -9223372036854775808i64
+}
+
+// ---- u32 ----
+
+test "bson: u32 is written as Int64 because Int32 cannot hold it" {
+    assert Bson.to_bson(4294967295u32)? == Value.Int64(4294967295)
+}
+
+test "bson: u32 boundaries" {
+    let hi: u32 = Bson.from_bson(Value.Int64(4294967295i64))?
+    assert hi == 4294967295u32
+    let zero: u32 = Bson.from_bson(Value.Int32(0))?
+    assert zero == 0u32
+    rejects<u32>(Value.Int64(4294967296i64), BsonError.OutOfRange)
+    rejects<u32>(Value.Int32(-1), BsonError.OutOfRange)
+}
+
+// ---- u64 ----
+
+test "bson: u64 up to i64 max is written as Int64" {
+    assert Bson.to_bson(0u64)? == Value.Int64(0)
+    assert Bson.to_bson(9223372036854775807u64)? == Value.Int64(9223372036854775807)
+}
+
+test "bson: u64 above i64 max refuses to encode" {
+    let r = try Bson.to_bson(9223372036854775808u64)
+    assert r is .Err(e) && e == BsonError.OutOfRange
+}
+
+test "bson: u64 refuses negative numbers when decoding" {
+    rejects<u64>(Value.Int64(-1), BsonError.OutOfRange)
+    rejects<u64>(Value.Int32(-5), BsonError.OutOfRange)
+    let ok: u64 = Bson.from_bson(Value.Int64(9223372036854775807i64))?
+    assert ok == 9223372036854775807u64
+}
+
+// ---- f64 ----
+
+test "bson: f64 reads Double, and widens integers" {
+    let a: f64 = Bson.from_bson(Value.Double(2.5))?
+    assert a == 2.5
+    let b: f64 = Bson.from_bson(Value.Int32(3))?
+    assert b == 3.0
+    let c: f64 = Bson.from_bson(Value.Int64(4))?
+    assert c == 4.0
+    rejects<f64>(Value.String("x"), BsonError.TypeMismatch)
+}
+
+test "bson: f64 keeps NaN and infinities in both directions" {
+    let nan_bits = 0x7ff8000000000000u64
+    assert Bson.to_bson(std.f64.from_bits(nan_bits))? is .Double(d) && d.to_bits() == nan_bits
+    let inf: f64 = Bson.from_bson(Value.Double(std.f64.from_bits(0x7ff0000000000000u64)))?
+    assert inf.to_bits() == 0x7ff0000000000000u64
+}
+
+// ---- bool, str ----
+
+test "bson: bool round trips and refuses other types" {
+    assert Bson.to_bson(true)? == Value.Bool(true)
+    let t: bool = Bson.from_bson(Value.Bool(true))?
+    let f: bool = Bson.from_bson(Value.Bool(false))?
+    assert t && !f
+    rejects<bool>(Value.Int32(1), BsonError.TypeMismatch)
+    rejects<bool>(Value.Null, BsonError.TypeMismatch)
+}
+
+test "bson: str round trips, including empty and multibyte" {
+    assert Bson.to_bson("hi")? == Value.String("hi")
+    let a: str = Bson.from_bson(Value.String(""))?
+    let b: str = Bson.from_bson(Value.String("héllo 😀"))?
+    assert a == ""
+    assert b == "héllo 😀"
+    rejects<str>(Value.Int32(1), BsonError.TypeMismatch)
+    rejects<str>(Value.Symbol("s"), BsonError.TypeMismatch)
+}
+
+// ---- ObjectId, Binary, Document, Value ----
+
+test "bson: object id, binary, document and value round trip" {
+    let id = ObjectId.parse("507f1f77bcf86cd799439011")?
+    assert Bson.to_bson(id)? == Value.ObjectId(id)
+    let id2: ObjectId = Bson.from_bson(Value.ObjectId(id))?
+    assert id2 == id
+    rejects<ObjectId>(Value.String("507f1f77bcf86cd799439011"), BsonError.TypeMismatch)
+
+    let bin = Binary { subtype: 5u8, data: [1u8, 2u8] }
+    let bin2: Binary = Bson.from_bson(Bson.to_bson(bin.clone())?)?
+    assert bin2 == bin
+    rejects<Binary>(Value.Null, BsonError.TypeMismatch)
+
+    let doc = Document.new().with("k", Value.Int32(1))
+    let doc2: Document = Bson.from_bson(Bson.to_bson(doc.clone())?)?
+    assert doc2 == doc
+    rejects<Document>(Value.Array([]), BsonError.TypeMismatch)
+
+    let any: Value = Bson.from_bson(Value.MinKey)?
+    assert any == Value.MinKey
+    assert Bson.to_bson(Value.MaxKey)? == Value.MaxKey
+}
+
+// ---- Vec ----
+
+test "bson: vec is an array, element by element" {
+    let v: Vec<i32> = [1, 2, 3]
+    assert Bson.to_bson(v)? == Value.Array([Value.Int32(1), Value.Int32(2), Value.Int32(3)])
+    let back: Vec<i32> = Bson.from_bson(Value.Array([Value.Int32(4), Value.Int64(5)]))?
+    assert back == [4i32, 5i32]
+}
+
+test "bson: empty vec and nested vec" {
+    let e: Vec<str> = []
+    assert Bson.to_bson(e)? == Value.Array([])
+    let nested: Vec<Vec<u32>> = [[1, 2], [], [3]]
+    let back: Vec<Vec<u32>> = Bson.from_bson(Bson.to_bson(nested.clone())?)?
+    assert back == nested
+}
+
+test "bson: vec reports the first bad element and non-arrays" {
+    rejects<Vec<i32>>(Value.Array([Value.Int32(1), Value.String("x")]), BsonError.TypeMismatch)
+    rejects<Vec<i32>>(Value.Int32(1), BsonError.TypeMismatch)
+    rejects<Vec<i32>>(Value.Array([Value.Int64(99999999999i64)]), BsonError.OutOfRange)
+}
+
+// ---- Option ----
+
+test "bson: option encodes Null and decodes Null or a value" {
+    let some: Option<i32> = .Some(7)
+    let none: Option<i32> = .None
+    assert Bson.to_bson(some)? == Value.Int32(7)
+    assert Bson.to_bson(none)? == Value.Null
+    let a: Option<i32> = Bson.from_bson(Value.Null)?
+    let b: Option<i32> = Bson.from_bson(Value.Int32(9))?
+    assert a is .None
+    assert b is .Some(n) && n == 9i32
+    rejects<Option<i32>>(Value.String("x"), BsonError.TypeMismatch)
+}
+
+test "bson: option knows its absence and that None is omitted" {
+    let a: Option<str> = Bson.absent()?
+    assert a is .None
+    let some: Option<str> = .Some("x")
+    let none: Option<str> = .None
+    assert !Bson.is_omitted(some)
+    assert Bson.is_omitted(none)
+}
+
+test "bson: required types have no absence and are never omitted" {
+    let r: Result<i32, BsonError> = try Bson.absent()
+    assert r is .Err(e) && e == BsonError.MissingField
+    assert !Bson.is_omitted(5i32)
+    assert !Bson.is_omitted("s")
+}
+
+test "bson: option of vec and vec of option compose" {
+    let v: Vec<Option<i32>> = [.Some(1), .None, .Some(3)]
+    let enc = Bson.to_bson(v)?
+    assert enc == Value.Array([Value.Int32(1), Value.Null, Value.Int32(3)])
+    let back: Vec<Option<i32>> = Bson.from_bson(enc)?
+    assert back.len() == 3u64
+    assert back[1] is .None
+}

@@ -1,0 +1,178 @@
+namespace mongo.bson
+
+@derive(mongo.bson.Bson)
+pub struct Address {
+    city: str,
+    zip: u32,
+}
+
+@derive(mongo.bson.Bson)
+pub struct User {
+    @mongo.bson.Bson(rename: "_id")
+    id: ObjectId,
+    name: str,
+    age: Option<i32>,
+    tags: Vec<str>,
+    address: Address,
+    @mongo.bson.Bson(skip)
+    cache: str,
+}
+
+priv fn sample() -> User fails { ObjectIdError } {
+    User {
+        id: ObjectId.parse("507f1f77bcf86cd799439011")?,
+        name: "ada",
+        age: .Some(36),
+        tags: ["a", "b"],
+        address: Address { city: "Lima", zip: 15001 },
+        cache: "ignored",
+    }
+}
+
+/// The document inside a `Value`, failing the test if it is anything else.
+priv fn as_doc(v: Value) -> Document {
+    match v {
+        .Document(d) => d.clone(),
+        _ => { assert false
+               Document.new() }
+    }
+}
+
+test "derive: a struct encodes to a document in field order" {
+    let doc = as_doc(Bson.to_bson(sample()?)?)
+    assert doc.len() == 5u64
+    assert doc.fields[0].0 == "_id"
+    assert doc.fields[1].0 == "name"
+    assert doc.fields[2].0 == "age"
+    assert doc.fields[3].0 == "tags"
+    assert doc.fields[4].0 == "address"
+}
+
+// Expected bytes come from the official pymongo `bson` package for the same document.
+test "derive: the encoded bytes match pymongo" {
+    let bytes = as_doc(Bson.to_bson(sample()?)?).to_bytes()?
+    assert std.enc.hex_str(bytes) == "74000000075f696400507f1f77bcf86cd799439011026e616d65000400000061646100106167650024000000047461677300170000000230000200000061000231000200000062000003616464726573730021000000026369747900050000004c696d6100127a697000993a0000000000000000"
+}
+
+test "derive: a None option is left out of the document" {
+    let u = sample()?
+    u.age = .None
+    let bytes = as_doc(Bson.to_bson(u)?).to_bytes()?
+    assert std.enc.hex_str(bytes) == "6b000000075f696400507f1f77bcf86cd799439011026e616d65000400000061646100047461677300170000000230000200000061000231000200000062000003616464726573730021000000026369747900050000004c696d6100127a697000993a0000000000000000"
+}
+
+test "derive: decoding pymongo bytes rebuilds the struct" {
+    let bytes = std.enc.hex_decode_vec("74000000075f696400507f1f77bcf86cd799439011026e616d65000400000061646100106167650024000000047461677300170000000230000200000061000231000200000062000003616464726573730021000000026369747900050000004c696d6100127a697000993a0000000000000000")?
+    let u: User = Bson.from_bson(Value.Document(Document.from_bytes(bytes)?))?
+    assert u.name == "ada"
+    assert u.age is .Some(n) && n == 36i32
+    assert u.tags == ["a", "b"]
+    assert u.address.city == "Lima"
+    assert u.address.zip == 15001u32
+    assert u.id.to_hex() == "507f1f77bcf86cd799439011"
+    assert u.cache == ""
+}
+
+test "derive: a missing option field decodes to None" {
+    let bytes = std.enc.hex_decode_vec("6b000000075f696400507f1f77bcf86cd799439011026e616d65000400000061646100047461677300170000000230000200000061000231000200000062000003616464726573730021000000026369747900050000004c696d6100127a697000993a0000000000000000")?
+    let u: User = Bson.from_bson(Value.Document(Document.from_bytes(bytes)?))?
+    assert u.age is .None
+}
+
+test "derive: a missing required field fails MissingField" {
+    let d = Document.new().with("_id", Value.ObjectId(ObjectId.zero()))
+    let r: Result<User, BsonError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e == BsonError.MissingField
+}
+
+test "derive: a field with the wrong type fails TypeMismatch" {
+    let d = Document.new()
+        .with("_id", Value.ObjectId(ObjectId.zero()))
+        .with("name", Value.Int32(1))
+    let r: Result<User, BsonError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e == BsonError.TypeMismatch
+}
+
+test "derive: a non-document value fails TypeMismatch" {
+    let r: Result<User, BsonError> = try Bson.from_bson(Value.Int32(1))
+    assert r is .Err(e) && e == BsonError.TypeMismatch
+}
+
+test "derive: a number out of range fails OutOfRange" {
+    let d = Document.new().with("city", Value.String("x")).with("zip", Value.Int64(-1))
+    let r: Result<Address, BsonError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e == BsonError.OutOfRange
+}
+
+test "derive: round trip through bytes" {
+    let u = sample()?
+    let bytes = as_doc(Bson.to_bson(u.clone())?).to_bytes()?
+    let back: User = Bson.from_bson(Value.Document(Document.from_bytes(bytes)?))?
+    assert back.name == u.name
+    assert back.address.zip == u.address.zip
+    assert back.tags == u.tags
+}
+
+test "derive: skip leaves the field out and decodes to its absence" {
+    let u = sample()?
+    let doc = as_doc(Bson.to_bson(u)?)
+    assert doc.get_view("cache") is .None
+}
+
+test "derive: rename uses the new key both ways" {
+    let doc = as_doc(Bson.to_bson(sample()?)?)
+    assert doc.get_view("_id") is .Some(_)
+    assert doc.get_view("id") is .None
+}
+
+@derive(mongo.bson.Bson)
+pub struct Wide {
+    a: i32,
+    b: i64,
+    c: u32,
+    d: u64,
+    e: f64,
+    f: bool,
+    g: str,
+    h: Option<str>,
+    i: Vec<i32>,
+    j: Option<Vec<u32>>,
+}
+
+priv fn gen_wide(mut t: std.Tape) -> Wide {
+    Wide {
+        a: t.int_span(-2_000_000_000i64, 2_000_000_000i64).to_i32(),
+        b: t.int_span(-9_000_000_000_000i64, 9_000_000_000_000i64),
+        c: t.pick(4_000_000_000u64).to_u32(),
+        d: t.pick(9_000_000_000_000u64),
+        e: std.f64.from_bits(t.pick_any() & 0x7fefffffffffffffu64),
+        f: t.pick(2u64) == 1u64,
+        g: t.utf8(8u64),
+        h: if t.pick(2u64) == 1u64 { Option.Some(t.utf8(4u64)) } else { Option.None },
+        i: t.vec(5u64, { mut tt => tt.int_span(-1000i64, 1000i64).to_i32() }),
+        j: if t.pick(2u64) == 1u64 { Option.Some(t.vec(4u64, { mut tt => tt.pick(1000u64).to_u32() })) } else { Option.None },
+    }
+}
+
+test "derive: property, a struct survives encode, bytes and decode" (seed: u64, mut t: std.Tape) {
+    let w = gen_wide(mut t)
+    let bytes = as_doc(Bson.to_bson(w.clone())?).to_bytes()?
+    let back: Wide = Bson.from_bson(Value.Document(Document.from_bytes(bytes)?))?
+    assert back.a == w.a
+    assert back.b == w.b
+    assert back.c == w.c
+    assert back.d == w.d
+    assert back.e.to_bits() == w.e.to_bits()
+    assert back.f == w.f
+    assert back.g == w.g
+    assert back.h == w.h
+    assert back.i == w.i
+    assert back.j == w.j
+}
+
+test "derive: property, None options never appear as keys" (seed: u64, mut t: std.Tape) {
+    let w = gen_wide(mut t)
+    let doc = as_doc(Bson.to_bson(w.clone())?)
+    assert (doc.get_view("h") is .Some(_)) == (w.h is .Some(_))
+    assert (doc.get_view("j") is .Some(_)) == (w.j is .Some(_))
+}
