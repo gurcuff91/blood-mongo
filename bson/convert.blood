@@ -9,6 +9,57 @@
 /// document, and a missing field decodes to `None`.
 namespace mongo.bson
 
+/// Why a typed conversion failed.
+@derive(Copy, Eq, Show)
+pub enum ConvertKind {
+    /// A required field is not in the document.
+    MissingField,
+    /// A value has a different BSON type than the Blood type expects.
+    TypeMismatch,
+    /// A number does not fit the target Blood type.
+    OutOfRange,
+}
+
+/// A failed typed conversion and where it happened: `path` is the document key, with `.` between
+/// nested keys and `[i]` for array positions, such as `address.zip` or `items[2].qty`. It is empty
+/// when the value itself, not one of its fields, is the problem.
+@derive(Eq, Show)
+pub struct ConvertError {
+    pub kind: ConvertKind,
+    pub path: str,
+}
+
+/// An error at the value itself, with no path yet.
+pub fn ConvertError.new(kind: ConvertKind) -> ConvertError {
+    ConvertError { kind, path: "" }
+}
+
+/// The same error seen from the field `key` of the enclosing document.
+pub fn ConvertError.at(e: ConvertError, key: str) -> ConvertError {
+    let path = if e.path == "" { key.clone() }
+        else if e.path[0..1] == "[" { "${key}${e.path}" }
+        else { "${key}.${e.path}" }
+    ConvertError { kind: e.kind, path }
+}
+
+/// The same error seen from position `i` of the enclosing array.
+pub fn ConvertError.at_index(e: ConvertError, i: u64) -> ConvertError {
+    let path = if e.path == "" { "[$i]" }
+        else if e.path[0..1] == "[" { "[$i]${e.path}" }
+        else { "[$i].${e.path}" }
+    ConvertError { kind: e.kind, path }
+}
+
+/// A readable one-line description, such as `type mismatch at address.zip`.
+pub fn ConvertError.describe(e: ConvertError) -> str {
+    let what = match e.kind {
+        .MissingField => "missing field",
+        .TypeMismatch => "type mismatch",
+        .OutOfRange => "number out of range",
+    }
+    if e.path == "" { what } else { "${what} at ${e.path}" }
+}
+
 /// Attributes for a field: `@mongo.bson.Bson(rename: "_id")`, `@mongo.bson.Bson(skip)`.
 pub struct BsonAttrs {
     /// The key used in the document instead of the field's name.
@@ -17,14 +68,14 @@ pub struct BsonAttrs {
     pub skip: bool = false,
 }
 
-@deriver(mongo.bson.derive_bson, attrs: mongo.bson.BsonAttrs, uses: [mongo.bson.doc_start, mongo.bson.doc_put, mongo.bson.doc_finish, mongo.bson.doc_field, mongo.bson.field_or_absent, std.Default])
+@deriver(mongo.bson.derive_bson, attrs: mongo.bson.BsonAttrs, uses: [mongo.bson.doc_start, mongo.bson.doc_put, mongo.bson.doc_finish, mongo.bson.doc_field, mongo.bson.field_or_absent, mongo.bson.encode_field, std.Default])
 pub trait Bson {
     /// The BSON form of `x`.
-    fn to_bson(x: Self) -> Value fails { BsonError };
+    fn to_bson(x: Self) -> Value fails { ConvertError };
     /// Reads `Self` back from a BSON value.
-    fn from_bson(v: Value) -> Self from {} fails { BsonError };
+    fn from_bson(v: Value) -> Self from {} fails { ConvertError };
     /// What a missing field decodes to. Fails `MissingField` unless the type has a natural absence.
-    fn absent() -> Self from {} fails { BsonError } { fail BsonError.MissingField }
+    fn absent() -> Self from {} fails { ConvertError } { fail ConvertError.new(ConvertKind.MissingField) }
     /// Whether `x` should be left out of the document.
     fn is_omitted(x: Self) -> bool { false }
 }
@@ -33,70 +84,70 @@ pub trait Bson {
 
 /// A double that holds a whole number exactly, as an `i64`. Fractions, NaN, infinities and values
 /// outside the exactly representable `i64` range fail `OutOfRange`.
-priv fn whole_i64(d: f64) -> i64 fails { BsonError } {
+priv fn whole_i64(d: f64) -> i64 fails { ConvertError } {
     // 2^63 as a double; anything at or beyond it does not fit, and NaN fails every comparison.
-    if !(d >= -9223372036854775808.0 && d < 9223372036854775808.0) { fail BsonError.OutOfRange }
+    if !(d >= -9223372036854775808.0 && d < 9223372036854775808.0) { fail ConvertError.new(ConvertKind.OutOfRange) }
     let n = d.to_i64()
-    if n.to_f64() != d { fail BsonError.OutOfRange }
+    if n.to_f64() != d { fail ConvertError.new(ConvertKind.OutOfRange) }
     n
 }
 
 /// Any numeric BSON value as an `i64`, when it holds one exactly.
-priv fn numeric_i64(v: Value) -> i64 fails { BsonError } {
+priv fn numeric_i64(v: Value) -> i64 fails { ConvertError } {
     match v {
         .Int32(n) => n.to_i64(),
         .Int64(n) => n,
         .Double(d) => whole_i64(d)?,
-        _ => fail BsonError.TypeMismatch,
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
     }
 }
 
-priv fn fit_i32(n: i64) -> i32 fails { BsonError } {
-    if n < -2147483648i64 || n > 2147483647i64 { fail BsonError.OutOfRange }
+priv fn fit_i32(n: i64) -> i32 fails { ConvertError } {
+    if n < -2147483648i64 || n > 2147483647i64 { fail ConvertError.new(ConvertKind.OutOfRange) }
     n.to_i32()
 }
 
-priv fn fit_u32(n: i64) -> u32 fails { BsonError } {
-    if n < 0i64 || n > 4294967295i64 { fail BsonError.OutOfRange }
+priv fn fit_u32(n: i64) -> u32 fails { ConvertError } {
+    if n < 0i64 || n > 4294967295i64 { fail ConvertError.new(ConvertKind.OutOfRange) }
     n.to_u32()
 }
 
-priv fn fit_u64(n: i64) -> u64 fails { BsonError } {
-    if n < 0i64 { fail BsonError.OutOfRange }
+priv fn fit_u64(n: i64) -> u64 fails { ConvertError } {
+    if n < 0i64 { fail ConvertError.new(ConvertKind.OutOfRange) }
     n.to_u64()
 }
 
 impl Bson for i32 {
-    fn to_bson(x: i32) -> Value fails { BsonError } { Value.Int32(x) }
-    fn from_bson(v: Value) -> i32 fails { BsonError } { fit_i32(numeric_i64(v)?)? }
+    fn to_bson(x: i32) -> Value fails { ConvertError } { Value.Int32(x) }
+    fn from_bson(v: Value) -> i32 fails { ConvertError } { fit_i32(numeric_i64(v)?)? }
 }
 
 impl Bson for i64 {
-    fn to_bson(x: i64) -> Value fails { BsonError } { Value.Int64(x) }
-    fn from_bson(v: Value) -> i64 fails { BsonError } { numeric_i64(v)? }
+    fn to_bson(x: i64) -> Value fails { ConvertError } { Value.Int64(x) }
+    fn from_bson(v: Value) -> i64 fails { ConvertError } { numeric_i64(v)? }
 }
 
 impl Bson for u32 {
-    fn to_bson(x: u32) -> Value fails { BsonError } { Value.Int64(x.to_i64()) }
-    fn from_bson(v: Value) -> u32 fails { BsonError } { fit_u32(numeric_i64(v)?)? }
+    fn to_bson(x: u32) -> Value fails { ConvertError } { Value.Int64(x.to_i64()) }
+    fn from_bson(v: Value) -> u32 fails { ConvertError } { fit_u32(numeric_i64(v)?)? }
 }
 
 impl Bson for u64 {
-    fn to_bson(x: u64) -> Value fails { BsonError } {
-        if x > 9223372036854775807u64 { fail BsonError.OutOfRange }
+    fn to_bson(x: u64) -> Value fails { ConvertError } {
+        if x > 9223372036854775807u64 { fail ConvertError.new(ConvertKind.OutOfRange) }
         Value.Int64(x.to_i64())
     }
-    fn from_bson(v: Value) -> u64 fails { BsonError } { fit_u64(numeric_i64(v)?)? }
+    fn from_bson(v: Value) -> u64 fails { ConvertError } { fit_u64(numeric_i64(v)?)? }
 }
 
 impl Bson for f64 {
-    fn to_bson(x: f64) -> Value fails { BsonError } { Value.Double(x) }
-    fn from_bson(v: Value) -> f64 fails { BsonError } {
+    fn to_bson(x: f64) -> Value fails { ConvertError } { Value.Double(x) }
+    fn from_bson(v: Value) -> f64 fails { ConvertError } {
         match v {
             .Double(d) => d,
             .Int32(n) => n.to_f64(),
             .Int64(n) => n.to_f64(),
-            _ => fail BsonError.TypeMismatch,
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
         }
     }
 }
@@ -104,62 +155,78 @@ impl Bson for f64 {
 // ---- Scalars and BSON types ----
 
 impl Bson for bool {
-    fn to_bson(x: bool) -> Value fails { BsonError } { Value.Bool(x) }
-    fn from_bson(v: Value) -> bool fails { BsonError } {
-        match v { .Bool(b) => b, _ => fail BsonError.TypeMismatch }
+    fn to_bson(x: bool) -> Value fails { ConvertError } { Value.Bool(x) }
+    fn from_bson(v: Value) -> bool fails { ConvertError } {
+        match v { .Bool(b) => b, _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
     }
 }
 
 impl Bson for str {
-    fn to_bson(x: str) -> Value fails { BsonError } { Value.String(x.clone()) }
-    fn from_bson(v: Value) -> str fails { BsonError } {
-        match v { .String(s) => s.clone(), _ => fail BsonError.TypeMismatch }
+    fn to_bson(x: str) -> Value fails { ConvertError } { Value.String(x.clone()) }
+    fn from_bson(v: Value) -> str fails { ConvertError } {
+        match v { .String(s) => s.clone(), _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
     }
 }
 
 impl Bson for ObjectId {
-    fn to_bson(x: ObjectId) -> Value fails { BsonError } { Value.ObjectId(x) }
-    fn from_bson(v: Value) -> ObjectId fails { BsonError } {
-        match v { .ObjectId(id) => id, _ => fail BsonError.TypeMismatch }
+    fn to_bson(x: ObjectId) -> Value fails { ConvertError } { Value.ObjectId(x) }
+    fn from_bson(v: Value) -> ObjectId fails { ConvertError } {
+        match v { .ObjectId(id) => id, _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
     }
 }
 
 impl Bson for Binary {
-    fn to_bson(x: Binary) -> Value fails { BsonError } { Value.Binary(x.clone()) }
-    fn from_bson(v: Value) -> Binary fails { BsonError } {
-        match v { .Binary(b) => b.clone(), _ => fail BsonError.TypeMismatch }
+    fn to_bson(x: Binary) -> Value fails { ConvertError } { Value.Binary(x.clone()) }
+    fn from_bson(v: Value) -> Binary fails { ConvertError } {
+        match v { .Binary(b) => b.clone(), _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
     }
 }
 
 impl Bson for Document {
-    fn to_bson(x: Document) -> Value fails { BsonError } { Value.Document(x.clone()) }
-    fn from_bson(v: Value) -> Document fails { BsonError } {
-        match v { .Document(d) => d.clone(), _ => fail BsonError.TypeMismatch }
+    fn to_bson(x: Document) -> Value fails { ConvertError } { Value.Document(x.clone()) }
+    fn from_bson(v: Value) -> Document fails { ConvertError } {
+        match v { .Document(d) => d.clone(), _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
     }
 }
 
 /// Any BSON value passes through unchanged, for fields whose shape is not known in advance.
 impl Bson for Value {
-    fn to_bson(x: Value) -> Value fails { BsonError } { x.clone() }
-    fn from_bson(v: Value) -> Value fails { BsonError } { v.clone() }
+    fn to_bson(x: Value) -> Value fails { ConvertError } { x.clone() }
+    fn from_bson(v: Value) -> Value fails { ConvertError } { v.clone() }
 }
 
 // ---- Containers ----
 
 impl<T: Bson> Bson for Vec<T> {
-    fn to_bson(x: Vec<T>) -> Value fails { BsonError } {
+    fn to_bson(x: Vec<T>) -> Value fails { ConvertError } {
         let out: Vec<Value> = []
-        for e in x { out.push(Bson.to_bson(e)?) }
+        let i: u64 = 0
+        for e in x {
+            let enc = try Bson.to_bson(e)
+            match enc {
+                .Ok(v) => out.push(v),
+                .Err(err) => fail err.at_index(i),
+            }
+            i = i + 1u64
+        }
         Value.Array(out)
     }
-    fn from_bson(v: Value) -> Vec<T> fails { BsonError } {
+    fn from_bson(v: Value) -> Vec<T> fails { ConvertError } {
         match v {
             .Array(items) => {
                 let out: Vec<T> = []
-                for i in items { out.push(Bson.from_bson(i.clone())?) }
+                let n: u64 = 0
+                for item in items {
+                    let dec: Result<T, ConvertError> = try Bson.from_bson(item.clone())
+                    match dec {
+                        .Ok(v) => out.push(v),
+                        .Err(err) => fail err.at_index(n),
+                    }
+                    n = n + 1u64
+                }
                 out
             }
-            _ => fail BsonError.TypeMismatch,
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
         }
     }
 }
@@ -167,13 +234,13 @@ impl<T: Bson> Bson for Vec<T> {
 /// `None` is a missing field when it sits in a struct, and `Null` anywhere else. Decoding accepts
 /// both a missing field and an explicit `Null` as `None`.
 impl<T: Bson> Bson for Option<T> {
-    fn to_bson(x: Option<T>) -> Value fails { BsonError } {
+    fn to_bson(x: Option<T>) -> Value fails { ConvertError } {
         if x is .Some(v) { Bson.to_bson(v)? } else { Value.Null }
     }
-    fn from_bson(v: Value) -> Option<T> fails { BsonError } {
+    fn from_bson(v: Value) -> Option<T> fails { ConvertError } {
         if v == Value.Null { Option.None } else { Option.Some(Bson.from_bson(v)?) }
     }
-    fn absent() -> Option<T> fails { BsonError } { Option.None }
+    fn absent() -> Option<T> fails { ConvertError } { Option.None }
     fn is_omitted(x: Option<T>) -> bool { x is .None }
 }
 
@@ -195,20 +262,41 @@ pub fn doc_finish(move fields: Vec<(str, Value)>) -> Value {
 
 /// The value stored under `key` in a document value, or `None` when it is missing.
 /// Fails `TypeMismatch` if `v` is not a document.
-pub fn doc_field(v: Value, key: str) -> Option<Value> fails { BsonError } {
+pub fn doc_field(v: Value, key: str) -> Option<Value> fails { ConvertError } {
     match v {
         .Document(d) => {
             if d.get_view(key) is .Some(found) { Option.Some(found.to_owned()) } else { Option.None }
         }
-        _ => fail BsonError.TypeMismatch,
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
     }
 }
 
 /// The value stored under `key`, or `None` when it is missing, or an `Err` if `v` is not a document.
 /// Used by derived `from_bson`.
-pub fn field_or_absent<T: Bson>(v: Value, key: str) -> T fails { BsonError } {
+pub fn field_or_absent<T: Bson>(v: Value, key: str) -> T fails { ConvertError } {
     let found = doc_field(v, key)?
-    if found is .Some(inner) { Bson.from_bson(inner)? } else { Bson.absent()? }
+    if found is .Some(inner) {
+        let dec: Result<T, ConvertError> = try Bson.from_bson(inner)
+        match dec {
+            .Ok(x) => x,
+            .Err(err) => fail err.at(key),
+        }
+    } else {
+        let abs: Result<T, ConvertError> = try Bson.absent()
+        match abs {
+            .Ok(x) => x,
+            .Err(err) => fail err.at(key),
+        }
+    }
+}
+
+/// Encodes one field value, naming the field when it cannot be written. Used by derived `to_bson`.
+pub fn encode_field<T: Bson>(x: T, key: str) -> Value fails { ConvertError } {
+    let enc = try Bson.to_bson(x)
+    match enc {
+        .Ok(v) => v,
+        .Err(err) => fail err.at(key),
+    }
 }
 
 @budget(max_steps: 4000000)
@@ -218,12 +306,19 @@ pub fn derive_bson(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let start_fn = std.meta.declared_use(s, "mongo.bson.doc_start")?
     let put_fn = std.meta.declared_use(s, "mongo.bson.doc_put")?
     let finish_fn = std.meta.declared_use(s, "mongo.bson.doc_finish")?
+    let enc_fn = std.meta.declared_use(s, "mongo.bson.encode_field")?
     let acc: std.meta.Expr = quote { $start_fn() }
     for f in s.fields() {
         if std.meta.attr_bool(f.attrs, "skip")? { continue }
         let key: str = std.meta.attr_str(f.attrs, "rename", f.name)?
         let fe = std.meta.field_expr(mut b, x, f.name)
-        let enc = std.meta.trait_call(mut b, s.trait_def, "to_bson", [std.meta.read_arg(fe)])
+        let enc = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: enc_fn,
+            type_args: [f.ty],
+            has_member: false,
+            member: "",
+            args: [std.meta.read_arg(fe), std.meta.read_arg(std.meta.str_lit(mut b, key.clone()))],
+        })
         let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
         let fe2 = std.meta.field_expr(mut b, x, f.name)
         let omit = std.meta.trait_call(mut b, s.trait_def, "is_omitted", [std.meta.read_arg(fe2)])

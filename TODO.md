@@ -13,7 +13,6 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] **Typed encoding: unknown fields.** Extra keys in the document are ignored when decoding;
       add an opt-in strict mode.
 - [ ] **Typed encoding: generic structs** (`struct Page<T>`) are untested.
-- [ ] **Typed encoding: error context.** Errors do not say which field failed; add the field path.
 - [ ] **Extended JSON (canonical and relaxed), lives in `bson/`.** NOT part of the BSON standard
       (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
       (`EJSON`) all ship it inside their BSON package. Low priority. Oracle behaviour for both

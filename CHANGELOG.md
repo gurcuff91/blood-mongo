@@ -36,4 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A `None` option is left out of the document and a missing field decodes to `None`. A `u64`
   above `i64::MAX` fails `OutOfRange`; decoding accepts any numeric BSON type that holds the value
   exactly. New errors: `MissingField`, `TypeMismatch`, `OutOfRange`.
+- Typed conversion errors now say where they happened. `Bson.to_bson` and `Bson.from_bson` fail with
+  `ConvertError { kind, path }`, where `kind` is `MissingField`, `TypeMismatch` or `OutOfRange` and
+  `path` reads like `lines[1].qty`. `BsonError` is back to describing only the binary format, so
+  `MissingField`, `TypeMismatch` and `OutOfRange` moved to `ConvertKind`.
 

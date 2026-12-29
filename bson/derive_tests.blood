@@ -81,27 +81,27 @@ test "derive: a missing option field decodes to None" {
 
 test "derive: a missing required field fails MissingField" {
     let d = Document.new().with("_id", Value.ObjectId(ObjectId.zero()))
-    let r: Result<User, BsonError> = try Bson.from_bson(Value.Document(d))
-    assert r is .Err(e) && e == BsonError.MissingField
+    let r: Result<User, ConvertError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e.kind == ConvertKind.MissingField
 }
 
 test "derive: a field with the wrong type fails TypeMismatch" {
     let d = Document.new()
         .with("_id", Value.ObjectId(ObjectId.zero()))
         .with("name", Value.Int32(1))
-    let r: Result<User, BsonError> = try Bson.from_bson(Value.Document(d))
-    assert r is .Err(e) && e == BsonError.TypeMismatch
+    let r: Result<User, ConvertError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch
 }
 
 test "derive: a non-document value fails TypeMismatch" {
-    let r: Result<User, BsonError> = try Bson.from_bson(Value.Int32(1))
-    assert r is .Err(e) && e == BsonError.TypeMismatch
+    let r: Result<User, ConvertError> = try Bson.from_bson(Value.Int32(1))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch
 }
 
 test "derive: a number out of range fails OutOfRange" {
     let d = Document.new().with("city", Value.String("x")).with("zip", Value.Int64(-1))
-    let r: Result<Address, BsonError> = try Bson.from_bson(Value.Document(d))
-    assert r is .Err(e) && e == BsonError.OutOfRange
+    let r: Result<Address, ConvertError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e.kind == ConvertKind.OutOfRange
 }
 
 test "derive: round trip through bytes" {
@@ -175,4 +175,108 @@ test "derive: property, None options never appear as keys" (seed: u64, mut t: st
     let doc = as_doc(Bson.to_bson(w.clone())?)
     assert (doc.get_view("h") is .Some(_)) == (w.h is .Some(_))
     assert (doc.get_view("j") is .Some(_)) == (w.j is .Some(_))
+}
+
+// ---- Where a derived decode failed ----
+
+@derive(mongo.bson.Bson)
+pub struct Line { sku: str, qty: u32 }
+
+@derive(mongo.bson.Bson)
+pub struct Order {
+    id: i64,
+    lines: Vec<Line>,
+    ship: Address,
+}
+
+priv fn order_doc(move lines: Vec<Value>, move zip: Value) -> Value {
+    let ship = Document.new().with("city", Value.String("Lima")).with("zip", zip)
+    Value.Document(Document.new()
+        .with("id", Value.Int64(1))
+        .with("lines", Value.Array(lines))
+        .with("ship", Value.Document(ship)))
+}
+
+priv fn line(sku: str, move qty: Value) -> Value {
+    Value.Document(Document.new().with("sku", Value.String(sku.clone())).with("qty", qty))
+}
+
+priv fn order_fails_at(v: Value, kind: ConvertKind, path: str) {
+    let r: Result<Order, ConvertError> = try Bson.from_bson(v)
+    assert r is .Err(e) && e.kind == kind && e.path == path
+}
+
+test "derive: a bad top-level field names itself" {
+    let v = Value.Document(Document.new().with("id", Value.String("x")))
+    order_fails_at(v, ConvertKind.TypeMismatch, "id")
+}
+
+test "derive: a missing top-level field names itself" {
+    let v = Value.Document(Document.new().with("id", Value.Int64(1)))
+    order_fails_at(v, ConvertKind.MissingField, "lines")
+}
+
+test "derive: a nested struct field gets a dotted path" {
+    let v = order_doc([], Value.Int64(-5))
+    order_fails_at(v, ConvertKind.OutOfRange, "ship.zip")
+}
+
+test "derive: a field inside an array element gets an indexed path" {
+    let ok = line("a", Value.Int32(1))
+    let bad = line("b", Value.String("many"))
+    let v = order_doc([ok, bad], Value.Int64(5))
+    order_fails_at(v, ConvertKind.TypeMismatch, "lines[1].qty")
+}
+
+test "derive: a missing field inside an array element gets an indexed path" {
+    let incomplete = Value.Document(Document.new().with("sku", Value.String("a")))
+    let v = order_doc([incomplete], Value.Int64(5))
+    order_fails_at(v, ConvertKind.MissingField, "lines[0].qty")
+}
+
+test "derive: the first failing field in declaration order is reported" {
+    let v = Value.Document(Document.new().with("id", Value.String("x")).with("lines", Value.Int32(1)))
+    order_fails_at(v, ConvertKind.TypeMismatch, "id")
+}
+
+test "derive: a renamed field reports its document key" {
+    let r: Result<User, ConvertError> = try Bson.from_bson(Value.Document(Document.new().with("_id", Value.Int32(1))))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "_id"
+}
+
+// ---- Where a derived encode failed ----
+// A `u64` above i64::MAX is the one value that cannot be written.
+
+@derive(mongo.bson.Bson)
+pub struct Counter { name: str, hits: u64 }
+
+@derive(mongo.bson.Bson)
+pub struct Report { title: str, counters: Vec<Counter>, total: u64 }
+
+priv fn encode_fails_at(r: Report, path: str) {
+    let out: Result<Value, ConvertError> = try Bson.to_bson(r)
+    assert out is .Err(e) && e.kind == ConvertKind.OutOfRange && e.path == path
+}
+
+test "derive: encoding names the field that cannot be written" {
+    let r = Report { title: "t", counters: [], total: 9223372036854775808u64 }
+    encode_fails_at(r, "total")
+}
+
+test "derive: encoding inside an array element gets an indexed path" {
+    let ok = Counter { name: "a", hits: 1 }
+    let bad = Counter { name: "b", hits: 9223372036854775808u64 }
+    let r = Report { title: "t", counters: [ok, bad], total: 1 }
+    encode_fails_at(r, "counters[1].hits")
+}
+
+test "derive: encoding the first array element reports index zero" {
+    let bad = Counter { name: "b", hits: 9223372036854775808u64 }
+    encode_fails_at(Report { title: "t", counters: [bad], total: 1 }, "counters[0].hits")
+}
+
+test "derive: a valid report still encodes" {
+    let r = Report { title: "t", counters: [Counter { name: "a", hits: 9223372036854775807u64 }], total: 0 }
+    let out: Result<Value, ConvertError> = try Bson.to_bson(r)
+    assert out is .Ok(_)
 }
