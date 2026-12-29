@@ -45,4 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unnamed fields are `{ "Name": [a, b] }` and named fields are `{ "Name": { ... } }`.
   `@mongo.bson.Bson(rename: ...)` works on variants and on their fields, and `skip` on fields.
   Errors carry a path, such as `Pair.1` or `Rect`.
+- More `Bson` field types: `i8`, `u8`, `i16`, `u16` (written as `Int32`), `f32` (widened to `Double`,
+  and only read back from a `Double` that narrows exactly), `DateTime`, `Timestamp`, `Bytes`
+  (generic `Binary`), `Decimal128`, `Regex`, `()`, `std.OrderedMap<str, T>` (a document, in order),
+  tuples of two to four elements (an array of exactly that length) and `Box<T>` (its content), so
+  recursive types work.
 

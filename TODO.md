@@ -7,8 +7,10 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] **Typed encoding: other enum representations.** The default is externally tagged, like the
       official Rust driver. Add attributes for internally tagged (`{ "type": "Rect", ... }`),
       adjacently tagged and untagged forms, and for storing a unit-only enum as an integer.
-- [ ] **Typed encoding: more field types.** Missing `i8`, `i16`, `u8`, `u16`, `f32`, `Map<str, T>`,
-      `DateTime`, `Timestamp`, `Decimal128`, `Regex`, tuples, `Box<T>`, `Vec<u8>` as `Binary`.
+- [ ] **Typed encoding: remaining field types.** `Set<T>`, `Map` with non-string keys (integers as
+      stringified keys, like serde), `char`, `std.Duration`, `std.time.Timestamp`, `Rc`/`Shared`,
+      `std.Redacted<T>`, fixed-size arrays `[T; N]`, and `Vec<u8>` as `Binary` (needs an attribute
+      because `Vec<T>` and `Vec<u8>` impls overlap in Blood: `ambiguous_impl`).
 - [ ] **Typed encoding: attributes.** Only `rename` and `skip` exist. Candidates: `default` (value
       for a missing field), `flatten`, `skip_if` and `deny_unknown_fields`.
 - [ ] **Typed encoding: unknown fields.** Extra keys in the document are ignored when decoding;

@@ -280,3 +280,62 @@ test "derive: a valid report still encodes" {
     let out: Result<Value, ConvertError> = try Bson.to_bson(r)
     assert out is .Ok(_)
 }
+
+// ---- Every field type together ----
+
+@derive(mongo.bson.Bson)
+pub struct Everything {
+    a: i8,
+    b: u8,
+    c: i16,
+    d: u16,
+    e: f32,
+    when: DateTime,
+    stamp: Timestamp,
+    raw: Bytes,
+    pair: (i32, str),
+    scores: std.OrderedMap<str, i32>,
+    inner: Option<Box<Everything>>,
+}
+
+priv fn gen_everything(mut t: std.Tape, depth: u64) -> Everything {
+    let scores: std.OrderedMap<str, i32> = std.OrderedMap.new()
+    let n = t.pick(4u64)
+    for i in 0..n { scores.insert("k$i", t.int_span(-1000i64, 1000i64).to_i32()) }
+    let inner: Option<Box<Everything>> = if depth < 2u64 && t.pick(2u64) == 1u64 {
+        Option.Some(Box.new(gen_everything(mut t, depth + 1u64)))
+    } else { Option.None }
+    Everything {
+        a: t.int_span(-128i64, 127i64).to_i8(),
+        b: t.pick(256u64).to_u8(),
+        c: t.int_span(-32768i64, 32767i64).to_i16(),
+        d: t.pick(65536u64).to_u16(),
+        e: std.f32.from_bits(t.pick(0x7f7fffffu64).to_u32()),
+        when: DateTime.from_millis(t.int_span(-9_000_000_000_000_000i64, 9_000_000_000_000_000i64)),
+        stamp: Timestamp.new(t.pick(4294967296u64).to_u32(), t.pick(4294967296u64).to_u32()),
+        raw: Bytes { data: t.bytes(6u64) },
+        pair: (t.int_span(-100i64, 100i64).to_i32(), t.utf8(3u64)),
+        scores,
+        inner,
+    }
+}
+
+priv fn same_everything(x: Everything, y: Everything) -> bool {
+    if x.a != y.a || x.b != y.b || x.c != y.c || x.d != y.d { return false }
+    if x.e.to_bits() != y.e.to_bits() { return false }
+    if x.when != y.when || x.stamp != y.stamp || x.raw != y.raw { return false }
+    if x.pair.0 != y.pair.0 || x.pair.1 != y.pair.1 { return false }
+    if x.scores.len() != y.scores.len() { return false }
+    if x.inner is .Some(xi) {
+        if y.inner is .Some(yi) { return same_everything(xi.get(), yi.get()) }
+        return false
+    }
+    y.inner is .None
+}
+
+test "derive: property, every supported field type survives bytes" (seed: u64, mut t: std.Tape) {
+    let e = gen_everything(mut t, 0u64)
+    let doc = as_doc(Bson.to_bson(e.clone())?)
+    let back: Everything = Bson.from_bson(Value.Document(Document.from_bytes(doc.to_bytes()?)?))?
+    assert same_everything(e, back)
+}

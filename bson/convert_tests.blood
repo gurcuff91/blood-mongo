@@ -254,3 +254,275 @@ test "bson: describe reads naturally" {
     assert ConvertError.new(ConvertKind.TypeMismatch).at("zip").at("address").describe() == "type mismatch at address.zip"
     assert ConvertError.new(ConvertKind.OutOfRange).at_index(1u64).describe() == "number out of range at [1]"
 }
+
+// ---- i8, u8, i16, u16 ----
+
+test "bson: small integers are written as Int32" {
+    assert Bson.to_bson(-128i8)? == Value.Int32(-128)
+    assert Bson.to_bson(255u8)? == Value.Int32(255)
+    assert Bson.to_bson(-32768i16)? == Value.Int32(-32768)
+    assert Bson.to_bson(65535u16)? == Value.Int32(65535)
+}
+
+test "bson: small integer boundaries" {
+    let a: i8 = Bson.from_bson(Value.Int32(-128))?
+    let b: i8 = Bson.from_bson(Value.Int32(127))?
+    assert a == -128i8 && b == 127i8
+    rejects<i8>(Value.Int32(128), ConvertKind.OutOfRange)
+    rejects<i8>(Value.Int32(-129), ConvertKind.OutOfRange)
+    let c: u8 = Bson.from_bson(Value.Int64(255))?
+    assert c == 255u8
+    rejects<u8>(Value.Int32(256), ConvertKind.OutOfRange)
+    rejects<u8>(Value.Int32(-1), ConvertKind.OutOfRange)
+    let d: i16 = Bson.from_bson(Value.Int32(-32768))?
+    let e: i16 = Bson.from_bson(Value.Int32(32767))?
+    assert d == -32768i16 && e == 32767i16
+    rejects<i16>(Value.Int32(32768), ConvertKind.OutOfRange)
+    rejects<i16>(Value.Int32(-32769), ConvertKind.OutOfRange)
+    let f: u16 = Bson.from_bson(Value.Int32(65535))?
+    assert f == 65535u16
+    rejects<u16>(Value.Int32(65536), ConvertKind.OutOfRange)
+    rejects<u16>(Value.Int32(-1), ConvertKind.OutOfRange)
+}
+
+test "bson: small integers read exact doubles and refuse the rest" {
+    let a: u8 = Bson.from_bson(Value.Double(200.0))?
+    assert a == 200u8
+    rejects<u8>(Value.Double(1.5), ConvertKind.OutOfRange)
+    rejects<i16>(Value.String("1"), ConvertKind.TypeMismatch)
+    rejects<u16>(Value.Null, ConvertKind.TypeMismatch)
+}
+
+// ---- f32 ----
+
+test "bson: f32 is widened to a Double" {
+    assert Bson.to_bson(1.5f32)? == Value.Double(1.5)
+    let w = Bson.to_bson(0.1f32)?
+    assert w is .Double(d) && d.to_bits() == 0x3fb99999a0000000u64
+}
+
+test "bson: f32 reads a double that narrows exactly" {
+    let a: f32 = Bson.from_bson(Value.Double(1.5))?
+    assert a == 1.5f32
+    let b: f32 = Bson.from_bson(Bson.to_bson(0.1f32)?)?
+    assert b == 0.1f32
+}
+
+test "bson: f32 refuses a double that would lose precision" {
+    rejects<f32>(Value.Double(0.1), ConvertKind.OutOfRange)
+    rejects<f32>(Value.Double(1e300), ConvertKind.OutOfRange)
+    rejects<f32>(Value.String("x"), ConvertKind.TypeMismatch)
+}
+
+test "bson: f32 keeps NaN and the infinities" {
+    let nan: f32 = Bson.from_bson(Value.Double(std.f64.from_bits(0x7ff8000000000000u64)))?
+    assert nan != nan
+    let inf: f32 = Bson.from_bson(Value.Double(std.f64.from_bits(0x7ff0000000000000u64)))?
+    assert inf.to_bits() == 0x7f800000u32
+    let ninf: f32 = Bson.from_bson(Value.Double(std.f64.from_bits(0xfff0000000000000u64)))?
+    assert ninf.to_bits() == 0xff800000u32
+}
+
+test "bson: f32 reads small integers and refuses ones it cannot hold" {
+    let a: f32 = Bson.from_bson(Value.Int32(16777216))?
+    assert a == 16777216.0f32
+    let b: f32 = Bson.from_bson(Value.Int64(1000))?
+    assert b == 1000.0f32
+    rejects<f32>(Value.Int64(16777217), ConvertKind.OutOfRange)
+}
+
+// ---- DateTime, Timestamp, Bytes, Decimal128, Regex, unit ----
+
+test "bson: datetime is a DateTime value in milliseconds" {
+    assert Bson.to_bson(DateTime.from_millis(1000))? == Value.DateTime(1000)
+    let d: DateTime = Bson.from_bson(Value.DateTime(-5000))?
+    assert d.millis == -5000i64
+    rejects<DateTime>(Value.Int64(1000), ConvertKind.TypeMismatch)
+}
+
+test "bson: datetime keeps the extremes" {
+    let lo: DateTime = Bson.from_bson(Value.DateTime(-9223372036854775808i64))?
+    let hi: DateTime = Bson.from_bson(Value.DateTime(9223372036854775807i64))?
+    assert lo.millis == -9223372036854775808i64
+    assert hi.millis == 9223372036854775807i64
+}
+
+test "bson: timestamp splits seconds and increment" {
+    let t = Timestamp.new(1, 2)
+    assert t.to_u64() == 0x0000000100000002u64
+    assert Bson.to_bson(t)? == Value.Timestamp(0x0000000100000002u64)
+    let back: Timestamp = Bson.from_bson(Value.Timestamp(0xffffffff00000001u64))?
+    assert back.seconds == 4294967295u32
+    assert back.increment == 1u32
+    rejects<Timestamp>(Value.Int64(1), ConvertKind.TypeMismatch)
+}
+
+test "bson: timestamp round trips its extremes" {
+    for t in [Timestamp.new(0, 0), Timestamp.new(4294967295, 4294967295), Timestamp.new(0, 4294967295), Timestamp.new(4294967295, 0)] {
+        assert Timestamp.from_u64(t.to_u64()) == t
+    }
+}
+
+test "bson: bytes are a generic Binary" {
+    let b = Bytes { data: [1u8, 2u8, 3u8] }
+    assert Bson.to_bson(b.clone())? == Value.Binary(Binary { subtype: 0u8, data: [1u8, 2u8, 3u8] })
+    let back: Bytes = Bson.from_bson(Bson.to_bson(b.clone())?)?
+    assert back == b
+    let empty: Bytes = Bson.from_bson(Value.Binary(Binary { subtype: 0u8, data: [] }))?
+    assert empty.data.len() == 0u64
+}
+
+test "bson: bytes accept any binary subtype and refuse other types" {
+    let other: Bytes = Bson.from_bson(Value.Binary(Binary { subtype: 5u8, data: [9u8] }))?
+    assert other.data == [9u8]
+    rejects<Bytes>(Value.Array([Value.Int32(1)]), ConvertKind.TypeMismatch)
+    rejects<Bytes>(Value.String("x"), ConvertKind.TypeMismatch)
+}
+
+test "bson: decimal128, regex and unit" {
+    let d = Decimal128 { bytes: [7u8; 16] }
+    let d2: Decimal128 = Bson.from_bson(Bson.to_bson(d)?)?
+    assert d2 == d
+    rejects<Decimal128>(Value.Double(1.0), ConvertKind.TypeMismatch)
+    let r = Regex { pattern: "a+", options: "i" }
+    let r2: Regex = Bson.from_bson(Bson.to_bson(r.clone())?)?
+    assert r2 == r
+    rejects<Regex>(Value.String("a+"), ConvertKind.TypeMismatch)
+    assert Bson.to_bson(())? == Value.Null
+    let u: () = Bson.from_bson(Value.Null)?
+    assert u == ()
+    rejects<()>(Value.Int32(0), ConvertKind.TypeMismatch)
+}
+
+// ---- Maps ----
+
+priv fn map_of(pairs: Vec<(str, i32)>) -> std.OrderedMap<str, i32> {
+    let m: std.OrderedMap<str, i32> = std.OrderedMap.new()
+    for p in pairs { m.insert(p.0.clone(), p.1) }
+    m
+}
+
+test "bson: a map is a document in insertion order" {
+    let m = map_of([("a", 1), ("b", 2)])
+    let d = Document.new().with("a", Value.Int32(1)).with("b", Value.Int32(2))
+    assert Bson.to_bson(m)? == Value.Document(d)
+}
+
+test "bson: a map keeps order that differs from sorted order" {
+    let m = map_of([("z", 1), ("a", 2), ("m", 3)])
+    let v = Bson.to_bson(m)?
+    if v is .Document(d) {
+        assert d.fields[0].0 == "z"
+        assert d.fields[1].0 == "a"
+        assert d.fields[2].0 == "m"
+    } else { assert false }
+}
+
+test "bson: an empty map is an empty document" {
+    let m: std.OrderedMap<str, i32> = std.OrderedMap.new()
+    assert Bson.to_bson(m)? == Value.Document(Document.new())
+}
+
+test "bson: a map reads back from bytes in document order" {
+    let bytes = std.enc.hex_decode_vec("1b000000036d001300000010610001000000106200020000000000")?
+    let doc = Document.from_bytes(bytes)?
+    let found = doc.get_view("m")
+    if found is .Some(v) {
+        let m: std.OrderedMap<str, i32> = Bson.from_bson(v.to_owned())?
+        assert m.len() == 2u64
+        let back = Bson.to_bson(m)?
+        assert back == v.to_owned()
+    } else { assert false }
+}
+
+test "bson: a map reports the key whose value is wrong" {
+    let d = Document.new().with("ok", Value.Int32(1)).with("bad", Value.String("x"))
+    fails_at<std.OrderedMap<str, i32>>(Value.Document(d), ConvertKind.TypeMismatch, "bad")
+    rejects<std.OrderedMap<str, i32>>(Value.Array([]), ConvertKind.TypeMismatch)
+}
+
+test "bson: a map of maps and of vecs composes" {
+    let inner = map_of([("x", 1)])
+    let outer: std.OrderedMap<str, std.OrderedMap<str, i32>> = std.OrderedMap.new()
+    outer.insert("k", inner)
+    let back: std.OrderedMap<str, std.OrderedMap<str, i32>> = Bson.from_bson(Bson.to_bson(outer)?)?
+    assert back.len() == 1u64
+    let vv: std.OrderedMap<str, Vec<i32>> = std.OrderedMap.new()
+    vv.insert("n", [1, 2])
+    let back2: std.OrderedMap<str, Vec<i32>> = Bson.from_bson(Bson.to_bson(vv)?)?
+    assert back2.len() == 1u64
+}
+
+test "bson: a nested map names the full path" {
+    let bad = Document.new().with("a", Value.Document(Document.new().with("b", Value.String("x"))))
+    fails_at<std.OrderedMap<str, std.OrderedMap<str, i32>>>(Value.Document(bad), ConvertKind.TypeMismatch, "a.b")
+}
+
+// ---- Tuples and Box ----
+
+test "bson: a tuple is an array of its elements" {
+    let t: (i32, str) = (1, "x")
+    assert Bson.to_bson(t)? == Value.Array([Value.Int32(1), Value.String("x")])
+    let back: (i32, str) = Bson.from_bson(Value.Array([Value.Int32(2), Value.String("y")]))?
+    assert back.0 == 2i32 && back.1 == "y"
+}
+
+test "bson: tuples of three and four elements" {
+    let three: (i32, str, bool) = Bson.from_bson(Bson.to_bson((1i32, "a", true))?)?
+    assert three.0 == 1i32 && three.1 == "a" && three.2
+    let four: (i32, i32, i32, i32) = Bson.from_bson(Bson.to_bson((1i32, 2i32, 3i32, 4i32))?)?
+    assert four.3 == 4i32
+}
+
+test "bson: a tuple needs exactly its length" {
+    let too_short = Value.Array([Value.Int32(1)])
+    fails_at<(i32, i32)>(too_short, ConvertKind.MissingField, "[1]")
+    let too_long = Value.Array([Value.Int32(1), Value.Int32(2), Value.Int32(3)])
+    rejects<(i32, i32)>(too_long, ConvertKind.TypeMismatch)
+    rejects<(i32, i32)>(Value.Int32(1), ConvertKind.TypeMismatch)
+}
+
+test "bson: a tuple names the position that failed" {
+    let bad = Value.Array([Value.Int32(1), Value.String("x")])
+    fails_at<(i32, i32)>(bad, ConvertKind.TypeMismatch, "[1]")
+    let big: (u64, u64) = (1, 9223372036854775808u64)
+    let r: Result<Value, ConvertError> = try Bson.to_bson(big)
+    assert r is .Err(e) && e.kind == ConvertKind.OutOfRange && e.path == "[1]"
+}
+
+test "bson: a box is its content" {
+    let b: Box<i32> = Box.new(5)
+    assert Bson.to_bson(b)? == Value.Int32(5)
+    let back: Box<str> = Bson.from_bson(Value.String("hi"))?
+    assert back.get() == "hi"
+    fails_at<Box<i32>>(Value.String("x"), ConvertKind.TypeMismatch, "")
+}
+
+@derive(mongo.bson.Bson)
+pub struct Chain { value: i32, next: Option<Box<Chain>> }
+
+priv fn chain_len(c: Chain) -> u64 {
+    if c.next is .Some(n) { 1u64 + chain_len(n.get()) } else { 1u64 }
+}
+
+test "bson: a recursive type through Box round trips" {
+    let c = Chain { value: 1, next: .Some(Box.new(Chain { value: 2, next: .Some(Box.new(Chain { value: 3, next: .None })) })) }
+    let back: Chain = Bson.from_bson(Bson.to_bson(c)?)?
+    assert chain_len(back) == 3u64
+    assert back.value == 1i32
+}
+
+test "bson: a recursive type names the full path to a bad node" {
+    let leaf = Document.new().with("value", Value.String("x"))
+    let mid = Document.new().with("value", Value.Int32(2)).with("next", Value.Document(leaf))
+    let top = Document.new().with("value", Value.Int32(1)).with("next", Value.Document(mid))
+    fails_at<Chain>(Value.Document(top), ConvertKind.TypeMismatch, "next.next.value")
+}
+
+test "bson: encoding a map names the key that cannot be written" {
+    let m: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    m.insert("ok", 1u64)
+    m.insert("big", 9223372036854775808u64)
+    let r: Result<Value, ConvertError> = try Bson.to_bson(m)
+    assert r is .Err(e) && e.kind == ConvertKind.OutOfRange && e.path == "big"
+}

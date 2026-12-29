@@ -140,6 +140,67 @@ impl Bson for u64 {
     fn from_bson(v: Value) -> u64 fails { ConvertError } { fit_u64(numeric_i64(v)?)? }
 }
 
+priv fn fit_i8(n: i64) -> i8 fails { ConvertError } {
+    if n < -128i64 || n > 127i64 { fail ConvertError.new(ConvertKind.OutOfRange) }
+    n.to_i8()
+}
+
+priv fn fit_u8(n: i64) -> u8 fails { ConvertError } {
+    if n < 0i64 || n > 255i64 { fail ConvertError.new(ConvertKind.OutOfRange) }
+    n.to_u8()
+}
+
+priv fn fit_i16(n: i64) -> i16 fails { ConvertError } {
+    if n < -32768i64 || n > 32767i64 { fail ConvertError.new(ConvertKind.OutOfRange) }
+    n.to_i16()
+}
+
+priv fn fit_u16(n: i64) -> u16 fails { ConvertError } {
+    if n < 0i64 || n > 65535i64 { fail ConvertError.new(ConvertKind.OutOfRange) }
+    n.to_u16()
+}
+
+/// Small integers are written as `Int32`, as the official Rust driver does.
+impl Bson for i8 {
+    fn to_bson(x: i8) -> Value fails { ConvertError } { Value.Int32(x.to_i32()) }
+    fn from_bson(v: Value) -> i8 fails { ConvertError } { fit_i8(numeric_i64(v)?)? }
+}
+
+impl Bson for u8 {
+    fn to_bson(x: u8) -> Value fails { ConvertError } { Value.Int32(x.to_i32()) }
+    fn from_bson(v: Value) -> u8 fails { ConvertError } { fit_u8(numeric_i64(v)?)? }
+}
+
+impl Bson for i16 {
+    fn to_bson(x: i16) -> Value fails { ConvertError } { Value.Int32(x.to_i32()) }
+    fn from_bson(v: Value) -> i16 fails { ConvertError } { fit_i16(numeric_i64(v)?)? }
+}
+
+impl Bson for u16 {
+    fn to_bson(x: u16) -> Value fails { ConvertError } { Value.Int32(x.to_i32()) }
+    fn from_bson(v: Value) -> u16 fails { ConvertError } { fit_u16(numeric_i64(v)?)? }
+}
+
+/// An `f32` is widened to a `Double`. Decoding accepts a `Double` that narrows without changing
+/// its value, so `0.1` as a double (which is not an exact `f32`) is `OutOfRange`.
+impl Bson for f32 {
+    fn to_bson(x: f32) -> Value fails { ConvertError } { Value.Double(x.to_f64()) }
+    fn from_bson(v: Value) -> f32 fails { ConvertError } {
+        match v {
+            .Double(d) => {
+                let n = d.to_f32()
+                if n.to_f64() != d && d == d { fail ConvertError.new(ConvertKind.OutOfRange) }
+                n
+            }
+            .Int32(n) => n.to_f32(),
+            .Int64(n) => { let f = n.to_f32()
+                           if f.to_i64() != n { fail ConvertError.new(ConvertKind.OutOfRange) }
+                           f }
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+        }
+    }
+}
+
 impl Bson for f64 {
     fn to_bson(x: f64) -> Value fails { ConvertError } { Value.Double(x) }
     fn from_bson(v: Value) -> f64 fails { ConvertError } {
@@ -583,4 +644,179 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.
         chain = std.meta.if_expr(mut b, cond, built, chain)
     }
     std.meta.seq(mut b, steps, chain)
+}
+
+// ---- Dates, timestamps, raw bytes and the remaining BSON types ----
+
+impl Bson for DateTime {
+    fn to_bson(x: DateTime) -> Value fails { ConvertError } { Value.DateTime(x.millis) }
+    fn from_bson(v: Value) -> DateTime fails { ConvertError } {
+        match v { .DateTime(ms) => DateTime { millis: ms }, _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
+    }
+}
+
+impl Bson for Timestamp {
+    fn to_bson(x: Timestamp) -> Value fails { ConvertError } { Value.Timestamp(x.to_u64()) }
+    fn from_bson(v: Value) -> Timestamp fails { ConvertError } {
+        match v { .Timestamp(t) => Timestamp.from_u64(t), _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
+    }
+}
+
+impl Bson for Bytes {
+    fn to_bson(x: Bytes) -> Value fails { ConvertError } {
+        Value.Binary(Binary { subtype: BINARY_SUBTYPE_GENERIC, data: x.data.clone() })
+    }
+    fn from_bson(v: Value) -> Bytes fails { ConvertError } {
+        match v {
+            .Binary(b) => Bytes { data: b.data.clone() },
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+        }
+    }
+}
+
+impl Bson for Decimal128 {
+    fn to_bson(x: Decimal128) -> Value fails { ConvertError } { Value.Decimal128(x) }
+    fn from_bson(v: Value) -> Decimal128 fails { ConvertError } {
+        match v { .Decimal128(d) => d, _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
+    }
+}
+
+impl Bson for Regex {
+    fn to_bson(x: Regex) -> Value fails { ConvertError } { Value.Regex(x.clone()) }
+    fn from_bson(v: Value) -> Regex fails { ConvertError } {
+        match v { .Regex(r) => r.clone(), _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
+    }
+}
+
+/// The unit type is `Null`.
+impl Bson for () {
+    fn to_bson(x: ()) -> Value fails { ConvertError } { Value.Null }
+    fn from_bson(v: Value) -> () fails { ConvertError } {
+        match v { .Null => (), _ => fail ConvertError.new(ConvertKind.TypeMismatch) }
+    }
+}
+
+// ---- Maps with string keys ----
+
+/// A map is a document: keys are the field names and the order of the document is the order of
+/// the map. `OrderedMap` keeps its order through removals, so it is the faithful choice.
+impl<T: Bson> Bson for std.OrderedMap<str, T> {
+    fn to_bson(x: std.OrderedMap<str, T>) -> Value fails { ConvertError } {
+        let fields: Vec<(str, Value)> = []
+        let failure: Option<ConvertError> = .None
+        x.for_each({ k, item =>
+            if failure is .None {
+                let enc = try Bson.to_bson(item)
+                match enc {
+                    .Ok(value) => fields.push((k.clone(), value)),
+                    .Err(err) => { failure = .Some(err.at(k)) }
+                }
+            }
+        })
+        if failure is .Some(err) { fail err }
+        Value.Document(Document { fields })
+    }
+    fn from_bson(v: Value) -> std.OrderedMap<str, T> fails { ConvertError } {
+        match v {
+            .Document(d) => {
+                let out: std.OrderedMap<str, T> = std.OrderedMap.new()
+                for f in d.fields {
+                    let dec: Result<T, ConvertError> = try Bson.from_bson(f.1.clone())
+                    match dec {
+                        .Ok(item) => out.insert(f.0.clone(), item),
+                        .Err(err) => fail err.at(f.0),
+                    }
+                }
+                out
+            }
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+        }
+    }
+}
+
+// ---- Tuples and Box ----
+
+/// A tuple is an array of its elements, as serde writes it. Decoding checks the length exactly.
+impl<A: Bson, B: Bson> Bson for (A, B) {
+    fn to_bson(x: (A, B)) -> Value fails { ConvertError } {
+        let items: Vec<Value> = []
+        items.push(encode_item(x.0, 0u64)?)
+        items.push(encode_item(x.1, 1u64)?)
+        Value.Array(items)
+    }
+    fn from_bson(v: Value) -> (A, B) fails { ConvertError } {
+        let items = array_of(v, 2u64)?
+        (decode_item(items[0], 0u64)?, decode_item(items[1], 1u64)?)
+    }
+}
+
+impl<A: Bson, B: Bson, C: Bson> Bson for (A, B, C) {
+    fn to_bson(x: (A, B, C)) -> Value fails { ConvertError } {
+        let items: Vec<Value> = []
+        items.push(encode_item(x.0, 0u64)?)
+        items.push(encode_item(x.1, 1u64)?)
+        items.push(encode_item(x.2, 2u64)?)
+        Value.Array(items)
+    }
+    fn from_bson(v: Value) -> (A, B, C) fails { ConvertError } {
+        let items = array_of(v, 3u64)?
+        (decode_item(items[0], 0u64)?, decode_item(items[1], 1u64)?, decode_item(items[2], 2u64)?)
+    }
+}
+
+impl<A: Bson, B: Bson, C: Bson, D: Bson> Bson for (A, B, C, D) {
+    fn to_bson(x: (A, B, C, D)) -> Value fails { ConvertError } {
+        let items: Vec<Value> = []
+        items.push(encode_item(x.0, 0u64)?)
+        items.push(encode_item(x.1, 1u64)?)
+        items.push(encode_item(x.2, 2u64)?)
+        items.push(encode_item(x.3, 3u64)?)
+        Value.Array(items)
+    }
+    fn from_bson(v: Value) -> (A, B, C, D) fails { ConvertError } {
+        let items = array_of(v, 4u64)?
+        (decode_item(items[0], 0u64)?, decode_item(items[1], 1u64)?, decode_item(items[2], 2u64)?, decode_item(items[3], 3u64)?)
+    }
+}
+
+priv fn encode_item<T: Bson>(x: T, i: u64) -> Value fails { ConvertError } {
+    let enc = try Bson.to_bson(x)
+    match enc {
+        .Ok(v) => v,
+        .Err(err) => fail err.at_index(i),
+    }
+}
+
+priv fn decode_item<T: Bson>(v: Value, i: u64) -> T fails { ConvertError } {
+    let dec: Result<T, ConvertError> = try Bson.from_bson(v)
+    match dec {
+        .Ok(x) => x,
+        .Err(err) => fail err.at_index(i),
+    }
+}
+
+/// The elements of an array that must hold exactly `n` values.
+priv fn array_of(v: Value, n: u64) -> Vec<Value> fails { ConvertError } {
+    match v {
+        .Array(items) => {
+            if items.len() < n { fail ConvertError.new(ConvertKind.MissingField).at_index(items.len()) }
+            if items.len() > n { fail ConvertError.new(ConvertKind.TypeMismatch) }
+            items.clone()
+        }
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+    }
+}
+
+/// A `Box<T>` is its content, with no wrapper: the heap is not part of the data.
+impl<T: Bson> Bson for Box<T> {
+    fn to_bson(x: Box<T>) -> Value fails { ConvertError } { encode_boxed<T>(x.view())? }
+    fn from_bson(v: Value) -> Box<T> fails { ConvertError } {
+        let inner: T = Bson.from_bson(v)?
+        Box.new(inner)
+    }
+}
+
+/// Encodes the content of a box, which `Box.view` lends as a read-only view.
+priv fn encode_boxed<T: Bson>(x: T) -> Value fails { ConvertError } {
+    Bson.to_bson(x)?
 }
