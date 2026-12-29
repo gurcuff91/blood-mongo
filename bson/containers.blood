@@ -1,0 +1,156 @@
+/// `Bson` for sets, hash maps and characters.
+///
+/// A `Set` is an array. A `Map` is a document in insertion order; integer keys are written as their
+/// decimal text, as serde does. A `std.text.Char` is a one-character string.
+namespace mongo.bson
+
+impl<T: Bson + std.Eq + std.Hash> Bson for Set<T> {
+    fn to_bson(x: Set<T>) -> Value fails { ConvertError } {
+        let out: Vec<Value> = []
+        let i: u64 = 0u64
+        for item in x.items_view() {
+            out.push(encode_item<T>(item, i)?)
+            i = i + 1u64
+        }
+        Value.Array(out)
+    }
+    /// Repeated elements collapse into one.
+    fn from_bson(v: Value) -> Set<T> fails { ConvertError } {
+        match v {
+            .Array(items) => {
+                let out: Set<T> = Set.new()
+                let i: u64 = 0u64
+                for item in items {
+                    let element: T = decode_item(item.clone(), i)?
+                    let _ = out.insert(element)
+                    i = i + 1u64
+                }
+                out
+            }
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+        }
+    }
+}
+
+/// Appends one map entry under `key`, naming the key if the value cannot be written.
+priv fn put_entry<V: Bson>(mut fields: Vec<(str, Value)>, key: str, value: V) fails { ConvertError } {
+    fields.push((key.clone(), encode_field<V>(value, key)?))
+}
+
+/// The entries of a map's document form.
+priv fn entries_of(v: Value) -> Vec<(str, Value)> fails { ConvertError } {
+    match v {
+        .Document(d) => d.fields.clone(),
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+    }
+}
+
+impl<V: Bson> Bson for Map<str, V> {
+    fn to_bson(x: Map<str, V>) -> Value fails { ConvertError } {
+        let fields: Vec<(str, Value)> = []
+        let failure: Option<ConvertError> = .None
+        x.for_each({ k, item =>
+            if failure is .None {
+                let done = try put_entry<V>(mut fields, k, item)
+                if done is .Err(err) { failure = .Some(err) }
+            }
+        })
+        if failure is .Some(err) { fail err }
+        Value.Document(Document { fields })
+    }
+    fn from_bson(v: Value) -> Map<str, V> fails { ConvertError } {
+        let out: Map<str, V> = Map.new()
+        for f in entries_of(v)? {
+            let item: V = decode_field(f.1.clone(), f.0)?
+            out.insert(f.0.clone(), item)
+        }
+        out
+    }
+}
+
+/// An integer map key: only the canonical decimal text is accepted, so two keys such as `"7"` and
+/// `"007"` can never collapse into one entry.
+priv fn key_u64(k: str) -> u64 fails { ConvertError } {
+    let n = std.num.parse_u64(k) ?? fail ConvertError.new(ConvertKind.TypeMismatch).at(k)
+    if "$n" != k { fail ConvertError.new(ConvertKind.TypeMismatch).at(k) }
+    n
+}
+
+priv fn key_i64(k: str) -> i64 fails { ConvertError } {
+    let n = std.num.parse_i64(k) ?? fail ConvertError.new(ConvertKind.TypeMismatch).at(k)
+    if "$n" != k { fail ConvertError.new(ConvertKind.TypeMismatch).at(k) }
+    n
+}
+
+impl<V: Bson> Bson for Map<u64, V> {
+    fn to_bson(x: Map<u64, V>) -> Value fails { ConvertError } {
+        let fields: Vec<(str, Value)> = []
+        let failure: Option<ConvertError> = .None
+        x.for_each({ k, item =>
+            if failure is .None {
+                let key = "$k"
+                let done = try put_entry<V>(mut fields, key, item)
+                if done is .Err(err) { failure = .Some(err) }
+            }
+        })
+        if failure is .Some(err) { fail err }
+        Value.Document(Document { fields })
+    }
+    fn from_bson(v: Value) -> Map<u64, V> fails { ConvertError } {
+        let out: Map<u64, V> = Map.new()
+        for f in entries_of(v)? {
+            let key = key_u64(f.0)?
+            let item: V = decode_field(f.1.clone(), f.0)?
+            out.insert(key, item)
+        }
+        out
+    }
+}
+
+impl<V: Bson> Bson for Map<i64, V> {
+    fn to_bson(x: Map<i64, V>) -> Value fails { ConvertError } {
+        let fields: Vec<(str, Value)> = []
+        let failure: Option<ConvertError> = .None
+        x.for_each({ k, item =>
+            if failure is .None {
+                let key = "$k"
+                let done = try put_entry<V>(mut fields, key, item)
+                if done is .Err(err) { failure = .Some(err) }
+            }
+        })
+        if failure is .Some(err) { fail err }
+        Value.Document(Document { fields })
+    }
+    fn from_bson(v: Value) -> Map<i64, V> fails { ConvertError } {
+        let out: Map<i64, V> = Map.new()
+        for f in entries_of(v)? {
+            let key = key_i64(f.0)?
+            let item: V = decode_field(f.1.clone(), f.0)?
+            out.insert(key, item)
+        }
+        out
+    }
+}
+
+impl Bson for std.text.Char {
+    fn to_bson(x: std.text.Char) -> Value fails { ConvertError } {
+        let s: str = ""
+        s.push_char(x)
+        Value.String(s)
+    }
+    fn from_bson(v: Value) -> std.text.Char fails { ConvertError } {
+        match v {
+            .String(s) => {
+                let found: Option<std.text.Char> = .None
+                let count: u64 = 0u64
+                for c in s.chars() {
+                    found = .Some(c)
+                    count = count + 1u64
+                }
+                if count != 1u64 { fail ConvertError.new(ConvertKind.TypeMismatch) }
+                found ?? fail ConvertError.new(ConvertKind.TypeMismatch)
+            }
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+        }
+    }
+}

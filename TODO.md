@@ -6,11 +6,10 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 - [ ] **Typed encoding: other enum representations.** The default is externally tagged, like the
       official Rust driver. Internally tagged is done (`tag`). Missing: adjacently tagged and untagged forms, and for storing a unit-only enum as an integer.
-- [ ] **Typed encoding: remaining field types.** `Set<T>`, `Map` with non-string keys (integers as
-      stringified keys, like serde), `char`, `std.Duration`, `std.time.Timestamp`, `Rc`/`Shared`,
-      `std.Redacted<T>`, fixed-size arrays `[T; N]`, and `Vec<u8>` as `Binary` (needs an attribute
-      because `Vec<T>` and `Vec<u8>` impls overlap in Blood: `ambiguous_impl`).
-- [ ] **Typed encoding: generic structs** (`struct Page<T>`) are untested.
+- [ ] **Typed encoding: remaining field types.** `std.Duration`, `std.time.Timestamp`,
+      `Rc`/`Shared`, `std.Redacted<T>`, tuples longer than four, map keys other than `str`, `u64`
+      and `i64`, and `Vec<u8>` as `Binary` (the impls overlap: `ambiguous_impl`). Fixed-size arrays
+      `[T; N]` can only be implemented one written length at a time: Blood has no generic length.
 - [ ] **Extended JSON (canonical and relaxed), lives in `bson/`.** NOT part of the BSON standard
       (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
       (`EJSON`) all ship it inside their BSON package. Low priority. Oracle behaviour for both

@@ -60,7 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `flatten`, `transparent` and `tag`, completing the `std.json.Attrs` set (`raw` has no BSON meaning).
   `flatten` inlines a struct's keys, `transparent` encodes a one-field struct as that field, and
   `tag` writes enums as `{ tag: "Name", ...fields }`, with `"0"`, `"1"` for unnamed fields.
+- `Bson` for `Set<T>` (an array), `Map<str, T>`, `Map<u64, T>` and `Map<i64, T>` (a document;
+  integer keys as canonical decimal text) and `std.text.Char` (a one-character string).
+- Generic structs and enums (`Page<T>`) work with `@derive(mongo.bson.Bson)`, now covered by tests.
 
 ### Fixed
 - A missing field inside an enum variant now takes the value declared in the variant.
-

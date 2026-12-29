@@ -1,0 +1,125 @@
+namespace mongo.bson
+
+priv fn bad<T: Bson>(v: Value, kind: ConvertKind, path: str) {
+    let r: Result<T, ConvertError> = try Bson.from_bson(v)
+    assert r is .Err(e) && e.kind == kind && e.path == path
+}
+
+priv fn one(k: str, move v: Value) -> Value { Value.Document(Document.new().with(k, v)) }
+
+test "containers: a set is an array, and repeats collapse" {
+    let s: Set<i32> = Set.new()
+    let _ = s.insert(3i32)
+    let _ = s.insert(1i32)
+    assert Bson.to_bson(s)? == Value.Array([Value.Int32(3), Value.Int32(1)])
+    let back: Set<i32> = Bson.from_bson(Value.Array([Value.Int32(2), Value.Int32(2), Value.Int32(5)]))?
+    assert back.len() == 2u64 && back.contains(2i32) && back.contains(5i32)
+    bad<Set<i32>>(Value.Array([Value.Int32(1), Value.String("x")]), ConvertKind.TypeMismatch, "[1]")
+    bad<Set<i32>>(Value.Int32(1), ConvertKind.TypeMismatch, "")
+}
+
+test "containers: a set write error names the position" {
+    let s: Set<u64> = Set.new()
+    let _ = s.insert(1u64)
+    let _ = s.insert(9223372036854775808u64)
+    let r: Result<Value, ConvertError> = try Bson.to_bson(s)
+    assert r is .Err(e) && e.kind == ConvertKind.OutOfRange && e.path == "[1]"
+}
+
+test "containers: a map with string keys is a document in insertion order" {
+    let m: Map<str, i32> = Map.new()
+    m.insert("z", 1i32)
+    m.insert("a", 2i32)
+    let want = Document.new().with("z", Value.Int32(1)).with("a", Value.Int32(2))
+    assert Bson.to_bson(m)? == Value.Document(want.clone())
+    let back: Map<str, i32> = Bson.from_bson(Value.Document(want.clone()))?
+    assert back.len() == 2u64
+    assert Bson.to_bson(back)? == Value.Document(want)
+    bad<Map<str, i32>>(one("k", Value.String("x")), ConvertKind.TypeMismatch, "k")
+    bad<Map<str, i32>>(Value.Array([]), ConvertKind.TypeMismatch, "")
+}
+
+test "containers: a map write error names the key" {
+    let m: Map<str, u64> = Map.new()
+    m.insert("big", 9223372036854775808u64)
+    let r: Result<Value, ConvertError> = try Bson.to_bson(m)
+    assert r is .Err(e) && e.kind == ConvertKind.OutOfRange && e.path == "big"
+}
+
+test "containers: integer keys are their decimal text" {
+    let m: Map<u64, str> = Map.new()
+    m.insert(7u64, "a")
+    assert Bson.to_bson(m)? == one("7", Value.String("a"))
+    let back: Map<u64, str> = Bson.from_bson(one("18446744073709551615", Value.String("max")))?
+    assert back.contains(18446744073709551615u64)
+    let n: Map<i64, i32> = Bson.from_bson(one("-5", Value.Int32(1)))?
+    assert n.contains(-5i64)
+    assert Bson.to_bson(n)? == one("-5", Value.Int32(1))
+}
+
+test "containers: only canonical integer keys are accepted" {
+    for k in ["x", "007", "+7", "-1", "", "18446744073709551616"] {
+        bad<Map<u64, i32>>(one(k, Value.Int32(1)), ConvertKind.TypeMismatch, k)
+    }
+    bad<Map<i64, i32>>(one("-0", Value.Int32(1)), ConvertKind.TypeMismatch, "-0")
+    bad<Map<u64, i32>>(one("3", Value.String("x")), ConvertKind.TypeMismatch, "3")
+}
+
+test "containers: a char is a one-character string" {
+    let c: std.text.Char = std.text.Char.check(233u32) ?? std.text.Char(63u32)
+    assert Bson.to_bson(c)? == Value.String("é")
+    let back: std.text.Char = Bson.from_bson(Value.String("😀"))?
+    assert Bson.to_bson(back)? == Value.String("😀")
+    bad<std.text.Char>(Value.String(""), ConvertKind.TypeMismatch, "")
+    bad<std.text.Char>(Value.String("ab"), ConvertKind.TypeMismatch, "")
+    bad<std.text.Char>(Value.Int32(97), ConvertKind.TypeMismatch, "")
+}
+
+// ---- Generic types ----
+
+@derive(mongo.bson.Bson, Eq, Show)
+@mongo.bson.Bson(rename_all: "camelCase")
+pub struct Page<T> { items: Vec<T>, total_count: u64, next_item: Option<T> }
+
+@derive(mongo.bson.Bson, Eq, Show)
+@mongo.bson.Bson(tag: "status")
+pub enum Reply<T> { Found { value: T }, Missing, Failed { reason: str } }
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub struct Row { id: i32, tags: Set<str>, counts: Map<str, i32>, initial: std.text.Char }
+
+priv fn row() -> Row {
+    let tags: Set<str> = Set.new()
+    let _ = tags.insert("a")
+    let counts: Map<str, i32> = Map.new()
+    counts.insert("n", 2i32)
+    Row { id: 1, tags, counts, initial: std.text.Char.check(65u32) ?? std.text.Char(63u32) }
+}
+
+test "generic: a page of structs round trips through bytes" {
+    let page: Page<Row> = Page { items: [row()], total_count: 1, next_item: .None }
+    let v = Bson.to_bson(page)?
+    if v is .Document(d) {
+        let back_doc = Document.from_bytes(d.to_bytes()?)?
+        assert back_doc.get_view("totalCount") is .Some(_)
+        let back: Page<Row> = Bson.from_bson(Value.Document(back_doc))?
+        assert back.items.len() == 1u64
+        assert Bson.to_bson(back)? == v
+    } else { assert false }
+}
+
+test "generic: errors inside a generic type keep the full path" {
+    let item = Value.Document(Document.new().with("id", Value.String("x")))
+    let d = Document.new().with("items", Value.Array([item])).with("totalCount", Value.Int32(1))
+    bad<Page<Row>>(Value.Document(d), ConvertKind.TypeMismatch, "items[0].id")
+}
+
+test "generic: a tagged generic enum" {
+    let r: Reply<i32> = Reply.Found { value: 4 }
+    let want = Document.new().with("status", Value.String("Found")).with("value", Value.Int32(4))
+    assert Bson.to_bson(r)? == Value.Document(want.clone())
+    let back: Reply<i32> = Bson.from_bson(Value.Document(want))?
+    assert back == r
+    let m: Reply<str> = Bson.from_bson(one("status", Value.String("Missing")))?
+    assert m == Reply.Missing
+}
