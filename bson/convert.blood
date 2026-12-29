@@ -204,7 +204,7 @@ impl<T: Bson> Bson for Vec<T> {
         for e in x {
             let enc = try Bson.to_bson(e)
             match enc {
-                .Ok(v) => out.push(v),
+                .Ok(value) => out.push(value),
                 .Err(err) => fail err.at_index(i),
             }
             i = i + 1u64
@@ -219,7 +219,7 @@ impl<T: Bson> Bson for Vec<T> {
                 for item in items {
                     let dec: Result<T, ConvertError> = try Bson.from_bson(item.clone())
                     match dec {
-                        .Ok(v) => out.push(v),
+                        .Ok(item_value) => out.push(item_value),
                         .Err(err) => fail err.at_index(n),
                     }
                     n = n + 1u64
@@ -317,7 +317,7 @@ pub fn derive_bson(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             type_args: [f.ty],
             has_member: false,
             member: "",
-            args: [std.meta.read_arg(fe), std.meta.read_arg(std.meta.str_lit(mut b, key.clone()))],
+            args: [std.meta.read_arg(fe), std.meta.read_arg(std.meta.str_lit(mut b, key))],
         })
         let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
         let fe2 = std.meta.field_expr(mut b, x, f.name)
