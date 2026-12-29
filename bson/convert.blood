@@ -937,12 +937,22 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case
                     let fpol = field_policy(f, fields_case)?
                     let fkey: str = fpol.key.clone()
                     let falias: str = fpol.alias.clone()
+                    // A variant has no struct-update syntax, so a declared value is rebuilt here.
+                    let declared_value: Option<std.meta.Literal> = match f.default {
+                        .Literal { value } => Option.Some(value.clone()),
+                        .Computed => fail std.meta.Refused { field: f.name.clone(), reason: "a computed default is not supported inside an enum variant: use a literal" },
+                        .Required => Option.None,
+                    }
                     let val: std.meta.Expr = if fpol.skip {
-                        std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
+                        if declared_value is .Some(lit) {
+                            std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit })
+                        } else {
+                            std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
+                        }
                     } else {
                         let found = quote { $alias_fn($payload, $fkey, $falias) }
                         let found_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: found })
-                        if fpol.default || fpol.omit_empty {
+                        if fpol.default || fpol.omit_empty || declared_value is .Some(_) {
                             let present = quote { $has_fn($found_prop) }
                             let read = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
                                 callee: read_fn,
@@ -952,7 +962,11 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case
                                 args: [std.meta.read_arg(found_prop), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
                             })
                             let read_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
-                            let dflt = std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
+                            let dflt: std.meta.Expr = if declared_value is .Some(lit) {
+                                std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit })
+                            } else {
+                                std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
+                            }
                             std.meta.if_expr(mut b, present, read_prop, dflt)
                         } else {
                             let read = std.meta.push_expr(mut b, std.meta.ExprNode.Call {

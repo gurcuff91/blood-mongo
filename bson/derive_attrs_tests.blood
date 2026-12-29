@@ -502,3 +502,19 @@ test "attrs: property, empty omit_empty fields never appear and others always do
     assert doc.get_view("_id") is .Some(_)
     assert doc.get_view("cacheBlob") is .None
 }
+
+// ---- Declared values inside enum variants ----
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub enum Server {
+    Tcp { port: i32 = 8080, host: str = "local", tls: bool = true, weight: f64 = 1.5, big: u64 = 7 },
+}
+
+test "attrs enum: a missing field in a variant takes its declared value" {
+    let empty = Value.Document(Document.new().with("Tcp", Value.Document(Document.new())))
+    let a: Server = Bson.from_bson(empty)?
+    assert a == Server.Tcp { port: 8080, host: "local", tls: true, weight: 1.5, big: 7 }
+    let some = Document.new().with("port", Value.Int32(1)).with("tls", Value.Bool(false))
+    let b: Server = Bson.from_bson(Value.Document(Document.new().with("Tcp", Value.Document(some))))?
+    assert b == Server.Tcp { port: 1, host: "local", tls: false, weight: 1.5, big: 7 }
+}
