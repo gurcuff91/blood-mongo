@@ -1,0 +1,105 @@
+/// Runtime helpers for the attributes that change a document's shape: `flatten` and `tag`.
+namespace mongo.bson
+
+/// Appends every field of an encoded document to `fields`. Used by `flatten`.
+pub fn doc_merge(move fields: Vec<(str, Value)>, move v: Value) -> Vec<(str, Value)> fails { ConvertError } {
+    match v {
+        .Document(d) => {
+            for f in d.fields { fields.push((f.0.clone(), f.1.clone())) }
+            fields
+        }
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+    }
+}
+
+/// What a variant carries, as the deriver describes it to the helpers below: its key and `u` (no
+/// fields), `n` (named fields) or the number of unnamed fields. Entries are NUL separated.
+priv fn variant_shape(spec: str, name: str) -> Option<str> {
+    let parts: Vec<str> = split_keys(spec)
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        if parts[i] == name { return Option.Some(parts[i + 1u64].clone()) }
+        i = i + 2u64
+    }
+    Option.None
+}
+
+priv fn arity(shape: str) -> u64 { std.num.parse_u64(shape) ?? 0u64 }
+
+/// Turns the externally tagged form into the internally tagged one:
+/// `"Name"` or `{ "Name": payload }` becomes `{ tag: "Name", ...payload }`.
+pub fn to_internal(v: Value, tag: str, spec: str) -> Value fails { ConvertError } {
+    let parsed = variant_tag(v)?
+    let out: Vec<(str, Value)> = []
+    out.push((tag.clone(), Value.String(parsed.name.clone())))
+    let shape: str = variant_shape(spec, parsed.name) ?? "u"
+    if shape == "u" { return Value.Document(Document { fields: out }) }
+    let payload = variant_payload(parsed)?
+    if shape == "n" { return Value.Document(Document { fields: doc_merge(move out, move payload)? }) }
+    if arity(shape) == 1u64 {
+        out.push(("0", payload))
+    } else {
+        match payload {
+            .Array(items) => {
+                let i: u64 = 0u64
+                for item in items {
+                    out.push(("$i", item.clone()))
+                    i = i + 1u64
+                }
+            }
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+        }
+    }
+    Value.Document(Document { fields: out })
+}
+
+/// The reverse of `to_internal`. The tag key may sit anywhere, must appear once and hold a known
+/// variant name. With `deny`, a variant without named fields refuses keys it does not use (named
+/// fields are checked by the derived code).
+pub fn from_internal(v: Value, tag: str, spec: str, deny: bool) -> Value fails { ConvertError } {
+    let d: Document = match v {
+        .Document(doc) => doc.clone(),
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+    }
+    let name: str = ""
+    let found: u64 = 0u64
+    let rest: Vec<(str, Value)> = []
+    for f in d.fields {
+        if f.0 == tag {
+            found = found + 1u64
+            match f.1 {
+                .String(s) => { name = s.clone() }
+                _ => fail ConvertError.new(ConvertKind.TypeMismatch).at(tag),
+            }
+        } else {
+            rest.push((f.0.clone(), f.1.clone()))
+        }
+    }
+    if found == 0u64 { fail ConvertError.new(ConvertKind.MissingField).at(tag) }
+    if found > 1u64 { fail ConvertError.new(ConvertKind.TypeMismatch).at(tag) }
+    let shape: str = match variant_shape(spec, name) {
+        .Some(s) => s.clone(),
+        .None => fail ConvertError.new(ConvertKind.TypeMismatch).at(tag),
+    }
+    let body = Document { fields: rest }
+    if shape == "n" { return variant_wrap(name, Value.Document(body)) }
+    let n: u64 = if shape == "u" { 0u64 } else { arity(shape) }
+    let items: Vec<Value> = []
+    for i in 0..n {
+        let key = "$i"
+        if body.get_view(key) is .Some(item) { items.push(item.to_owned()) }
+        else { fail ConvertError.new(ConvertKind.MissingField).at(key) }
+    }
+    if deny {
+        for f in body.fields {
+            let used = for i in 0..n {
+                let key = "$i"
+                if f.0 == key { break true }
+            } else { false }
+            if !used { fail ConvertError.new(ConvertKind.TypeMismatch).at(f.0) }
+        }
+    }
+    if shape == "u" { return Value.String(name) }
+    if n == 1u64 { return variant_wrap(name, items[0].clone()) }
+    variant_wrap(name, Value.Array(items))
+}

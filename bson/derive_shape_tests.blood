@@ -1,0 +1,188 @@
+namespace mongo.bson
+
+priv fn d1(k: str, move v: Value) -> Value { Value.Document(Document.new().with(k, v)) }
+
+// ---- flatten ----
+
+@derive(mongo.bson.Bson, std.Json, Eq, Show)
+@mongo.bson.Bson(rename_all: "camelCase")
+@std.Json(rename_all: "camelCase")
+pub struct Audit { created_by: str, note_text: Option<str> }
+
+@derive(mongo.bson.Bson, std.Json, Eq, Show)
+pub struct Entry {
+    id: i32,
+    @mongo.bson.Bson(flatten)
+    @std.Json(flatten)
+    audit: Audit,
+    z: i32,
+}
+
+priv fn entry() -> Entry { Entry { id: 1, audit: Audit { created_by: "ada", note_text: .None }, z: 3 } }
+
+test "shape flatten: inner keys are inlined in place, with their own rename_all" {
+    let want = Document.new().with("id", Value.Int32(1)).with("createdBy", Value.String("ada")).with("z", Value.Int32(3))
+    assert Bson.to_bson(entry())? == Value.Document(want)
+}
+
+test "shape flatten: decoding gathers the inner struct back" {
+    let back: Entry = Bson.from_bson(Bson.to_bson(entry())?)?
+    assert back == entry()
+}
+
+test "shape flatten: a bad or missing inner field is named by its own key" {
+    let missing = Document.new().with("id", Value.Int32(1)).with("z", Value.Int32(3))
+    let r: Result<Entry, ConvertError> = try Bson.from_bson(Value.Document(missing))
+    assert r is .Err(e) && e.kind == ConvertKind.MissingField && e.path == "createdBy"
+    let bad = Document.new().with("id", Value.Int32(1)).with("createdBy", Value.Int32(2)).with("z", Value.Int32(3))
+    let r2: Result<Entry, ConvertError> = try Bson.from_bson(Value.Document(bad))
+    assert r2 is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "createdBy"
+}
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub struct Deep { a: i32, @mongo.bson.Bson(flatten) mid: Entry }
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub enum Msg { Made { @mongo.bson.Bson(flatten) audit: Audit, n: i32 } }
+
+test "shape flatten: nests, and works inside an enum variant" {
+    let d = Deep { a: 0, mid: entry() }
+    let back: Deep = Bson.from_bson(Bson.to_bson(d)?)?
+    assert back == Deep { a: 0, mid: entry() }
+    let m = Msg.Made { audit: Audit { created_by: "x", note_text: .Some("y") }, n: 2 }
+    let inner = Document.new().with("createdBy", Value.String("x")).with("noteText", Value.String("y")).with("n", Value.Int32(2))
+    let v = Bson.to_bson(m)?
+    assert v == d1("Made", Value.Document(inner))
+    let got: Msg = Bson.from_bson(v)?
+    assert got == Msg.Made { audit: Audit { created_by: "x", note_text: .Some("y") }, n: 2 }
+}
+
+// ---- transparent ----
+
+@derive(mongo.bson.Bson, Copy, Eq, Show)
+@mongo.bson.Bson(transparent)
+pub struct UserId { raw: u64 }
+
+@derive(mongo.bson.Bson, Eq, Show)
+@mongo.bson.Bson(transparent)
+pub struct Nick { value: Option<str> }
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub struct Owner { id: UserId, nick: Nick }
+
+test "shape transparent: the struct is its field, with no document" {
+    assert Bson.to_bson(UserId { raw: 9 })? == Value.Int64(9)
+    let back: UserId = Bson.from_bson(Value.Int64(9))?
+    assert back == UserId { raw: 9 }
+}
+
+test "shape transparent: errors and Option behavior follow the inner type" {
+    let r: Result<UserId, ConvertError> = try Bson.from_bson(Value.String("x"))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == ""
+    let o = Owner { id: UserId { raw: 1 }, nick: Nick { value: .None } }
+    assert Bson.to_bson(o)? == d1("id", Value.Int64(1))
+    let back: Owner = Bson.from_bson(d1("id", Value.Int64(1)))?
+    assert back == Owner { id: UserId { raw: 1 }, nick: Nick { value: .None } }
+    let r2: Result<Owner, ConvertError> = try Bson.from_bson(Value.Document(Document.new()))
+    assert r2 is .Err(e) && e.kind == ConvertKind.MissingField && e.path == "id"
+}
+
+// ---- tag ----
+
+priv fn typed(name: str) -> Document { Document.new().with("type", Value.String(name.clone())) }
+
+@derive(mongo.bson.Bson, std.Json, Eq, Show)
+@mongo.bson.Bson(tag: "type")
+@std.Json(tag: "type")
+pub enum Op { Unit, Named { a: i32, b: str }, One(i32), Two(i32, str) }
+
+priv fn ops() -> Vec<Op> { [Op.Unit, Op.Named { a: 1, b: "x" }, Op.One(5), Op.Two(5, "y")] }
+
+test "shape tag: the four variant shapes, matching std.Json" {
+    assert Bson.to_bson(Op.Unit)? == Value.Document(typed("Unit"))
+    assert Bson.to_bson(Op.Named { a: 1, b: "x" })? == Value.Document(typed("Named").with("a", Value.Int32(1)).with("b", Value.String("x")))
+    assert Bson.to_bson(Op.One(5))? == Value.Document(typed("One").with("0", Value.Int32(5)))
+    assert Bson.to_bson(Op.Two(5, "y"))? == Value.Document(typed("Two").with("0", Value.Int32(5)).with("1", Value.String("y")))
+    // std.Json writes the same keys in the same order.
+    assert std.json.encode(Op.Two(5, "y")) == r#"{"type":"Two","0":5,"1":"y"}"#
+    assert std.json.encode(Op.Named { a: 1, b: "x" }) == r#"{"type":"Named","a":1,"b":"x"}"#
+}
+
+test "shape tag: every variant round trips" {
+    for op in ops() {
+        let back: Op = Bson.from_bson(Bson.to_bson(op.clone())?)?
+        assert back == op
+    }
+}
+
+test "shape tag: the tag may sit anywhere" {
+    let d = Document.new().with("a", Value.Int32(1)).with("b", Value.String("x")).with("type", Value.String("Named"))
+    let op: Op = Bson.from_bson(Value.Document(d))?
+    assert op == Op.Named { a: 1, b: "x" }
+}
+
+priv fn op_fails(move d: Document, kind: ConvertKind, path: str) {
+    let r: Result<Op, ConvertError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e.kind == kind && e.path == path
+}
+
+test "shape tag: a missing, repeated, non-string or unknown tag is refused" {
+    op_fails(Document.new(), ConvertKind.MissingField, "type")
+    op_fails(Document.new().with("type", Value.String("Unit")).with("type", Value.String("Unit")), ConvertKind.TypeMismatch, "type")
+    op_fails(Document.new().with("type", Value.Int32(1)), ConvertKind.TypeMismatch, "type")
+    op_fails(Document.new().with("type", Value.String("Nope")), ConvertKind.TypeMismatch, "type")
+    let r: Result<Op, ConvertError> = try Bson.from_bson(Value.String("Unit"))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch
+}
+
+test "shape tag: field errors name the key in the flat document" {
+    op_fails(Document.new().with("type", Value.String("Named")).with("a", Value.Int32(1)), ConvertKind.MissingField, "b")
+    op_fails(Document.new().with("type", Value.String("One")), ConvertKind.MissingField, "0")
+    op_fails(Document.new().with("type", Value.String("One")).with("0", Value.String("x")), ConvertKind.TypeMismatch, "0")
+    op_fails(Document.new().with("type", Value.String("Two")).with("0", Value.Int32(1)).with("1", Value.Int32(2)), ConvertKind.TypeMismatch, "1")
+}
+
+@derive(mongo.bson.Bson, Copy, Eq, Show)
+@mongo.bson.Bson(tag: "k", deny_unknown_fields)
+pub enum Tight { Unit, Named { a: i32 }, One(i32) }
+
+priv fn tight_extra(name: str, move d: Document) {
+    let base = d.with("k", Value.String(name.clone())).with("zzz", Value.Int32(1))
+    let r: Result<Tight, ConvertError> = try Bson.from_bson(Value.Document(base))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "zzz"
+}
+
+test "shape tag: deny_unknown_fields accepts the tag and refuses extras in every variant" {
+    let ok: Tight = Bson.from_bson(d1("k", Value.String("Unit")))?
+    assert ok == Tight.Unit
+    tight_extra("Unit", Document.new())
+    tight_extra("Named", Document.new().with("a", Value.Int32(1)))
+    tight_extra("One", Document.new().with("0", Value.Int32(1)))
+}
+
+@derive(mongo.bson.Bson, Eq, Show)
+@mongo.bson.Bson(tag: "kind", rename_all: "snake_case")
+pub enum Ev { PageView, Paid { @mongo.bson.Bson(flatten) audit: Audit, cents: i64 } }
+
+test "shape tag: combines with rename_all and flatten" {
+    let e = Ev.Paid { audit: Audit { created_by: "a", note_text: .None }, cents: 5 }
+    let want = Document.new().with("kind", Value.String("paid")).with("createdBy", Value.String("a")).with("cents", Value.Int64(5))
+    let v = Bson.to_bson(e)?
+    assert v == Value.Document(want)
+    let back: Ev = Bson.from_bson(v)?
+    assert back == Ev.Paid { audit: Audit { created_by: "a", note_text: .None }, cents: 5 }
+    assert Bson.to_bson(Ev.PageView)? == d1("kind", Value.String("page_view"))
+}
+
+test "shape: property, tagged and flattened values survive bytes" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(5u64)
+    let n = t.int_span(-1000i64, 1000i64).to_i32()
+    let op: Op = if t.pick(2u64) == 0u64 { Op.Named { a: n, b: text.clone() } } else { Op.Two(n, text.clone()) }
+    let holder = Document.new().with("op", Bson.to_bson(op.clone())?).with("e", Bson.to_bson(Entry { id: n, audit: Audit { created_by: text.clone(), note_text: .Some(text) }, z: n })?)
+    let back = Document.from_bytes(holder.to_bytes()?)?
+    assert back == holder
+    if back.get_view("op") is .Some(v) {
+        let got: Op = Bson.from_bson(v.to_owned())?
+        assert got == op
+    } else { assert false }
+}

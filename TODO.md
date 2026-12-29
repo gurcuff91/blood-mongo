@@ -5,17 +5,11 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 ## BSON (`mongo.bson`)
 
 - [ ] **Typed encoding: other enum representations.** The default is externally tagged, like the
-      official Rust driver. Add attributes for internally tagged (`{ "type": "Rect", ... }`),
-      adjacently tagged and untagged forms, and for storing a unit-only enum as an integer.
+      official Rust driver. Internally tagged is done (`tag`). Missing: adjacently tagged and untagged forms, and for storing a unit-only enum as an integer.
 - [ ] **Typed encoding: remaining field types.** `Set<T>`, `Map` with non-string keys (integers as
       stringified keys, like serde), `char`, `std.Duration`, `std.time.Timestamp`, `Rc`/`Shared`,
       `std.Redacted<T>`, fixed-size arrays `[T; N]`, and `Vec<u8>` as `Binary` (needs an attribute
       because `Vec<T>` and `Vec<u8>` impls overlap in Blood: `ambiguous_impl`).
-- [ ] **Typed encoding: remaining attributes from `std.Json`.** Supported: `rename`, `alias`,
-      `rename_all`, `rename_all_fields`, `skip`, `default`, `omit_empty`, `deny_unknown_fields`.
-      Missing: `flatten`, `transparent` (a single-field struct encoded as its field) and `tag`
-      (internally tagged enums). `raw` has no BSON meaning. Also `skip_serializing_if`, `with` and
-      per-direction skips, which `std.Json` does not have either.
 - [ ] **Typed encoding: generic structs** (`struct Page<T>`) are untested.
 - [ ] **Extended JSON (canonical and relaxed), lives in `bson/`.** NOT part of the BSON standard
       (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
