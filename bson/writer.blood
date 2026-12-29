@@ -1,0 +1,130 @@
+/// BSON encoder: `Document` to wire bytes.
+///
+/// A document is `int32 total_size, element*, 0x00`; an element is `tag, cstring key, value`.
+/// The size comes first but is only known at the end, so each document reserves four bytes and
+/// patches them once its closing NUL is written. Everything is little-endian.
+namespace mongo.bson
+
+/// Encodes `d` as a standalone BSON document.
+pub fn Document.encode(d: Document, limits: Limits) -> Vec<u8> fails { BsonError } {
+    let out = std.bytes.Bytes.new()
+    write_document(mut out, d, 1u64, limits)?
+    if out.len() > limits.max_bytes { fail BsonError.TooLarge }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `d` with [[Limits.standard]].
+pub fn Document.to_bytes(d: Document) -> Vec<u8> fails { BsonError } {
+    Document.encode(d, Limits.standard())?
+}
+
+priv fn write_cstring(mut out: std.bytes.Bytes, s: str) fails { BsonError } {
+    let raw = std.bytes.of_str(s)
+    for b in raw {
+        if b == 0u8 { fail BsonError.KeyHasNul }
+    }
+    out.push_bytes(raw)
+    out.push_byte(0u8)
+}
+
+priv fn write_string(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    // The length counts the trailing NUL.
+    out.push_u32_le((raw.len() + 1u64).to_u32())
+    out.push_bytes(raw)
+    out.push_byte(0u8)
+}
+
+priv fn write_document(mut out: std.bytes.Bytes, d: Document, depth: u64, limits: Limits) fails { BsonError } {
+    if depth > limits.max_depth { fail BsonError.TooDeep }
+    let start = out.len()
+    out.push_u32_le(0u32)
+    for f in d.fields {
+        write_element(mut out, f.0, f.1, depth, limits)?
+    }
+    out.push_byte(0u8)
+    out.put_u32_le(start, (out.len() - start).to_u32())
+    if out.len() > limits.max_bytes { fail BsonError.TooLarge }
+}
+
+/// An array is a document whose keys are the decimal indexes "0", "1", "2", ...
+priv fn write_array(mut out: std.bytes.Bytes, items: Vec<Value>, depth: u64, limits: Limits) fails { BsonError } {
+    if depth > limits.max_depth { fail BsonError.TooDeep }
+    let start = out.len()
+    out.push_u32_le(0u32)
+    let i: u64 = 0u64
+    for v in items {
+        let key = "$i"
+        write_element(mut out, key, v, depth, limits)?
+        i = i + 1u64
+    }
+    out.push_byte(0u8)
+    out.put_u32_le(start, (out.len() - start).to_u32())
+    if out.len() > limits.max_bytes { fail BsonError.TooLarge }
+}
+
+priv fn write_element(mut out: std.bytes.Bytes, key: str, v: Value, depth: u64, limits: Limits) fails { BsonError } {
+    match v {
+        .Double(x) => {
+            out.push_byte(TAG_DOUBLE)
+            write_cstring(mut out, key)?
+            out.push_u64_le(x.to_bits())
+        }
+        .String(s) => {
+            out.push_byte(TAG_STRING)
+            write_cstring(mut out, key)?
+            write_string(mut out, s)
+        }
+        .Document(inner) => {
+            out.push_byte(TAG_DOCUMENT)
+            write_cstring(mut out, key)?
+            write_document(mut out, inner, depth + 1u64, limits)?
+        }
+        .Array(items) => {
+            out.push_byte(TAG_ARRAY)
+            write_cstring(mut out, key)?
+            write_array(mut out, items, depth + 1u64, limits)?
+        }
+        .Binary(b) => {
+            out.push_byte(TAG_BINARY)
+            write_cstring(mut out, key)?
+            out.push_u32_le(b.data.len().to_u32())
+            out.push_byte(b.subtype)
+            out.push_bytes(b.data)
+        }
+        .ObjectId(id) => {
+            out.push_byte(TAG_OBJECT_ID)
+            write_cstring(mut out, key)?
+            out.push_bytes(id.bytes)
+        }
+        .Bool(b) => {
+            out.push_byte(TAG_BOOL)
+            write_cstring(mut out, key)?
+            out.push_byte(if b { 1u8 } else { 0u8 })
+        }
+        .DateTime(ms) => {
+            out.push_byte(TAG_DATETIME)
+            write_cstring(mut out, key)?
+            out.push_u64_le(ms.to_u64())
+        }
+        .Null => {
+            out.push_byte(TAG_NULL)
+            write_cstring(mut out, key)?
+        }
+        .Int32(n) => {
+            out.push_byte(TAG_INT32)
+            write_cstring(mut out, key)?
+            out.push_u32_le(n.to_u32())
+        }
+        .Timestamp(t) => {
+            out.push_byte(TAG_TIMESTAMP)
+            write_cstring(mut out, key)?
+            out.push_u64_le(t)
+        }
+        .Int64(n) => {
+            out.push_byte(TAG_INT64)
+            write_cstring(mut out, key)?
+            out.push_u64_le(n.to_u64())
+        }
+    }
+}

@@ -1,0 +1,119 @@
+namespace mongo.bson
+
+priv fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+
+test "empty document is five bytes" {
+    assert hex(Document.new().to_bytes()?) == "0500000000"
+}
+
+// Expected bytes below were produced by the official pymongo `bson` package.
+// bsonspec.org example: {"hello": "world"}
+test "string element matches the specification" {
+    let d = Document.new().with("hello", Value.String("world"))
+    assert hex(d.to_bytes()?) == "160000000268656c6c6f0006000000776f726c640000"
+}
+
+// bsonspec.org example: {"BSON": ["awesome", 5.05, 1986]}
+test "array with mixed types matches the specification" {
+    let d = Document.new().with("BSON", Value.Array([
+        Value.String("awesome"),
+        Value.Double(5.05),
+        Value.Int32(1986),
+    ]))
+    assert hex(d.to_bytes()?) == "310000000442534f4e002600000002300008000000617765736f6d65000131003333333333331440103200c20700000000"
+}
+
+test "int32 is four little-endian bytes" {
+    let d = Document.new().with("a", Value.Int32(1))
+    assert hex(d.to_bytes()?) == "0c0000001061000100000000"
+}
+
+test "negative int32 uses two's complement" {
+    let d = Document.new().with("a", Value.Int32(-1))
+    assert hex(d.to_bytes()?) == "0c000000106100ffffffff00"
+}
+
+test "int64 is eight little-endian bytes" {
+    let d = Document.new().with("a", Value.Int64(1))
+    assert hex(d.to_bytes()?) == "10000000126100010000000000000000"
+}
+
+test "double writes the IEEE 754 bits" {
+    let d = Document.new().with("a", Value.Double(1.0))
+    assert hex(d.to_bytes()?) == "10000000016100000000000000f03f00"
+}
+
+test "bool is one byte" {
+    let t = Document.new().with("a", Value.Bool(true))
+    let f = Document.new().with("a", Value.Bool(false))
+    assert hex(t.to_bytes()?) == "090000000861000100"
+    assert hex(f.to_bytes()?) == "090000000861000000"
+}
+
+test "null has no payload" {
+    let d = Document.new().with("a", Value.Null)
+    assert hex(d.to_bytes()?) == "080000000a610000"
+}
+
+test "datetime is int64 milliseconds" {
+    let d = Document.new().with("t", Value.DateTime(1000))
+    assert hex(d.to_bytes()?) == "10000000097400e80300000000000000"
+}
+
+test "object id writes its twelve raw bytes" {
+    let id = ObjectId.parse("507f1f77bcf86cd799439011")?
+    let d = Document.new().with("_id", Value.ObjectId(id))
+    assert hex(d.to_bytes()?) == "16000000075f696400507f1f77bcf86cd79943901100"
+}
+
+test "binary carries length, subtype and data" {
+    let d = Document.new().with("b", Value.Binary(Binary { subtype: 0u8, data: [1u8, 2u8, 3u8] }))
+    assert hex(d.to_bytes()?) == "10000000056200030000000001020300"
+}
+
+test "nested document is length prefixed" {
+    let inner = Document.new().with("x", Value.Int32(1))
+    let d = Document.new().with("d", Value.Document(inner))
+    assert hex(d.to_bytes()?) == "140000000364000c000000107800010000000000"
+}
+
+test "empty array is an empty document" {
+    let d = Document.new().with("a", Value.Array([]))
+    assert hex(d.to_bytes()?) == "0d000000046100050000000000"
+}
+
+test "fields keep insertion order" {
+    let ab = Document.new().with("a", Value.Int32(1)).with("b", Value.Int32(2))
+    let ba = Document.new().with("b", Value.Int32(2)).with("a", Value.Int32(1))
+    assert hex(ab.to_bytes()?) != hex(ba.to_bytes()?)
+}
+
+test "multibyte utf8 length counts bytes, not characters" {
+    let d = Document.new().with("a", Value.String("é"))
+    // "é" is 2 bytes; the string length is 2 + NUL = 3.
+    assert hex(d.to_bytes()?) == "0f00000002610003000000c3a90000"
+}
+
+test "a key with a NUL byte is rejected" {
+    let d = Document.new().with("a\0b", Value.Null)
+    let r = try d.to_bytes()
+    assert r is .Err(e) && e == BsonError.KeyHasNul
+}
+
+test "nesting beyond max_depth is rejected" {
+    let leaf = Document.new().with("x", Value.Null)
+    let mid = Document.new().with("d", Value.Document(leaf))
+    let top = Document.new().with("d", Value.Document(mid))
+    let tight = Limits { max_depth: 2, max_bytes: 1_000_000 }
+    let r = try top.encode(tight)
+    assert r is .Err(e) && e == BsonError.TooDeep
+    let roomy = Limits { max_depth: 3, max_bytes: 1_000_000 }
+    assert top.encode(roomy)?.len() > 0u64
+}
+
+test "output beyond max_bytes is rejected" {
+    let d = Document.new().with("s", Value.String("0123456789"))
+    let tiny = Limits { max_depth: 10, max_bytes: 8 }
+    let r = try d.encode(tiny)
+    assert r is .Err(e) && e == BsonError.TooLarge
+}

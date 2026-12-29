@@ -17,3 +17,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ObjectId.from_bytes`, `to_hex` and `parse` (`ObjectIdError`).
 - `ObjectIds` service with `ObjectIds.Live` (clock + system random) and `ObjectIds.Sequential`
   (deterministic, for tests); `ObjectId.assemble`, `timestamp` and `counter`.
+- BSON encoder: `Document.encode(limits)` and `Document.to_bytes()`, covering every `Value`
+  variant, with depth and size limits. Verified against bytes from the official `bson` package.
