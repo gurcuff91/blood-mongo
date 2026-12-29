@@ -1,3 +1,48 @@
 namespace mongo.bson
 
-test "double tag is 0x01" { assert tag_double() == 0x01u8 }
+test "tags match the BSON specification" {
+    assert TAG_DOUBLE == 0x01u8
+    assert TAG_STRING == 0x02u8
+    assert TAG_DOCUMENT == 0x03u8
+    assert TAG_ARRAY == 0x04u8
+    assert TAG_BINARY == 0x05u8
+    assert TAG_OBJECT_ID == 0x07u8
+    assert TAG_BOOL == 0x08u8
+    assert TAG_DATETIME == 0x09u8
+    assert TAG_NULL == 0x0au8
+    assert TAG_INT32 == 0x10u8
+    assert TAG_TIMESTAMP == 0x11u8
+    assert TAG_INT64 == 0x12u8
+}
+
+test "limits default to MongoDB's 16 MiB document size" {
+    let l = Limits.standard()
+    assert l.max_bytes == 16_777_216u64
+    assert l.max_depth == 100u64
+}
+
+test "document keeps insertion order" {
+    let d = Document.new().with("b", Value.Int32(1)).with("a", Value.Int32(2))
+    assert d.len() == 2u64
+    assert d.fields[0].0 == "b"
+    assert d.fields[1].0 == "a"
+}
+
+test "document lookup returns the first match" {
+    let d = Document.new().with("x", Value.Bool(true)).with("x", Value.Bool(false))
+    assert d.get_view("x") is .Some(v) && v == Value.Bool(true)
+    assert d.get_view("missing") is .None
+}
+
+test "values nest and compare structurally" {
+    let inner = Document.new().with("n", Value.Int64(7))
+    let a = Value.Array([Value.Document(inner.clone()), Value.Null])
+    let b = Value.Array([Value.Document(inner.clone()), Value.Null])
+    assert a == b
+    assert a != Value.Null
+}
+
+test "object id equality is bytewise" {
+    assert ObjectId.zero() == ObjectId.zero()
+    assert ObjectId { bytes: [1u8; 12] } != ObjectId.zero()
+}

@@ -1,6 +1,125 @@
-/// BSON value types (placeholder until phase 1 lands).
+/// BSON (bsonspec.org, version 1.1) value model, element tags, limits and errors.
+///
+/// Pure data: nothing here touches the host. A `Document` keeps its fields in wire order
+/// because BSON is order-sensitive (a command's first key names the command).
 namespace mongo.bson
 
-pub const TAG_DOUBLE: u8 = 0x01u8
+/// Element type tags, as they appear on the wire.
+pub const TAG_DOUBLE: u8 = 0x01u8;
+pub const TAG_STRING: u8 = 0x02u8;
+pub const TAG_DOCUMENT: u8 = 0x03u8;
+pub const TAG_ARRAY: u8 = 0x04u8;
+pub const TAG_BINARY: u8 = 0x05u8;
+pub const TAG_OBJECT_ID: u8 = 0x07u8;
+pub const TAG_BOOL: u8 = 0x08u8;
+pub const TAG_DATETIME: u8 = 0x09u8;
+pub const TAG_NULL: u8 = 0x0au8;
+pub const TAG_INT32: u8 = 0x10u8;
+pub const TAG_TIMESTAMP: u8 = 0x11u8;
+pub const TAG_INT64: u8 = 0x12u8;
 
-pub fn tag_double() -> u8 { TAG_DOUBLE }
+/// A 12-byte MongoDB ObjectId.
+@derive(Copy, Eq, Show)
+pub struct ObjectId {
+    pub bytes: [u8; 12],
+}
+
+/// Binary payload and its subtype byte (`0x00` is generic binary).
+@derive(Eq, Show)
+pub struct Binary {
+    pub subtype: u8,
+    pub data: Vec<u8>,
+}
+
+/// Any BSON value. Containers own their children.
+@derive(Eq, Show)
+pub enum Value {
+    Double(f64),
+    String(str),
+    Document(Document),
+    Array(Vec<Value>),
+    Binary(Binary),
+    ObjectId(ObjectId),
+    Bool(bool),
+    /// Milliseconds since the Unix epoch, UTC.
+    DateTime(i64),
+    Null,
+    Int32(i32),
+    /// MongoDB internal replication timestamp.
+    Timestamp(u64),
+    Int64(i64),
+}
+
+/// An ordered list of `(key, value)` pairs.
+@derive(Eq, Show)
+pub struct Document {
+    pub fields: Vec<(str, Value)>,
+}
+
+/// Why a document could not be encoded or decoded.
+@derive(Copy, Eq, Show)
+pub enum BsonError {
+    /// The input ended before the document did.
+    Truncated,
+    /// A length prefix is smaller than its minimum or disagrees with the bytes present.
+    BadLength,
+    /// The document or one value exceeds `Limits.max_bytes`.
+    TooLarge,
+    /// Nesting is deeper than `Limits.max_depth`.
+    TooDeep,
+    /// An element carries a tag this codec does not know.
+    UnknownTag { tag: u8 },
+    /// A string or key is not valid UTF-8.
+    BadUtf8,
+    /// A key or string is missing its terminating NUL.
+    MissingNul,
+    /// A key contains an interior NUL, which BSON cannot represent.
+    KeyHasNul,
+    /// A boolean byte other than `0x00` or `0x01`.
+    BadBool,
+    /// Bytes remain after the top-level document.
+    TrailingBytes,
+}
+
+/// Bounds applied while decoding, so hostile input cannot exhaust memory or the stack.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_depth: u64 = 100,
+    /// MongoDB's maximum document size is 16 MiB.
+    pub max_bytes: u64 = 16_777_216,
+}
+
+/// The default limits.
+pub fn Limits.standard() -> Limits {
+    Limits { max_depth: 100, max_bytes: 16_777_216 }
+}
+
+/// An empty document.
+pub fn Document.new() -> Document {
+    Document { fields: [] }
+}
+
+/// Appends a field, keeping insertion order. Returns the document for chaining.
+pub fn Document.with(move d: Document, key: str, move v: Value) -> Document {
+    let fields = d.fields
+    fields.push((key.clone(), v))
+    Document { fields }
+}
+
+/// The number of fields.
+pub fn Document.len(d: Document) -> u64 {
+    d.fields.len()
+}
+
+/// A borrowed view of the first value stored under `key`, if any.
+pub fn Document.get_view(d: Document, key: str) -> Option<view Value> {
+    for f in d.fields {
+        if f.0 == key { return .Some(f.1) }
+    }
+    .None
+}
+
+/// The all-zero ObjectId.
+pub fn ObjectId.zero() -> ObjectId {
+    ObjectId { bytes: [0u8; 12] }
+}

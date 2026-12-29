@@ -10,3 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial Blood library scaffold (`blood new --lib`).
 - MIT license.
+- Monorepo layout: `mongo` (driver) and `mongo.bson` (codec) packages in one workspace,
+  installable from GitHub with `blood pkg add`.
+- `mongo.bson` types: `Value`, `Document` (ordered), `ObjectId`, `Binary`, `BsonError`, `Limits`
+  and the element tag constants.
