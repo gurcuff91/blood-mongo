@@ -1,0 +1,9 @@
+namespace mongo
+
+pub fn greet() -> str {
+    "hello from mongo\n"
+}
+
+test "greets" {
+    assert greet() == "hello from mongo\n"
+}
