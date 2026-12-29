@@ -2,6 +2,6 @@
 Package {
     name: "mongo"
     version: "0.1.0"
-    caps: [.Net]
-    deps: [Dep { name: "mongo.bson", caps: [] }]
+    caps: [.Net, .Clock, .Random]
+    deps: [Dep { name: "mongo.bson", caps: [.Clock, .Random] }]
 }

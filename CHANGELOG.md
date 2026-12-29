@@ -15,3 +15,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mongo.bson` types: `Value`, `Document` (ordered), `ObjectId`, `Binary`, `BsonError`, `Limits`
   and the element tag constants.
 - `ObjectId.from_bytes`, `to_hex` and `parse` (`ObjectIdError`).
+- `ObjectIds` service with `ObjectIds.Live` (clock + system random) and `ObjectIds.Sequential`
+  (deterministic, for tests); `ObjectId.assemble`, `timestamp` and `counter`.
