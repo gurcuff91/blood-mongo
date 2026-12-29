@@ -1,0 +1,36 @@
+/// ObjectId construction and hex conversion.
+///
+/// `ObjectId.new` and the clock/random layout live with the driver; this file only converts.
+namespace mongo.bson
+
+/// Why a hex string is not an ObjectId.
+@derive(Copy, Eq, Show)
+pub enum ObjectIdError {
+    /// The string is not exactly 24 characters.
+    BadLength,
+    /// The string holds a character that is not a hex digit.
+    BadHex,
+}
+
+/// Builds an ObjectId from exactly 12 bytes.
+pub fn ObjectId.from_bytes(b: [u8]) -> Option<ObjectId> {
+    if b.len() != 12u64 { return .None }
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { out[i] = b[i] }
+    .Some(ObjectId { bytes: out })
+}
+
+/// The 24-character lowercase hex form, as MongoDB prints it.
+pub fn ObjectId.to_hex(id: ObjectId) -> str {
+    std.enc.hex_str(id.bytes)
+}
+
+/// Parses the 24-character hex form, upper or lower case.
+pub fn ObjectId.parse(s: str) -> ObjectId fails { ObjectIdError } {
+    if s.len() != 24u64 { fail ObjectIdError.BadLength }
+    let raw = try std.enc.hex_decode_vec(s)
+    match raw {
+        .Ok(bytes) => ObjectId.from_bytes(bytes) ?? fail ObjectIdError.BadLength,
+        .Err(_) => fail ObjectIdError.BadHex,
+    }
+}

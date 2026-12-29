@@ -14,3 +14,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   installable from GitHub with `blood pkg add`.
 - `mongo.bson` types: `Value`, `Document` (ordered), `ObjectId`, `Binary`, `BsonError`, `Limits`
   and the element tag constants.
+- `ObjectId.from_bytes`, `to_hex` and `parse` (`ObjectIdError`).
