@@ -4,13 +4,14 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 ## BSON (`mongo.bson`)
 
-- [ ] **Extended JSON** (canonical and relaxed) for debugging and logs. Low priority: it is NOT part
-      of the BSON standard (bsonspec.org never mentions it), but a separate MongoDB specification
-      (`mongodb/specifications`, `extended-json.md`) that the official drivers bundle (js-bson
-      `EJSON`, Go `bson/extjson_*`, bson-rust `extjson`). The server protocol never uses it.
-      Oracle behaviour for both modes was already captured from `pymongo.json_util`.
-- [ ] **Typed encoding.** A `@derive`-style way to turn a struct into a `Document` and back, like
-      `@derive(std.Json)`. Needs a look at how `@derive` is authored.
+- [ ] **Typed encoding (`@derive`), lives in `bson/`.** Map structs and enums to `Document` and
+      back. The official Go (`encoder.go`, `decoder.go`), Rust (`ser.rs`, `de.rs`) and JS drivers
+      all keep this inside their BSON package. Design first; see how `@derive(std.Json)` and
+      `@derive(bind.Pack)` are authored.
+- [ ] **Extended JSON (canonical and relaxed), lives in `bson/`.** NOT part of the BSON standard
+      (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
+      (`EJSON`) all ship it inside their BSON package. Low priority. Oracle behaviour for both
+      modes was captured from `pymongo.json_util`.
 - [ ] **Duplicate keys.** The reader keeps them (round trip preserves them) and `Document.get_view`
       returns the first. Decide whether a strict mode should reject them.
 - [ ] **Strict mode for the reader.** Option to reject non-minimal or non-canonical input.
@@ -42,5 +43,6 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] First real tag `v0.1.0` once BSON is complete. Tags `v0.0.6` is a throwaway: delete it then.
 - [ ] CI (GitHub Actions) running `blood check` and `blood test`.
 - [ ] Decide the Blood version policy: `.Blood` deps follow the compiler tag; pin `toolchain`.
-- [ ] Document the cap cost: `mongo.bson` declares `.Clock` and `.Random` only for `ObjectIds.Live`.
+- [ ] Document the cap cost (accepted: generators and UUID helpers stay in `mongo.bson`, as in the
+      official drivers, even though the BSON standard does not define them): `mongo.bson` declares `.Clock` and `.Random` only for `ObjectIds.Live`.
 - [ ] Windows: untested.
