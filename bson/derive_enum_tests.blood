@@ -1,0 +1,263 @@
+namespace mongo.bson
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub enum Kind {
+    Dot,
+    Num(u64),
+    Name(str),
+    Small(i32),
+    Rect { w: u64, h: u64 },
+    Pair(u64, u64),
+    One { x: i32 },
+    Empty {},
+    Tri(i32, str, bool),
+    Wrap(Box2),
+    Opt { a: Option<i32> },
+}
+
+@derive(mongo.bson.Bson, Copy, Eq, Show)
+pub struct Box2 { n: u64 }
+
+@derive(mongo.bson.Bson)
+pub struct Holder {
+    shape: Kind,
+    tag: Kind,
+}
+
+priv fn doc_bytes(move v: Value) -> str fails { BsonError } {
+    let d = Document.new().with("s", v)
+    std.enc.hex_str(d.to_bytes()?)
+}
+
+// Expected bytes come from the official pymongo `bson` package, which writes the same shapes.
+
+test "enum derive: a variant without fields is its name" {
+    assert doc_bytes(Bson.to_bson(Kind.Dot)?)? == "1000000002730004000000446f740000"
+}
+
+test "enum derive: a variant with one unnamed field wraps it" {
+    assert doc_bytes(Bson.to_bson(Kind.Num(5))?)? == "1a00000003730012000000124e756d0005000000000000000000"
+    assert doc_bytes(Bson.to_bson(Kind.Name("ada"))?)? == "1b00000003730013000000024e616d650004000000616461000000"
+    assert doc_bytes(Bson.to_bson(Kind.Small(7))?)? == "180000000373001000000010536d616c6c00070000000000"
+}
+
+test "enum derive: an enum field inside a struct" {
+    let h = Holder { shape: Kind.Num(5), tag: Kind.Dot }
+    let v = Bson.to_bson(h)?
+    if v is .Document(d) {
+        assert std.enc.hex_str(d.to_bytes()?) == "2b0000000373686170650012000000124e756d00050000000000000000027461670004000000446f740000"
+    } else { assert false }
+}
+
+test "enum derive: named fields become a document" {
+    assert doc_bytes(Bson.to_bson(Kind.Rect { w: 1, h: 2 })?)? == "2e000000037300260000000352656374001b00000012770001000000000000001268000200000000000000000000"
+    assert doc_bytes(Bson.to_bson(Kind.One { x: 9 })?)? == "1e00000003730016000000034f6e65000c00000010780009000000000000"
+}
+
+test "enum derive: several unnamed fields become an array" {
+    assert doc_bytes(Bson.to_bson(Kind.Pair(1, 2))?)? == "2e000000037300260000000450616972001b00000012300001000000000000001231000200000000000000000000"
+    assert doc_bytes(Bson.to_bson(Kind.Tri(1, "a", true))?)? == "2b000000037300230000000454726900190000001030000100000002310002000000610008320001000000"
+}
+
+test "enum derive: a variant declared with empty braces is still a plain name" {
+    assert doc_bytes(Bson.to_bson(Kind.Empty {})?)? == "1200000002730006000000456d7074790000"
+}
+
+test "enum derive: a struct inside a variant" {
+    assert doc_bytes(Bson.to_bson(Kind.Wrap(Box2 { n: 3 }))?)? == "230000000373001b00000003577261700010000000126e000300000000000000000000"
+}
+
+test "enum derive: an option inside a variant is omitted when None" {
+    assert doc_bytes(Bson.to_bson(Kind.Opt { a: .Some(1) })?)? == "1e00000003730016000000034f7074000c00000010610001000000000000"
+    assert doc_bytes(Bson.to_bson(Kind.Opt { a: .None })?)? == "170000000373000f000000034f70740005000000000000"
+}
+
+// ---- Decoding ----
+
+priv fn decode_kind(hex: str) -> Kind fails { std.Malformed, BsonError, ConvertError } {
+    let d = Document.from_bytes(std.enc.hex_decode_vec(hex)?)?
+    let found = d.get_view("s")
+    if found is .Some(v) { Bson.from_bson(v.to_owned())? } else { fail ConvertError.new(ConvertKind.MissingField) }
+}
+
+test "enum decode: pymongo bytes rebuild every variant shape" {
+    assert decode_kind("1000000002730004000000446f740000")? == Kind.Dot
+    assert decode_kind("1a00000003730012000000124e756d0005000000000000000000")? == Kind.Num(5)
+    assert decode_kind("1b00000003730013000000024e616d650004000000616461000000")? == Kind.Name("ada")
+    assert decode_kind("180000000373001000000010536d616c6c00070000000000")? == Kind.Small(7)
+    assert decode_kind("2e000000037300260000000352656374001b00000012770001000000000000001268000200000000000000000000")? == Kind.Rect { w: 1, h: 2 }
+    assert decode_kind("2e000000037300260000000450616972001b00000012300001000000000000001231000200000000000000000000")? == Kind.Pair(1, 2)
+    assert decode_kind("2b000000037300230000000454726900190000001030000100000002310002000000610008320001000000")? == Kind.Tri(1, "a", true)
+    assert decode_kind("1e00000003730016000000034f6e65000c00000010780009000000000000")? == Kind.One { x: 9 }
+}
+
+test "enum decode: a struct inside a variant, and an option inside a variant" {
+    assert decode_kind("230000000373001b00000003577261700010000000126e000300000000000000000000")? == Kind.Wrap(Box2 { n: 3 })
+    assert decode_kind("1e00000003730016000000034f7074000c00000010610001000000000000")? == Kind.Opt { a: .Some(1) }
+    assert decode_kind("170000000373000f000000034f70740005000000000000")? == Kind.Opt { a: .None }
+}
+
+test "enum decode: every variant survives a round trip" {
+    let all: Vec<Kind> = [
+        Kind.Dot, Kind.Num(0), Kind.Num(9223372036854775807), Kind.Name(""), Kind.Name("héllo"),
+        Kind.Small(-5), Kind.Rect { w: 3, h: 4 }, Kind.Pair(7, 8), Kind.One { x: -1 },
+        Kind.Empty {}, Kind.Tri(-1, "z", false), Kind.Wrap(Box2 { n: 1 }), Kind.Opt { a: .Some(2) }, Kind.Opt { a: .None },
+    ]
+    for k in all {
+        let back: Kind = Bson.from_bson(Bson.to_bson(k.clone())?)?
+        assert back == k
+    }
+}
+
+priv fn kind_fails_at(v: Value, kind: ConvertKind, path: str) {
+    let r: Result<Kind, ConvertError> = try Bson.from_bson(v)
+    assert r is .Err(e) && e.kind == kind && e.path == path
+}
+
+test "enum decode: an unknown variant name is a type mismatch" {
+    kind_fails_at(Value.String("Nope"), ConvertKind.TypeMismatch, "")
+    kind_fails_at(Value.Document(Document.new().with("Nope", Value.Int32(1))), ConvertKind.TypeMismatch, "")
+}
+
+test "enum decode: only a string or a one-key document is a variant" {
+    kind_fails_at(Value.Int32(1), ConvertKind.TypeMismatch, "")
+    kind_fails_at(Value.Null, ConvertKind.TypeMismatch, "")
+    kind_fails_at(Value.Array([]), ConvertKind.TypeMismatch, "")
+    kind_fails_at(Value.Document(Document.new()), ConvertKind.TypeMismatch, "")
+    let two = Document.new().with("Num", Value.Int64(1)).with("Dot", Value.Int64(2))
+    kind_fails_at(Value.Document(two), ConvertKind.TypeMismatch, "")
+}
+
+test "enum decode: a variant that needs data but got a bare name" {
+    kind_fails_at(Value.String("Num"), ConvertKind.MissingField, "Num")
+}
+
+test "enum decode: errors inside a variant name their field" {
+    let bad_num = Value.Document(Document.new().with("Num", Value.String("x")))
+    kind_fails_at(bad_num, ConvertKind.TypeMismatch, "Num")
+    let rect = Document.new().with("w", Value.Int64(1))
+    kind_fails_at(Value.Document(Document.new().with("Rect", Value.Document(rect))), ConvertKind.MissingField, "h")
+    let short = Value.Array([Value.Int64(1)])
+    kind_fails_at(Value.Document(Document.new().with("Pair", short)), ConvertKind.MissingField, "[1]")
+    let wrong = Value.Array([Value.Int64(1), Value.String("x")])
+    kind_fails_at(Value.Document(Document.new().with("Pair", wrong)), ConvertKind.TypeMismatch, "Pair.1")
+}
+
+// ---- rename, skip and encode error paths ----
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub enum Renamed {
+    @mongo.bson.Bson(rename: "pt")
+    Point,
+    @mongo.bson.Bson(rename: "val")
+    Value(i32),
+    @mongo.bson.Bson(rename: "box")
+    Boxed {
+        @mongo.bson.Bson(rename: "w")
+        width: i32,
+        @mongo.bson.Bson(skip)
+        cache: str,
+    },
+}
+
+test "enum rename: variants use their renamed key in both directions" {
+    assert Bson.to_bson(Renamed.Point)? == Value.String("pt")
+    let v = Bson.to_bson(Renamed.Value(3))?
+    assert v == Value.Document(Document.new().with("val", Value.Int32(3)))
+    let back: Renamed = Bson.from_bson(v)?
+    assert back == Renamed.Value(3)
+    let p: Renamed = Bson.from_bson(Value.String("pt"))?
+    assert p == Renamed.Point
+}
+
+test "enum rename: the original name no longer matches" {
+    let r: Result<Renamed, ConvertError> = try Bson.from_bson(Value.String("Point"))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch
+}
+
+test "enum rename: fields inside a variant can be renamed and skipped" {
+    let b = Renamed.Boxed { width: 5, cache: "ignored" }
+    let v = Bson.to_bson(b)?
+    let inner = Document.new().with("w", Value.Int32(5))
+    assert v == Value.Document(Document.new().with("box", Value.Document(inner)))
+    let back: Renamed = Bson.from_bson(v)?
+    assert back == Renamed.Boxed { width: 5, cache: "" }
+}
+
+@derive(mongo.bson.Bson, Copy)
+pub enum Risky {
+    Tuple(u64, u64),
+    Named { a: u64, b: u64 },
+    Single(u64),
+}
+
+priv fn risky_fails_at(r: Risky, path: str) {
+    let out: Result<Value, ConvertError> = try Bson.to_bson(r)
+    assert out is .Err(e) && e.kind == ConvertKind.OutOfRange && e.path == path
+}
+
+test "enum encode: errors name the field or position that failed" {
+    let big = 9223372036854775808u64
+    risky_fails_at(Risky.Single(big), "Single")
+    risky_fails_at(Risky.Named { a: 1, b: big }, "b")
+    risky_fails_at(Risky.Tuple(1, big), "Tuple.1")
+    risky_fails_at(Risky.Tuple(big, 1), "Tuple.0")
+}
+
+// ---- Property: random enums survive encode, bytes and decode ----
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub enum Tree {
+    Leaf,
+    Value(i64),
+    Text(str),
+    Pair(i32, str),
+    Node { left: Box3, label: str, count: Option<u32> },
+    Many(Vec<Kind>),
+}
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub struct Box3 { kind: Kind, note: Option<str> }
+
+priv fn gen_kind(mut t: std.Tape) -> Kind {
+    let p = t.pick(6u64)
+    if p == 0u64 { return Kind.Dot }
+    if p == 1u64 { return Kind.Num(t.pick(9_000_000_000_000u64)) }
+    if p == 2u64 { return Kind.Name(t.utf8(6u64)) }
+    if p == 3u64 { return Kind.Rect { w: t.pick(1000u64), h: t.pick(1000u64) } }
+    if p == 4u64 { return Kind.Pair(t.pick(1000u64), t.pick(1000u64)) }
+    Kind.Opt { a: if t.pick(2u64) == 1u64 { Option.Some(t.int_span(-1000i64, 1000i64).to_i32()) } else { Option.None } }
+}
+
+priv fn gen_tree(mut t: std.Tape) -> Tree {
+    let p = t.pick(6u64)
+    if p == 0u64 { return Tree.Leaf }
+    if p == 1u64 { return Tree.Value(t.int_span(-9_000_000_000_000i64, 9_000_000_000_000i64)) }
+    if p == 2u64 { return Tree.Text(t.utf8(8u64)) }
+    if p == 3u64 { return Tree.Pair(t.int_span(-1000i64, 1000i64).to_i32(), t.utf8(4u64)) }
+    if p == 4u64 {
+        let note: Option<str> = if t.pick(2u64) == 1u64 { Option.Some(t.utf8(4u64)) } else { Option.None }
+        let count: Option<u32> = if t.pick(2u64) == 1u64 { Option.Some(t.pick(1000u64).to_u32()) } else { Option.None }
+        return Tree.Node { left: Box3 { kind: gen_kind(mut t), note }, label: t.utf8(5u64), count }
+    }
+    Tree.Many(t.vec(4u64, { mut tt => gen_kind(mut tt) }))
+}
+
+test "enum derive: property, a random tree survives encode, bytes and decode" (seed: u64, mut t: std.Tape) {
+    let tree = gen_tree(mut t)
+    let holder = Document.new().with("t", Bson.to_bson(tree.clone())?)
+    let back_doc = Document.from_bytes(holder.to_bytes()?)?
+    let found = back_doc.get_view("t")
+    if found is .Some(v) {
+        let back: Tree = Bson.from_bson(v.to_owned())?
+        assert back == tree
+    } else { assert false }
+}
+
+test "enum derive: property, only fields-less variants encode to a string" (seed: u64, mut t: std.Tape) {
+    let tree = gen_tree(mut t)
+    let v = Bson.to_bson(tree.clone())?
+    let is_string = v is .String(_)
+    let is_leaf = tree == Tree.Leaf
+    assert is_string == is_leaf
+}

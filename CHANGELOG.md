@@ -40,4 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ConvertError { kind, path }`, where `kind` is `MissingField`, `TypeMismatch` or `OutOfRange` and
   `path` reads like `lines[1].qty`. `BsonError` is back to describing only the binary format, so
   `MissingField`, `TypeMismatch` and `OutOfRange` moved to `ConvertKind`.
+- `@derive(mongo.bson.Bson)` on enums, externally tagged like the official Rust driver. A variant
+  without fields is the string of its name, one unnamed field is `{ "Name": value }`, several
+  unnamed fields are `{ "Name": [a, b] }` and named fields are `{ "Name": { ... } }`.
+  `@mongo.bson.Bson(rename: ...)` works on variants and on their fields, and `skip` on fields.
+  Errors carry a path, such as `Pair.1` or `Rect`.
 

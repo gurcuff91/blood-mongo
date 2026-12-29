@@ -1,0 +1,81 @@
+/// Runtime helpers for `@derive(mongo.bson.Bson)` on enums, using the externally tagged form that
+/// the official Rust driver uses by default:
+///
+/// - a variant without fields is the string of its name: `"Dot"`
+/// - a variant with one unnamed field wraps that value: `{ "Num": 5 }`
+/// - a variant with several fields wraps a document or an array: `{ "Rect": { "w": 1, "h": 2 } }`
+///   for named fields, `{ "Pair": [1, 2] }` for unnamed ones
+namespace mongo.bson
+
+/// A variant tag read from a value: which variant, and the payload that goes with it.
+pub struct VariantTag {
+    pub name: str,
+    pub payload: Option<Value>,
+}
+
+/// Splits an enum's BSON form into its variant name and payload.
+///
+/// A string is a field-less variant. A document must hold exactly one key, the variant name, whose
+/// value is the payload. Anything else is a `TypeMismatch`.
+pub fn variant_tag(v: Value) -> VariantTag fails { ConvertError } {
+    match v {
+        .String(name) => VariantTag { name: name.clone(), payload: Option.None },
+        .Document(d) => {
+            if d.len() != 1u64 { fail ConvertError.new(ConvertKind.TypeMismatch) }
+            VariantTag { name: d.fields[0].0.clone(), payload: Option.Some(d.fields[0].1.clone()) }
+        }
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+    }
+}
+
+/// `{ name: payload }`, the wrapper around a variant that carries data.
+pub fn variant_wrap(name: str, move payload: Value) -> Value {
+    let fields: Vec<(str, Value)> = []
+    fields.push((name.clone(), payload))
+    Value.Document(Document { fields })
+}
+
+/// The payload of a variant that must carry data, or a `MissingField` at the variant's name.
+pub fn variant_payload(t: VariantTag) -> Value fails { ConvertError } {
+    if t.payload is .Some(p) { p.clone() } else { fail ConvertError.new(ConvertKind.MissingField).at(t.name) }
+}
+
+/// An unknown variant name: a `TypeMismatch` at the value itself.
+pub fn variant_unknown() -> ConvertError {
+    ConvertError.new(ConvertKind.TypeMismatch)
+}
+
+/// Whether the tag names `name`.
+pub fn variant_is(t: VariantTag, name: str) -> bool {
+    t.name == name
+}
+
+/// Reads element `i` of an array payload, or `MissingField` when the array is too short.
+pub fn tuple_item(v: Value, i: u64) -> Value fails { ConvertError } {
+    match v {
+        .Array(items) => {
+            if i >= items.len() { fail ConvertError.new(ConvertKind.MissingField).at_index(i) }
+            items[i].clone()
+        }
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+    }
+}
+
+/// A string value, the form of a variant without fields.
+pub fn string_value(name: str) -> Value {
+    Value.String(name.clone())
+}
+
+/// An empty list of positional values, the start of a tuple payload.
+pub fn tuple_start() -> Vec<Value> { [] }
+
+/// Appends one positional value.
+pub fn tuple_put(move items: Vec<Value>, move v: Value) -> Vec<Value> {
+    items.push(v)
+    items
+}
+
+/// Wraps positional values as an array.
+pub fn tuple_finish(move items: Vec<Value>) -> Value {
+    Value.Array(items)
+}

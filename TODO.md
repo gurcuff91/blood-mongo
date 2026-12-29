@@ -4,8 +4,9 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 ## BSON (`mongo.bson`)
 
-- [ ] **Typed encoding: enums.** Structs are done. Enums need a decision on representation
-      (externally tagged document, a `type` field, or a plain string for unit variants).
+- [ ] **Typed encoding: other enum representations.** The default is externally tagged, like the
+      official Rust driver. Add attributes for internally tagged (`{ "type": "Rect", ... }`),
+      adjacently tagged and untagged forms, and for storing a unit-only enum as an integer.
 - [ ] **Typed encoding: more field types.** Missing `i8`, `i16`, `u8`, `u16`, `f32`, `Map<str, T>`,
       `DateTime`, `Timestamp`, `Decimal128`, `Regex`, tuples, `Box<T>`, `Vec<u8>` as `Binary`.
 - [ ] **Typed encoding: attributes.** Only `rename` and `skip` exist. Candidates: `default` (value

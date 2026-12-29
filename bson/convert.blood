@@ -68,7 +68,7 @@ pub struct BsonAttrs {
     pub skip: bool = false,
 }
 
-@deriver(mongo.bson.derive_bson, attrs: mongo.bson.BsonAttrs, uses: [mongo.bson.doc_start, mongo.bson.doc_put, mongo.bson.doc_finish, mongo.bson.doc_field, mongo.bson.field_or_absent, mongo.bson.encode_field, std.Default])
+@deriver(mongo.bson.derive_bson, attrs: mongo.bson.BsonAttrs, uses: [mongo.bson.doc_start, mongo.bson.doc_put, mongo.bson.doc_finish, mongo.bson.doc_field, mongo.bson.field_or_absent, mongo.bson.encode_field, mongo.bson.variant_tag, mongo.bson.variant_wrap, mongo.bson.variant_payload, mongo.bson.variant_unknown, mongo.bson.variant_is, mongo.bson.tuple_item, mongo.bson.tuple_start, mongo.bson.tuple_put, mongo.bson.tuple_finish, mongo.bson.string_value, mongo.bson.decode_field, mongo.bson.VariantTag, std.Default])
 pub trait Bson {
     /// The BSON form of `x`.
     fn to_bson(x: Self) -> Value fails { ConvertError };
@@ -290,6 +290,15 @@ pub fn field_or_absent<T: Bson>(v: Value, key: str) -> T fails { ConvertError } 
     }
 }
 
+/// Decodes one value, naming `key` when it cannot be read. Used by derived `from_bson` for enum payloads.
+pub fn decode_field<T: Bson>(v: Value, key: str) -> T fails { ConvertError } {
+    let dec: Result<T, ConvertError> = try Bson.from_bson(v)
+    match dec {
+        .Ok(x) => x,
+        .Err(err) => fail err.at(key),
+    }
+}
+
 /// Encodes one field value, naming the field when it cannot be written. Used by derived `to_bson`.
 pub fn encode_field<T: Bson>(x: T, key: str) -> Value fails { ConvertError } {
     let enc = try Bson.to_bson(x)
@@ -301,6 +310,15 @@ pub fn encode_field<T: Bson>(x: T, key: str) -> Value fails { ConvertError } {
 
 @budget(max_steps: 4000000)
 pub fn derive_bson(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Struct { linear, fields } => derive_struct(s)?,
+        .Enum { linear, variants } => derive_enum(s)?,
+        _ => fail std.meta.Refused { field: "", reason: "@derive(mongo.bson.Bson) supports structs and enums" },
+    }
+}
+
+priv fn derive_struct(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let x = std.meta.param(mut b, 0u32)
     let start_fn = std.meta.declared_use(s, "mongo.bson.doc_start")?
@@ -353,4 +371,216 @@ pub fn derive_bson(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let from_fn = std.meta.ImplFn { name: "from_bson", overflow: std.meta.OverflowMode.Default, body: from_body }
     let fns: Vec<std.meta.ImplFn> = [to_fn, from_fn]
     std.meta.emit(b, fns)
+}
+
+/// The variant's key in the document: its `rename`, or its own name.
+priv fn variant_key(v: std.meta.Variant) -> str fails { std.meta.Refused } {
+    std.meta.attr_str(v.attrs, "rename", v.name)?
+}
+
+priv fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let to_body = enum_to_body(s, mut b)?
+    let to_fn = std.meta.ImplFn { name: "to_bson", overflow: std.meta.OverflowMode.Default, body: to_body }
+    let from_body = enum_from_body(s, mut b)?
+    let from_fn = std.meta.ImplFn { name: "from_bson", overflow: std.meta.OverflowMode.Default, body: from_body }
+    let fns: Vec<std.meta.ImplFn> = [to_fn, from_fn]
+    std.meta.emit(b, fns)
+}
+
+priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Expr fails { std.meta.Refused } {
+    let scrut = std.meta.param(mut b, 0u32)
+    let wrap_fn = std.meta.declared_use(s, "mongo.bson.variant_wrap")?
+    let str_fn = std.meta.declared_use(s, "mongo.bson.string_value")?
+    let start_fn = std.meta.declared_use(s, "mongo.bson.doc_start")?
+    let put_fn = std.meta.declared_use(s, "mongo.bson.doc_put")?
+    let finish_fn = std.meta.declared_use(s, "mongo.bson.doc_finish")?
+    let enc_fn = std.meta.declared_use(s, "mongo.bson.encode_field")?
+    let tstart_fn = std.meta.declared_use(s, "mongo.bson.tuple_start")?
+    let tput_fn = std.meta.declared_use(s, "mongo.bson.tuple_put")?
+    let tfinish_fn = std.meta.declared_use(s, "mongo.bson.tuple_finish")?
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in s.variants() {
+        let key: str = variant_key(v)?
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "l_", v.fields)
+        if v.fields.len() == 0 {
+            // A variant without fields is just its name.
+            arms.push(std.meta.arm(mut b, pat, quote { $str_fn($key) }))
+            continue
+        }
+        if v.fields.len() == 1 && v.positional {
+            // One unnamed field: { "Name": value }.
+            let local = std.meta.local(mut b, "l_0")
+            let enc = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: enc_fn,
+                type_args: [v.fields[0].ty],
+                has_member: false,
+                member: "",
+                args: [std.meta.read_arg(local), std.meta.read_arg(std.meta.str_lit(mut b, key))],
+            })
+            let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
+            arms.push(std.meta.arm(mut b, pat, quote { $wrap_fn($key, $enc_prop) }))
+            continue
+        }
+        if v.positional {
+            // Several unnamed fields: { "Name": [a, b, ...] }.
+            let acc: std.meta.Expr = quote { $tstart_fn() }
+            for i in 0..v.fields.len() {
+                let local = std.meta.local(mut b, std.meta.numbered("l_", i))
+                let label: str = "${v.name}.$i"
+                let enc = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                    callee: enc_fn,
+                    type_args: [v.fields[i].ty],
+                    has_member: false,
+                    member: "",
+                    args: [std.meta.read_arg(local), std.meta.read_arg(std.meta.str_lit(mut b, label))],
+                })
+                let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
+                acc = quote { $tput_fn($acc, $enc_prop) }
+            }
+            arms.push(std.meta.arm(mut b, pat, quote { $wrap_fn($key, $tfinish_fn($acc)) }))
+            continue
+        }
+        // Named fields: { "Name": { "field": value, ... } }.
+        let acc: std.meta.Expr = quote { $start_fn() }
+        for f in v.fields {
+            if std.meta.attr_bool(f.attrs, "skip")? { continue }
+            let fkey: str = std.meta.attr_str(f.attrs, "rename", f.name)?
+            let local = std.meta.local(mut b, "l_".concat(f.name))
+            let enc = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: enc_fn,
+                type_args: [f.ty],
+                has_member: false,
+                member: "",
+                args: [std.meta.read_arg(local), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
+            })
+            let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
+            let local2 = std.meta.local(mut b, "l_".concat(f.name))
+            let omit = std.meta.trait_call(mut b, s.trait_def, "is_omitted", [std.meta.read_arg(local2)])
+            acc = quote { $put_fn($acc, $fkey, $enc_prop, $omit) }
+        }
+        arms.push(std.meta.arm(mut b, pat, quote { $wrap_fn($key, $finish_fn($acc)) }))
+    }
+    quote { match $scrut { ..$arms } }
+}
+
+/// The value of one unnamed field `i` of a variant, read from its payload array.
+priv fn tuple_field_value(
+    mut b: std.meta.Builder,
+    item_fn: std.meta.Def,
+    dec_fn: std.meta.Def,
+    payload: std.meta.Expr,
+    i: u64,
+    ty: std.meta.Ty,
+    label: str,
+) -> std.meta.Expr {
+    let item = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: item_fn,
+        type_args: [],
+        has_member: false,
+        member: "",
+        args: [std.meta.read_arg(payload), std.meta.read_arg(std.meta.u64_lit(mut b, i))],
+    })
+    let item_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: item })
+    let dec = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: dec_fn,
+        type_args: [ty],
+        has_member: false,
+        member: "",
+        args: [std.meta.read_arg(item_prop), std.meta.read_arg(std.meta.str_lit(mut b, label))],
+    })
+    std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec })
+}
+
+priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Expr fails { std.meta.Refused } {
+    let v = std.meta.param(mut b, 0u32)
+    let tag_fn = std.meta.declared_use(s, "mongo.bson.variant_tag")?
+    let is_fn = std.meta.declared_use(s, "mongo.bson.variant_is")?
+    let payload_fn = std.meta.declared_use(s, "mongo.bson.variant_payload")?
+    let unknown_fn = std.meta.declared_use(s, "mongo.bson.variant_unknown")?
+    let fos_fn = std.meta.declared_use(s, "mongo.bson.field_or_absent")?
+    let item_fn = std.meta.declared_use(s, "mongo.bson.tuple_item")?
+    let dec_fn = std.meta.declared_use(s, "mongo.bson.decode_field")?
+    let default_trait = std.meta.declared_use(s, "std.Default")?
+    let tag_def = std.meta.declared_use(s, "mongo.bson.VariantTag")?
+    let tag_ty = std.meta.named_ty(mut b, tag_def)
+
+    // let tag = variant_tag(v)?
+    let steps: Vec<std.meta.Step> = []
+    let tag_call = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: tag_fn, type_args: [], has_member: false, member: "",
+        args: [std.meta.read_arg(v)],
+    })
+    let tag_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: tag_call })
+    steps.push(std.meta.Step.Let { name: "bson_tag", ty: tag_ty, value: tag_prop })
+
+    // The chain ends in an unknown-variant error. Build it from the last variant to the first so the
+    // first declared variant is tested first.
+    let unknown_err = quote { $unknown_fn() }
+    let fail_expr = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: unknown_err })
+    let chain: std.meta.Expr = fail_expr
+    let variants = s.variants()
+    let n = variants.len()
+    for idx in 0..n {
+        let var = variants[n - 1u64 - idx]
+        let key: str = variant_key(var)?
+        let tag_local = std.meta.local(mut b, "bson_tag")
+        let cond = quote { $is_fn($tag_local, $key) }
+
+        let built: std.meta.Expr = if var.fields.len() == 0 {
+            std.meta.enum_unit(mut b, s.target, var.name)
+        } else {
+            let tag_local2 = std.meta.local(mut b, "bson_tag")
+            let payload_call = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: payload_fn, type_args: [], has_member: false, member: "",
+                args: [std.meta.read_arg(tag_local2)],
+            })
+            let payload = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: payload_call })
+            let inits: Vec<std.meta.FieldInit> = []
+            if var.positional && var.fields.len() == 1 {
+                // One unnamed field: the payload is the value itself.
+                let dec = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                    callee: dec_fn,
+                    type_args: [var.fields[0].ty],
+                    has_member: false,
+                    member: "",
+                    args: [std.meta.read_arg(payload), std.meta.read_arg(std.meta.str_lit(mut b, key))],
+                })
+                let dec_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec })
+                inits.push(std.meta.FieldInit { name: var.fields[0].name.clone(), value: dec_prop })
+            } else if var.positional {
+                for i in 0..var.fields.len() {
+                    let label: str = "${key}.$i"
+                    let val = tuple_field_value(mut b, item_fn, dec_fn, payload, i, var.fields[i].ty, label)
+                    inits.push(std.meta.FieldInit { name: var.fields[i].name.clone(), value: val })
+                }
+            } else {
+                for f in var.fields {
+                    let fkey: str = std.meta.attr_str(f.attrs, "rename", f.name)?
+                    let val: std.meta.Expr = if std.meta.attr_bool(f.attrs, "skip")? {
+                        std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
+                    } else {
+                        let call = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                            callee: fos_fn,
+                            type_args: [f.ty],
+                            has_member: false,
+                            member: "",
+                            args: [std.meta.read_arg(payload), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
+                        })
+                        std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
+                    }
+                    inits.push(std.meta.FieldInit { name: f.name.clone(), value: val })
+                }
+            }
+            if var.positional {
+                std.meta.positional_variant(mut b, s.target, var.name, inits)
+            } else {
+                std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit {
+                    ty: s.target, variant: var.name.clone(), type_args: [], fields: inits,
+                })
+            }
+        }
+        chain = std.meta.if_expr(mut b, cond, built, chain)
+    }
+    std.meta.seq(mut b, steps, chain)
 }
