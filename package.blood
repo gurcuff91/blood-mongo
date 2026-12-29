@@ -1,4 +1,7 @@
+/// `mongo`: a MongoDB driver for Blood.
 Package {
     name: "mongo"
     version: "0.1.0"
+    caps: [.Net]
+    deps: [Dep { name: "mongo.bson", source: .Path { path: "bson" }, caps: [] }]
 }

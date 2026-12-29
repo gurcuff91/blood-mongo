@@ -1,0 +1,6 @@
+/// BSON value types (placeholder until phase 1 lands).
+namespace mongo.bson
+
+pub const TAG_DOUBLE: u8 = 0x01u8
+
+pub fn tag_double() -> u8 { TAG_DOUBLE }

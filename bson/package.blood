@@ -1,0 +1,6 @@
+/// `mongo.bson`: pure-Blood BSON codec. No host access.
+Package {
+    name: "mongo.bson"
+    version: "0.1.0"
+    caps: []
+}
