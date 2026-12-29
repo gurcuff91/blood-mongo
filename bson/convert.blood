@@ -60,15 +60,32 @@ pub fn ConvertError.describe(e: ConvertError) -> str {
     if e.path == "" { what } else { "${what} at ${e.path}" }
 }
 
-/// Attributes for a field: `@mongo.bson.Bson(rename: "_id")`, `@mongo.bson.Bson(skip)`.
+/// What `@mongo.bson.Bson(..)` may set on a struct or enum header, a field, or an enum variant.
+/// The names and meanings follow `std.json.Attrs`, so both derives read alike.
+///
+/// - `rename`: the document key for this field, or the name of this enum variant. It overrides
+///   `rename_all`.
+/// - `alias`: another key accepted when decoding a field. Encoding keeps the canonical name.
+/// - `rename_all`: a naming convention for every field of a struct or variant (written on the
+///   header), or for every variant of an enum (written on the enum header). One of `snake_case`,
+///   `camelCase`, `kebab-case`, `lowercase`, `UPPERCASE`, `PascalCase`, `SCREAMING_SNAKE_CASE`.
+/// - `rename_all_fields`: header-only, on an enum. The convention for the fields inside its variants.
+/// - `skip`: leave the field out when encoding and fill it from its default when decoding.
+/// - `default`: use `std.Default` for a field that is missing when decoding.
+/// - `omit_empty`: leave the field out when it is empty: `None`, `""`, an empty `Vec` or an empty map.
+/// - `deny_unknown_fields`: header-only. Decoding fails on a key that is not a field.
 pub struct BsonAttrs {
-    /// The key used in the document instead of the field's name.
     pub rename: str = "",
-    /// Leave the field out when encoding, and fill it with `std.Default` when decoding.
+    pub alias: str = "",
+    pub rename_all: str = "",
+    pub rename_all_fields: str = "",
     pub skip: bool = false,
+    pub default: bool = false,
+    pub omit_empty: bool = false,
+    pub deny_unknown_fields: bool = false,
 }
 
-@deriver(mongo.bson.derive_bson, attrs: mongo.bson.BsonAttrs, uses: [mongo.bson.doc_start, mongo.bson.doc_put, mongo.bson.doc_finish, mongo.bson.doc_field, mongo.bson.field_or_absent, mongo.bson.encode_field, mongo.bson.variant_tag, mongo.bson.variant_wrap, mongo.bson.variant_payload, mongo.bson.variant_unknown, mongo.bson.variant_is, mongo.bson.tuple_item, mongo.bson.tuple_start, mongo.bson.tuple_put, mongo.bson.tuple_finish, mongo.bson.string_value, mongo.bson.decode_field, mongo.bson.VariantTag, std.Default])
+@deriver(mongo.bson.derive_bson, attrs: mongo.bson.BsonAttrs, uses: [mongo.bson.doc_start, mongo.bson.doc_put, mongo.bson.doc_finish, mongo.bson.doc_field, mongo.bson.field_or_absent, mongo.bson.encode_field, mongo.bson.variant_tag, mongo.bson.variant_wrap, mongo.bson.variant_payload, mongo.bson.variant_unknown, mongo.bson.variant_is, mongo.bson.tuple_item, mongo.bson.tuple_start, mongo.bson.tuple_put, mongo.bson.tuple_finish, mongo.bson.string_value, mongo.bson.decode_field, mongo.bson.VariantTag, mongo.bson.doc_field_alias, mongo.bson.read_field, mongo.bson.deny_unknown, mongo.bson.has_field, mongo.bson.omit_if_empty, mongo.bson.Value, std.Option, std.Default])
 pub trait Bson {
     /// The BSON form of `x`.
     fn to_bson(x: Self) -> Value fails { ConvertError };
@@ -360,6 +377,79 @@ pub fn decode_field<T: Bson>(v: Value, key: str) -> T fails { ConvertError } {
     }
 }
 
+/// The value of the field stored under `key` or, failing that, under `alias`, as the first
+/// present of the two. Both present is a `TypeMismatch`, as `std.Json` rejects a field given twice.
+pub fn doc_field_alias(v: Value, key: str, alias: str) -> Option<Value> fails { ConvertError } {
+    let first = doc_field(v, key)?
+    if alias == "" { return first }
+    let second = doc_field(v, alias)?
+    if first is .Some(_) && second is .Some(_) { fail ConvertError.new(ConvertKind.TypeMismatch).at(alias) }
+    if first is .Some(_) { first } else { second }
+}
+
+/// Decodes a field that may be missing. `found` is the value if the document had one.
+/// A missing field takes `T`'s own absence (`None` for an `Option`, an error otherwise).
+pub fn read_field<T: Bson>(found: Option<Value>, key: str) -> T fails { ConvertError } {
+    if found is .Some(inner) {
+        let dec: Result<T, ConvertError> = try Bson.from_bson(inner)
+        match dec {
+            .Ok(x) => x,
+            .Err(err) => fail err.at(key),
+        }
+    } else {
+        let abs: Result<T, ConvertError> = try Bson.absent()
+        match abs {
+            .Ok(x) => x,
+            .Err(err) => fail err.at(key),
+        }
+    }
+}
+
+/// Whether the document has a value for the field under `key` or `alias`.
+pub fn has_field(found: Option<Value>) -> bool {
+    found is .Some(_)
+}
+
+/// Splits keys that were joined with a NUL byte, which no document key can contain.
+priv fn split_keys(joined: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    for c in std.bytes.of_str(joined) {
+        if c == 0u8 {
+            out.push(std.text.from_utf8(cur) ?? "")
+            cur = []
+        } else { cur.push(c) }
+    }
+    if cur.len() > 0u64 { out.push(std.text.from_utf8(cur) ?? "") }
+    out
+}
+
+/// Fails `TypeMismatch` at the first key of the document that is not in `known`. Used by
+/// `deny_unknown_fields`.
+pub fn deny_unknown(v: Value, known_joined: str) fails { ConvertError } {
+    match v {
+        .Document(d) => {
+            let known: Vec<str> = split_keys(known_joined)
+            for f in d.fields {
+                if !known.contains(f.0.clone()) { fail ConvertError.new(ConvertKind.TypeMismatch).at(f.0) }
+            }
+        }
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+    }
+}
+
+/// Whether a field value is empty: `None`, `""`, an empty array or an empty document. Used by
+/// `omit_empty`.
+pub fn omit_if_empty(v: Value) -> bool {
+    match v {
+        .Null => true,
+        .String(s) => s.len() == 0u64,
+        .Array(items) => items.len() == 0u64,
+        .Document(d) => d.len() == 0u64,
+        _ => false,
+    }
+}
+
 /// Encodes one field value, naming the field when it cannot be written. Used by derived `to_bson`.
 pub fn encode_field<T: Bson>(x: T, key: str) -> Value fails { ConvertError } {
     let enc = try Bson.to_bson(x)
@@ -381,75 +471,277 @@ pub fn derive_bson(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 
 priv fn derive_struct(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
+    let case = header_case(s, "rename_all")?
+    let hdr = std.meta.def_attrs(s, s.target)
+    if std.meta.attr_str(hdr, "rename_all_fields", "")? != "" {
+        fail std.meta.Refused { field: "", reason: "`rename_all_fields` goes on an enum, not on a struct" }
+    }
+    let deny: bool = std.meta.attr_bool(hdr, "deny_unknown_fields")?
+    let policies: Vec<FieldPolicy> = []
+    for f in s.fields() {
+        check_field_attrs(f)?
+        policies.push(field_policy(f, case)?)
+    }
+    check_unique_keys(s.fields(), policies)?
+
+    // ---- to_bson ----
     let x = std.meta.param(mut b, 0u32)
     let start_fn = std.meta.declared_use(s, "mongo.bson.doc_start")?
     let put_fn = std.meta.declared_use(s, "mongo.bson.doc_put")?
     let finish_fn = std.meta.declared_use(s, "mongo.bson.doc_finish")?
     let enc_fn = std.meta.declared_use(s, "mongo.bson.encode_field")?
+    let empty_fn = std.meta.declared_use(s, "mongo.bson.omit_if_empty")?
     let acc: std.meta.Expr = quote { $start_fn() }
-    for f in s.fields() {
-        if std.meta.attr_bool(f.attrs, "skip")? { continue }
-        let key: str = std.meta.attr_str(f.attrs, "rename", f.name)?
+    let fields = s.fields()
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let p = policies[i]
+        if p.skip { continue }
         let fe = std.meta.field_expr(mut b, x, f.name)
         let enc = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
             callee: enc_fn,
             type_args: [f.ty],
             has_member: false,
             member: "",
-            args: [std.meta.read_arg(fe), std.meta.read_arg(std.meta.str_lit(mut b, key))],
+            args: [std.meta.read_arg(fe), std.meta.read_arg(std.meta.str_lit(mut b, p.key))],
         })
         let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
         let fe2 = std.meta.field_expr(mut b, x, f.name)
-        let omit = std.meta.trait_call(mut b, s.trait_def, "is_omitted", [std.meta.read_arg(fe2)])
-        acc = quote { $put_fn($acc, $key, $enc_prop, $omit) }
+        let omit_none = std.meta.trait_call(mut b, s.trait_def, "is_omitted", [std.meta.read_arg(fe2)])
+        let key: str = p.key.clone()
+        if p.omit_empty {
+            // Empty values are left out too: decide on the encoded value.
+            acc = quote { $put_fn($acc, $key, $enc_prop, $omit_none || $empty_fn($enc_prop)) }
+        } else {
+            acc = quote { $put_fn($acc, $key, $enc_prop, $omit_none) }
+        }
     }
     let body = quote { $finish_fn($acc) }
     let to_fn = std.meta.ImplFn { name: "to_bson", overflow: std.meta.OverflowMode.Default, body }
 
-    // from_bson: build the struct from each field's value, or from its absence.
+    // ---- from_bson ----
     let v = std.meta.param(mut b, 0u32)
-    let fos_fn = std.meta.declared_use(s, "mongo.bson.field_or_absent")?
+    let alias_fn = std.meta.declared_use(s, "mongo.bson.doc_field_alias")?
+    let read_fn = std.meta.declared_use(s, "mongo.bson.read_field")?
+    let deny_fn = std.meta.declared_use(s, "mongo.bson.deny_unknown")?
     let default_trait = std.meta.declared_use(s, "std.Default")?
+    let steps: Vec<std.meta.Step> = []
+    let late: Vec<LateField> = []
+    let has_fn = std.meta.declared_use(s, "mongo.bson.has_field")?
+    let found_def = std.meta.declared_use(s, "std.Option")?
+    let value_def = std.meta.declared_use(s, "mongo.bson.Value")?
+    let value_ty = std.meta.named_ty(mut b, value_def)
+    let found_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: found_def, args: [value_ty] })
+    if deny {
+        let known: Vec<str> = []
+        for i in 0..fields.len() {
+            if policies[i].skip { continue }
+            known.push(policies[i].key.clone())
+            if policies[i].alias != "" { known.push(policies[i].alias.clone()) }
+        }
+        let joined: str = join_keys(known)
+        let call = quote { $deny_fn($v, $joined) }
+        let prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
+        steps.push(std.meta.Step.Do { expr: prop })
+    }
     let inits: Vec<std.meta.FieldInit> = []
-    for f in s.fields() {
-        let key: str = std.meta.attr_str(f.attrs, "rename", f.name)?
-        let value: std.meta.Expr = if std.meta.attr_bool(f.attrs, "skip")? {
-            // A skipped field is never stored, so it takes its type's default (which cannot fail).
-            std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
-        } else {
-            let call = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
-                callee: fos_fn,
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let p = policies[i]
+        if p.skip {
+            // Never stored: take the declared value, else the type's default.
+            if f.default is std.meta.Default.Required {
+                let dflt = std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
+                inits.push(std.meta.FieldInit { name: f.name.clone(), value: dflt })
+            }
+            continue
+        }
+        let key: str = p.key.clone()
+        let alias: str = p.alias.clone()
+        let found = quote { $alias_fn($v, $key, $alias) }
+        let found_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: found })
+        let declared = !(f.default is std.meta.Default.Required)
+        // `omit_empty` writes nothing for an empty value, so reading must accept the key missing.
+        if declared || p.default || p.omit_empty {
+            // Read the key once so the presence test and the read look at the same value.
+            let local: str = std.meta.numbered("bson_found_", i)
+            steps.push(std.meta.Step.Let { name: local.clone(), ty: found_ty, value: found_prop })
+            let read_local = std.meta.local(mut b, local)
+            let read = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: read_fn,
                 type_args: [f.ty],
                 has_member: false,
                 member: "",
-                args: [std.meta.read_arg(v), std.meta.read_arg(std.meta.str_lit(mut b, key))],
+                args: [std.meta.read_arg(read_local), std.meta.read_arg(std.meta.str_lit(mut b, key))],
             })
-            std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
+            let read_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
+            if declared {
+                // The compiler fills a declared value when a field is left out, so such a field is
+                // set afterwards by a struct update, only when the key was present.
+                late.push(LateField { index: i, local: local.clone(), value: read_prop })
+            } else {
+                let present_local = std.meta.local(mut b, local)
+                let present = quote { $has_fn($present_local) }
+                let dflt = std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
+                inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.if_expr(mut b, present, read_prop, dflt) })
+            }
+        } else {
+            let read = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: read_fn,
+                type_args: [f.ty],
+                has_member: false,
+                member: "",
+                args: [std.meta.read_arg(found_prop), std.meta.read_arg(std.meta.str_lit(mut b, key))],
+            })
+            let value = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value })
         }
-        inits.push(std.meta.FieldInit { name: f.name.clone(), value })
     }
-    let from_body = std.meta.quote_record(mut b, s.target, inits)
+    let built: std.meta.Expr = std.meta.quote_record(mut b, s.target, inits)
+    // One update per declared field, innermost first, each applied only when its key was present.
+    for l in late {
+        let present_local = std.meta.local(mut b, l.local)
+        let present = quote { $has_fn($present_local) }
+        let upd = std.meta.push_expr(mut b, std.meta.ExprNode.StructUpdate {
+            ty: s.target,
+            type_args: [],
+            fields: [std.meta.FieldInit { name: fields[l.index].name.clone(), value: l.value }],
+            base: built,
+        })
+        built = std.meta.if_expr(mut b, present, upd, built)
+    }
+    let from_body = std.meta.seq(mut b, steps, built)
     let from_fn = std.meta.ImplFn { name: "from_bson", overflow: std.meta.OverflowMode.Default, body: from_body }
     let fns: Vec<std.meta.ImplFn> = [to_fn, from_fn]
     std.meta.emit(b, fns)
 }
 
-/// The variant's key in the document: its `rename`, or its own name.
-priv fn variant_key(v: std.meta.Variant) -> str fails { std.meta.Refused } {
-    std.meta.attr_str(v.attrs, "rename", v.name)?
+/// A declared-default field whose key may be present: its update is applied only then.
+priv struct LateField {
+    priv index: u64,
+    priv local: str,
+    priv value: std.meta.Expr,
+}
+
+/// The keys joined with a NUL byte, so a runtime helper can split them again.
+priv fn join_keys(items: Vec<str>) -> str {
+    let out: Vec<u8> = []
+    for it in items {
+        for c in std.bytes.of_str(it) { out.push(c) }
+        out.push(0u8)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Refuses two fields that would be written under the same key, or an alias that collides.
+priv fn check_unique_keys(fields: Vec<std.meta.Field>, policies: Vec<FieldPolicy>) fails { std.meta.Refused } {
+    let seen: Vec<str> = []
+    for i in 0..fields.len() {
+        if policies[i].skip { continue }
+        if seen.contains(policies[i].key.clone()) {
+            fail std.meta.Refused { field: fields[i].name.clone(), reason: "duplicate document key `${policies[i].key}`" }
+        }
+        seen.push(policies[i].key.clone())
+    }
+    for i in 0..fields.len() {
+        if policies[i].skip || policies[i].alias == "" { continue }
+        if seen.contains(policies[i].alias.clone()) {
+            fail std.meta.Refused { field: fields[i].name.clone(), reason: "alias `${policies[i].alias}` collides with another key" }
+        }
+        seen.push(policies[i].alias.clone())
+    }
+}
+
+/// How one field is written and read, with every attribute already resolved.
+priv struct FieldPolicy {
+    /// The document key it is written under.
+    priv key: str,
+    /// Another key accepted when reading, or empty.
+    priv alias: str,
+    priv skip: bool,
+    priv default: bool,
+    priv omit_empty: bool,
+}
+
+/// Reads a `rename_all`-style attribute into a convention, refusing an unknown name.
+priv fn case_attr(attrs: Vec<std.meta.AttrArg>, key: str, owner: str) -> NameCase fails { std.meta.Refused } {
+    let name: str = std.meta.attr_str(attrs, key, "")?
+    match NameCase.parse(name) {
+        .Some(c) => c,
+        .None => fail std.meta.Refused {
+            field: owner.clone(),
+            reason: "unknown ${key} `${name}`: expected one of ${NameCase.choices()}",
+        },
+    }
+}
+
+/// The convention a struct, variant or enum applies to the names inside it: the one on the header,
+/// or `Keep`.
+priv fn header_case(s: std.meta.Schema, key: str) -> NameCase fails { std.meta.Refused } {
+    let hdr = std.meta.def_attrs(s, s.target)
+    case_attr(hdr, key, std.meta.def_info(s, s.target).name)?
+}
+
+/// Spells `name` in `case`, turning a conversion failure into a refusal that names the field.
+priv fn spelled(case: NameCase, name: str) -> str fails { std.meta.Refused } {
+    let out = try case.apply(name)
+    match out {
+        .Ok(spelled) => spelled,
+        .Err(_) => fail std.meta.Refused { field: name.clone(), reason: "the name is not valid text" },
+    }
+}
+
+/// Resolves a field's attributes. `case` is the convention in force for its siblings.
+priv fn field_policy(f: std.meta.Field, case: NameCase) -> FieldPolicy fails { std.meta.Refused } {
+    let renamed: str = std.meta.attr_str(f.attrs, "rename", "")?
+    let key: str = if renamed != "" { renamed } else { spelled(case, f.name)? }
+    let alias: str = std.meta.attr_str(f.attrs, "alias", "")?
+    let skip: bool = std.meta.attr_bool(f.attrs, "skip")?
+    let default: bool = std.meta.attr_bool(f.attrs, "default")?
+    let omit_empty: bool = std.meta.attr_bool(f.attrs, "omit_empty")?
+    if alias != "" && alias == key {
+        fail std.meta.Refused { field: f.name.clone(), reason: "alias `${alias}` is the same as the field's key" }
+    }
+    FieldPolicy { key, alias, skip, default, omit_empty }
+}
+
+/// Refuses attributes that only make sense on the header when they sit on a field, and the reverse.
+priv fn check_field_attrs(f: std.meta.Field) fails { std.meta.Refused } {
+    if std.meta.has_attr(f.attrs, "deny_unknown_fields")? {
+        fail std.meta.Refused { field: f.name.clone(), reason: "`deny_unknown_fields` goes on the type, not on a field" }
+    }
+    if std.meta.has_attr(f.attrs, "rename_all_fields")? {
+        fail std.meta.Refused { field: f.name.clone(), reason: "`rename_all_fields` goes on an enum, not on a field" }
+    }
+}
+
+/// The variant's key in the document: its `rename`, else its name spelled in the enum's `rename_all`.
+priv fn variant_key(v: std.meta.Variant, case: NameCase) -> str fails { std.meta.Refused } {
+    let renamed: str = std.meta.attr_str(v.attrs, "rename", "")?
+    if renamed != "" { renamed } else { spelled(case, v.name)? }
 }
 
 priv fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
-    let to_body = enum_to_body(s, mut b)?
+    let hdr = std.meta.def_attrs(s, s.target)
+    let variant_case = case_attr(hdr, "rename_all", std.meta.def_info(s, s.target).name)?
+    let fields_case = case_attr(hdr, "rename_all_fields", std.meta.def_info(s, s.target).name)?
+    let deny: bool = std.meta.attr_bool(hdr, "deny_unknown_fields")?
+    for v in s.variants() {
+        if std.meta.has_attr(v.attrs, "rename_all_fields")? {
+            fail std.meta.Refused { field: v.name.clone(), reason: "`rename_all_fields` goes on the enum, not on a variant" }
+        }
+        for f in v.fields { check_field_attrs(f)? }
+    }
+    let to_body = enum_to_body(s, mut b, variant_case, fields_case)?
     let to_fn = std.meta.ImplFn { name: "to_bson", overflow: std.meta.OverflowMode.Default, body: to_body }
-    let from_body = enum_from_body(s, mut b)?
+    let from_body = enum_from_body(s, mut b, variant_case, fields_case, deny)?
     let from_fn = std.meta.ImplFn { name: "from_bson", overflow: std.meta.OverflowMode.Default, body: from_body }
     let fns: Vec<std.meta.ImplFn> = [to_fn, from_fn]
     std.meta.emit(b, fns)
 }
 
-priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case: NameCase, fields_case: NameCase) -> std.meta.Expr fails { std.meta.Refused } {
     let scrut = std.meta.param(mut b, 0u32)
     let wrap_fn = std.meta.declared_use(s, "mongo.bson.variant_wrap")?
     let str_fn = std.meta.declared_use(s, "mongo.bson.string_value")?
@@ -457,12 +749,13 @@ priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Ex
     let put_fn = std.meta.declared_use(s, "mongo.bson.doc_put")?
     let finish_fn = std.meta.declared_use(s, "mongo.bson.doc_finish")?
     let enc_fn = std.meta.declared_use(s, "mongo.bson.encode_field")?
+    let empty_fn = std.meta.declared_use(s, "mongo.bson.omit_if_empty")?
     let tstart_fn = std.meta.declared_use(s, "mongo.bson.tuple_start")?
     let tput_fn = std.meta.declared_use(s, "mongo.bson.tuple_put")?
     let tfinish_fn = std.meta.declared_use(s, "mongo.bson.tuple_finish")?
     let arms: Vec<std.meta.MatchArm> = []
     for v in s.variants() {
-        let key: str = variant_key(v)?
+        let key: str = variant_key(v, variant_case)?
         let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "l_", v.fields)
         if v.fields.len() == 0 {
             // A variant without fields is just its name.
@@ -505,8 +798,9 @@ priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Ex
         // Named fields: { "Name": { "field": value, ... } }.
         let acc: std.meta.Expr = quote { $start_fn() }
         for f in v.fields {
-            if std.meta.attr_bool(f.attrs, "skip")? { continue }
-            let fkey: str = std.meta.attr_str(f.attrs, "rename", f.name)?
+            let fpol = field_policy(f, fields_case)?
+            if fpol.skip { continue }
+            let fkey: str = fpol.key.clone()
             let local = std.meta.local(mut b, "l_".concat(f.name))
             let enc = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
                 callee: enc_fn,
@@ -518,7 +812,11 @@ priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Ex
             let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
             let local2 = std.meta.local(mut b, "l_".concat(f.name))
             let omit = std.meta.trait_call(mut b, s.trait_def, "is_omitted", [std.meta.read_arg(local2)])
-            acc = quote { $put_fn($acc, $fkey, $enc_prop, $omit) }
+            if fpol.omit_empty {
+                acc = quote { $put_fn($acc, $fkey, $enc_prop, $omit || $empty_fn($enc_prop)) }
+            } else {
+                acc = quote { $put_fn($acc, $fkey, $enc_prop, $omit) }
+            }
         }
         arms.push(std.meta.arm(mut b, pat, quote { $wrap_fn($key, $finish_fn($acc)) }))
     }
@@ -553,16 +851,19 @@ priv fn tuple_field_value(
     std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec })
 }
 
-priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case: NameCase, fields_case: NameCase, deny: bool) -> std.meta.Expr fails { std.meta.Refused } {
     let v = std.meta.param(mut b, 0u32)
     let tag_fn = std.meta.declared_use(s, "mongo.bson.variant_tag")?
     let is_fn = std.meta.declared_use(s, "mongo.bson.variant_is")?
     let payload_fn = std.meta.declared_use(s, "mongo.bson.variant_payload")?
     let unknown_fn = std.meta.declared_use(s, "mongo.bson.variant_unknown")?
-    let fos_fn = std.meta.declared_use(s, "mongo.bson.field_or_absent")?
     let item_fn = std.meta.declared_use(s, "mongo.bson.tuple_item")?
     let dec_fn = std.meta.declared_use(s, "mongo.bson.decode_field")?
     let default_trait = std.meta.declared_use(s, "std.Default")?
+    let alias_fn = std.meta.declared_use(s, "mongo.bson.doc_field_alias")?
+    let read_fn = std.meta.declared_use(s, "mongo.bson.read_field")?
+    let deny_fn = std.meta.declared_use(s, "mongo.bson.deny_unknown")?
+    let has_fn = std.meta.declared_use(s, "mongo.bson.has_field")?
     let tag_def = std.meta.declared_use(s, "mongo.bson.VariantTag")?
     let tag_ty = std.meta.named_ty(mut b, tag_def)
 
@@ -584,7 +885,7 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.
     let n = variants.len()
     for idx in 0..n {
         let var = variants[n - 1u64 - idx]
-        let key: str = variant_key(var)?
+        let key: str = variant_key(var, variant_case)?
         let tag_local = std.meta.local(mut b, "bson_tag")
         let cond = quote { $is_fn($tag_local, $key) }
 
@@ -598,6 +899,7 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.
             })
             let payload = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: payload_call })
             let inits: Vec<std.meta.FieldInit> = []
+            let guards: Vec<std.meta.Expr> = []
             if var.positional && var.fields.len() == 1 {
                 // One unnamed field: the payload is the value itself.
                 let dec = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
@@ -616,30 +918,67 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.
                     inits.push(std.meta.FieldInit { name: var.fields[i].name.clone(), value: val })
                 }
             } else {
+                let known: Vec<str> = []
                 for f in var.fields {
-                    let fkey: str = std.meta.attr_str(f.attrs, "rename", f.name)?
-                    let val: std.meta.Expr = if std.meta.attr_bool(f.attrs, "skip")? {
+                    let fpol = field_policy(f, fields_case)?
+                    if !fpol.skip {
+                        known.push(fpol.key.clone())
+                        if fpol.alias != "" { known.push(fpol.alias.clone()) }
+                    }
+                }
+                if deny {
+                    let joined: str = join_keys(known)
+                    let deny_call = quote { $deny_fn($payload, $joined) }
+                    let deny_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: deny_call })
+                    // The check runs first, so an unknown key wins over a missing field.
+                    guards.push(deny_prop)
+                }
+                for f in var.fields {
+                    let fpol = field_policy(f, fields_case)?
+                    let fkey: str = fpol.key.clone()
+                    let falias: str = fpol.alias.clone()
+                    let val: std.meta.Expr = if fpol.skip {
                         std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
                     } else {
-                        let call = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
-                            callee: fos_fn,
-                            type_args: [f.ty],
-                            has_member: false,
-                            member: "",
-                            args: [std.meta.read_arg(payload), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
-                        })
-                        std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
+                        let found = quote { $alias_fn($payload, $fkey, $falias) }
+                        let found_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: found })
+                        if fpol.default || fpol.omit_empty {
+                            let present = quote { $has_fn($found_prop) }
+                            let read = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                                callee: read_fn,
+                                type_args: [f.ty],
+                                has_member: false,
+                                member: "",
+                                args: [std.meta.read_arg(found_prop), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
+                            })
+                            let read_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
+                            let dflt = std.meta.trait_call_typed(mut b, default_trait, "default", [f.ty], [])
+                            std.meta.if_expr(mut b, present, read_prop, dflt)
+                        } else {
+                            let read = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                                callee: read_fn,
+                                type_args: [f.ty],
+                                has_member: false,
+                                member: "",
+                                args: [std.meta.read_arg(found_prop), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
+                            })
+                            std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
+                        }
                     }
                     inits.push(std.meta.FieldInit { name: f.name.clone(), value: val })
                 }
             }
-            if var.positional {
+            let constructed: std.meta.Expr = if var.positional {
                 std.meta.positional_variant(mut b, s.target, var.name, inits)
             } else {
                 std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit {
                     ty: s.target, variant: var.name.clone(), type_args: [], fields: inits,
                 })
             }
+            // Guards (unknown-key checks) run first, then the variant is built.
+            let guard_steps: Vec<std.meta.Step> = []
+            for g in guards { guard_steps.push(std.meta.Step.Do { expr: g }) }
+            if guard_steps.len() == 0u64 { constructed } else { std.meta.seq(mut b, guard_steps, constructed) }
         }
         chain = std.meta.if_expr(mut b, cond, built, chain)
     }

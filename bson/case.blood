@@ -1,0 +1,109 @@
+/// `rename_all` naming conventions, with the same rules as `std.Json` so both derives spell a name
+/// the same way: `_` and `-` separate words, an uppercase letter that follows a lowercase letter or
+/// a digit starts a word, and an acronym run stays one word (`HTTPServer` is `http` and `server`).
+namespace mongo.bson
+
+/// A naming convention for `rename_all`.
+@derive(Copy, Eq, Show)
+pub enum NameCase {
+    /// The identifier as written.
+    Keep,
+    Snake,
+    Camel,
+    Kebab,
+    Lower,
+    Upper,
+    Pascal,
+    ScreamingSnake,
+}
+
+/// The convention a `rename_all` value names, or `None` for an unknown one.
+pub fn NameCase.parse(name: str) -> Option<NameCase> {
+    if name == "" { return Option.Some(NameCase.Keep) }
+    if name == "snake_case" { return Option.Some(NameCase.Snake) }
+    if name == "camelCase" { return Option.Some(NameCase.Camel) }
+    if name == "kebab-case" { return Option.Some(NameCase.Kebab) }
+    if name == "lowercase" { return Option.Some(NameCase.Lower) }
+    if name == "UPPERCASE" { return Option.Some(NameCase.Upper) }
+    if name == "PascalCase" { return Option.Some(NameCase.Pascal) }
+    if name == "SCREAMING_SNAKE_CASE" { return Option.Some(NameCase.ScreamingSnake) }
+    Option.None
+}
+
+/// The accepted `rename_all` values, for an error message.
+pub fn NameCase.choices() -> str {
+    "snake_case, camelCase, kebab-case, lowercase, UPPERCASE, PascalCase, SCREAMING_SNAKE_CASE"
+}
+
+priv fn is_upper(c: u8) -> bool { c >= 65u8 && c <= 90u8 }
+priv fn is_lower(c: u8) -> bool { c >= 97u8 && c <= 122u8 }
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+priv fn to_lower(c: u8) -> u8 { if is_upper(c) { c + 32u8 } else { c } }
+priv fn to_upper(c: u8) -> u8 { if is_lower(c) { c - 32u8 } else { c } }
+
+/// Whether a new word starts at byte `at`: a capital after a lowercase letter or a digit, or the
+/// last capital of an acronym run that is followed by a lowercase letter.
+priv fn word_break(b: [u8], at: u64) -> bool {
+    if at == 0u64 { return false }
+    if !is_upper(b[at]) { return false }
+    let prev = b[at - 1u64]
+    if is_lower(prev) || is_digit(prev) { return true }
+    is_upper(prev) && at + 1u64 < b.len() && is_lower(b[at + 1u64])
+}
+
+/// The identifier's words, lowercased.
+priv fn split_words(ident: str) -> Vec<Vec<u8>> {
+    let b = std.bytes.of_str(ident)
+    let n = b.len()
+    let words: Vec<Vec<u8>> = []
+    let at: u64 = 0u64
+    while at < n {
+        if b[at] == 95u8 || b[at] == 45u8 {
+            at = at + 1u64
+        } else {
+            let word: Vec<u8> = []
+            let first = true
+            while at < n {
+                if b[at] == 95u8 || b[at] == 45u8 { break }
+                if !first && word_break(b, at) { break }
+                word.push(to_lower(b[at]))
+                first = false
+                at = at + 1u64
+            }
+            words.push(word)
+        }
+    }
+    words
+}
+
+/// Lowercases or uppercases every ASCII letter and keeps every other byte, separators included.
+priv fn fold(ident: str, upper: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(ident) { out.push(if upper { to_upper(c) } else { to_lower(c) }) }
+    out
+}
+
+/// `ident` spelled in `case`.
+pub fn NameCase.apply(case: NameCase, ident: str) -> str fails { std.Malformed } {
+    if case == NameCase.Keep { return ident.clone() }
+    if case == NameCase.Lower { return std.text.from_utf8(fold(ident, false))? }
+    if case == NameCase.Upper { return std.text.from_utf8(fold(ident, true))? }
+    let words = split_words(ident)
+    if words.len() == 0u64 { return ident.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    for w in words {
+        if i > 0u64 {
+            if case == NameCase.Kebab { out.push(45u8) }
+            if case == NameCase.Snake || case == NameCase.ScreamingSnake { out.push(95u8) }
+        }
+        let capitalize = case == NameCase.Pascal || (case == NameCase.Camel && i > 0u64)
+        let j: u64 = 0u64
+        for c in w {
+            if case == NameCase.ScreamingSnake || (capitalize && j == 0u64) { out.push(to_upper(c)) } else { out.push(c) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8(out)?
+}

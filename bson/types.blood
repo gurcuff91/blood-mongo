@@ -143,6 +143,11 @@ pub enum Value {
     MaxKey,
 }
 
+/// A missing `Value` is `Null`, which is also how an explicit absence is spelled in BSON.
+impl Default for Value {
+    fn default() -> Value { Value.Null }
+}
+
 /// An ordered list of `(key, value)` pairs.
 @derive(Eq, Show)
 pub struct Document {

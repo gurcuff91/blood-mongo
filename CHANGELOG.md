@@ -50,4 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (generic `Binary`), `Decimal128`, `Regex`, `()`, `std.OrderedMap<str, T>` (a document, in order),
   tuples of two to four elements (an array of exactly that length) and `Box<T>` (its content), so
   recursive types work.
+- `@mongo.bson.Bson(..)` attributes now match `std.json.Attrs`: `rename`, `alias`, `rename_all`
+  (`snake_case`, `camelCase`, `kebab-case`, `lowercase`, `UPPERCASE`, `PascalCase`,
+  `SCREAMING_SNAKE_CASE`, spelled exactly as `std.Json` spells them), `rename_all_fields` on enums,
+  `skip`, `default`, `omit_empty` and `deny_unknown_fields`. A value declared in the struct
+  (`port: i32 = 80`) is used when the key is missing. Misplaced or unknown attributes, unknown
+  conventions, and keys or aliases that collide are refused when deriving.
+- `NameCase`, the naming conventions, and `impl Default for Value` (`Null`).
 

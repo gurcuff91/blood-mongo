@@ -11,10 +11,11 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       stringified keys, like serde), `char`, `std.Duration`, `std.time.Timestamp`, `Rc`/`Shared`,
       `std.Redacted<T>`, fixed-size arrays `[T; N]`, and `Vec<u8>` as `Binary` (needs an attribute
       because `Vec<T>` and `Vec<u8>` impls overlap in Blood: `ambiguous_impl`).
-- [ ] **Typed encoding: attributes.** Only `rename` and `skip` exist. Candidates: `default` (value
-      for a missing field), `flatten`, `skip_if` and `deny_unknown_fields`.
-- [ ] **Typed encoding: unknown fields.** Extra keys in the document are ignored when decoding;
-      add an opt-in strict mode.
+- [ ] **Typed encoding: remaining attributes from `std.Json`.** Supported: `rename`, `alias`,
+      `rename_all`, `rename_all_fields`, `skip`, `default`, `omit_empty`, `deny_unknown_fields`.
+      Missing: `flatten`, `transparent` (a single-field struct encoded as its field) and `tag`
+      (internally tagged enums). `raw` has no BSON meaning. Also `skip_serializing_if`, `with` and
+      per-direction skips, which `std.Json` does not have either.
 - [ ] **Typed encoding: generic structs** (`struct Page<T>`) are untested.
 - [ ] **Extended JSON (canonical and relaxed), lives in `bson/`.** NOT part of the BSON standard
       (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS

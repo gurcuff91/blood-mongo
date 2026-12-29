@@ -1,0 +1,504 @@
+namespace mongo.bson
+
+// ---- rename_all ----
+
+@derive(mongo.bson.Bson)
+@mongo.bson.Bson(rename_all: "camelCase")
+pub struct Person {
+    first_name: str,
+    user_id_2: i32,
+    http_server: Option<str>,
+    @mongo.bson.Bson(rename: "_id")
+    id: i32,
+}
+
+priv fn keys_of(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Document(d) { for f in d.fields { out.push(f.0.clone()) } }
+    out
+}
+
+test "attrs: rename_all spells every field key, and rename wins" {
+    let p = Person { first_name: "a", user_id_2: 1, http_server: .Some("h"), id: 9 }
+    assert keys_of(Bson.to_bson(p)?) == ["firstName", "userId2", "httpServer", "_id"]
+}
+
+test "attrs: rename_all applies when decoding too" {
+    let d = Document.new()
+        .with("firstName", Value.String("ada"))
+        .with("userId2", Value.Int32(7))
+        .with("_id", Value.Int32(1))
+    let p: Person = Bson.from_bson(Value.Document(d))?
+    assert p.first_name == "ada"
+    assert p.user_id_2 == 7i32
+    assert p.http_server is .None
+    assert p.id == 1i32
+}
+
+test "attrs: the original snake_case key no longer matches under rename_all" {
+    let d = Document.new().with("first_name", Value.String("a")).with("user_id_2", Value.Int32(1)).with("_id", Value.Int32(1))
+    let r: Result<Person, ConvertError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e.kind == ConvertKind.MissingField && e.path == "firstName"
+}
+
+@derive(mongo.bson.Bson)
+@mongo.bson.Bson(rename_all: "SCREAMING_SNAKE_CASE")
+pub struct Loud { first_name: str, a_b: i32 }
+
+@derive(mongo.bson.Bson)
+@mongo.bson.Bson(rename_all: "kebab-case")
+pub struct Dashed { first_name: str, http_server: i32 }
+
+@derive(mongo.bson.Bson)
+@mongo.bson.Bson(rename_all: "PascalCase")
+pub struct Pascal { first_name: str, a_b_c: i32 }
+
+test "attrs: the other conventions on structs" {
+    assert keys_of(Bson.to_bson(Loud { first_name: "a", a_b: 1 })?) == ["FIRST_NAME", "A_B"]
+    assert keys_of(Bson.to_bson(Dashed { first_name: "a", http_server: 1 })?) == ["first-name", "http-server"]
+    assert keys_of(Bson.to_bson(Pascal { first_name: "a", a_b_c: 1 })?) == ["FirstName", "ABC"]
+}
+
+// ---- alias ----
+
+@derive(mongo.bson.Bson)
+pub struct Aliased {
+    @mongo.bson.Bson(alias: "nm")
+    name: str,
+    @mongo.bson.Bson(rename: "years", alias: "age")
+    age: i32,
+}
+
+test "attrs: alias is accepted when decoding and never written" {
+    let by_alias = Document.new().with("nm", Value.String("a")).with("age", Value.Int32(3))
+    let a: Aliased = Bson.from_bson(Value.Document(by_alias))?
+    assert a.name == "a" && a.age == 3i32
+    let canonical = Document.new().with("name", Value.String("b")).with("years", Value.Int32(4))
+    let b: Aliased = Bson.from_bson(Value.Document(canonical))?
+    assert b.name == "b" && b.age == 4i32
+    assert keys_of(Bson.to_bson(a)?) == ["name", "years"]
+}
+
+test "attrs: a field given under both its key and its alias is refused" {
+    let both = Document.new().with("name", Value.String("a")).with("nm", Value.String("b")).with("years", Value.Int32(1))
+    let r: Result<Aliased, ConvertError> = try Bson.from_bson(Value.Document(both))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "nm"
+}
+
+// ---- default ----
+
+@derive(mongo.bson.Bson)
+pub struct Defaults {
+    name: str,
+    port: i32 = 8080,
+    label: str = "svc",
+    @mongo.bson.Bson(default)
+    retries: i32,
+    @mongo.bson.Bson(skip)
+    cache: str,
+}
+
+test "attrs: a missing field takes the value declared in the struct" {
+    let d = Document.new().with("name", Value.String("a")).with("retries", Value.Int32(2))
+    let x: Defaults = Bson.from_bson(Value.Document(d))?
+    assert x.port == 8080i32
+    assert x.label == "svc"
+    assert x.retries == 2i32
+}
+
+test "attrs: a present field overrides its declared value" {
+    let d = Document.new().with("name", Value.String("a")).with("port", Value.Int32(1)).with("retries", Value.Int32(0))
+    let x: Defaults = Bson.from_bson(Value.Document(d))?
+    assert x.port == 1i32
+}
+
+// ---- default: more shapes ----
+
+@derive(mongo.bson.Bson)
+pub struct Mixed {
+    required: i32,
+    @mongo.bson.Bson(default)
+    a: i32,
+    b: i32 = 7,
+    @mongo.bson.Bson(default)
+    names: Vec<str>,
+    c: Option<i32>,
+}
+
+test "attrs: default, declared and option fields together" {
+    let only = Document.new().with("required", Value.Int32(1))
+    let m: Mixed = Bson.from_bson(Value.Document(only))?
+    assert m.required == 1i32
+    assert m.a == 0i32
+    assert m.b == 7i32
+    assert m.names.len() == 0u64
+    assert m.c is .None
+}
+
+test "attrs: default does not hide a value of the wrong type" {
+    let bad = Document.new().with("required", Value.Int32(1)).with("a", Value.String("x"))
+    let r: Result<Mixed, ConvertError> = try Bson.from_bson(Value.Document(bad))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "a"
+    let bad2 = Document.new().with("required", Value.Int32(1)).with("b", Value.String("x"))
+    let r2: Result<Mixed, ConvertError> = try Bson.from_bson(Value.Document(bad2))
+    assert r2 is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "b"
+}
+
+test "attrs: a required field is still required next to defaults" {
+    let none = Document.new().with("a", Value.Int32(1))
+    let r: Result<Mixed, ConvertError> = try Bson.from_bson(Value.Document(none))
+    assert r is .Err(e) && e.kind == ConvertKind.MissingField && e.path == "required"
+}
+
+@derive(mongo.bson.Bson, Copy)
+pub struct ManyDeclared { a: i32 = 1, b: i32 = 2, c: i32 = 3 }
+
+test "attrs: several declared defaults each fill independently" {
+    let only_b = Document.new().with("b", Value.Int32(20))
+    let x: ManyDeclared = Bson.from_bson(Value.Document(only_b))?
+    assert x.a == 1i32 && x.b == 20i32 && x.c == 3i32
+    let all = Document.new().with("a", Value.Int32(10)).with("c", Value.Int32(30))
+    let y: ManyDeclared = Bson.from_bson(Value.Document(all))?
+    assert y.a == 10i32 && y.b == 2i32 && y.c == 30i32
+    let empty: ManyDeclared = Bson.from_bson(Value.Document(Document.new()))?
+    assert empty.a == 1i32 && empty.b == 2i32 && empty.c == 3i32
+}
+
+// ---- omit_empty ----
+
+@derive(mongo.bson.Bson)
+pub struct Sparse {
+    id: i32,
+    @mongo.bson.Bson(omit_empty)
+    note: str,
+    @mongo.bson.Bson(omit_empty)
+    tags: Vec<str>,
+    @mongo.bson.Bson(omit_empty)
+    maybe: Option<i32>,
+    @mongo.bson.Bson(omit_empty)
+    attrs: std.OrderedMap<str, i32>,
+    plain: Vec<str>,
+}
+
+test "attrs: omit_empty leaves empty values out and keeps the rest" {
+    let empty = Sparse { id: 1, note: "", tags: [], maybe: .None, attrs: std.OrderedMap.new(), plain: [] }
+    assert keys_of(Bson.to_bson(empty)?) == ["id", "plain"]
+    let m: std.OrderedMap<str, i32> = std.OrderedMap.new()
+    m.insert("k", 1)
+    let full = Sparse { id: 1, note: "n", tags: ["t"], maybe: .Some(0), attrs: m, plain: [] }
+    assert keys_of(Bson.to_bson(full)?) == ["id", "note", "tags", "maybe", "attrs", "plain"]
+}
+
+@derive(mongo.bson.Bson, Copy)
+pub struct Zeros {
+    @mongo.bson.Bson(omit_empty)
+    n: i32,
+    @mongo.bson.Bson(omit_empty)
+    b: bool,
+    @mongo.bson.Bson(omit_empty)
+    f: f64,
+}
+
+test "attrs: omit_empty keeps zero, false and 0.0, which are values" {
+    assert keys_of(Bson.to_bson(Zeros { n: 0, b: false, f: 0.0 })?) == ["n", "b", "f"]
+}
+
+test "attrs: an omitted empty field decodes back to its empty value" {
+    let empty = Sparse { id: 1, note: "", tags: [], maybe: .None, attrs: std.OrderedMap.new(), plain: [] }
+    let back: Sparse = Bson.from_bson(Bson.to_bson(empty)?)?
+    assert back.note == ""
+    assert back.tags.len() == 0u64
+}
+
+// ---- deny_unknown_fields ----
+
+@derive(mongo.bson.Bson)
+@mongo.bson.Bson(deny_unknown_fields)
+pub struct Strict {
+    a: i32,
+    @mongo.bson.Bson(rename: "bee", alias: "bb")
+    b: i32,
+    @mongo.bson.Bson(skip)
+    cache: str,
+}
+
+test "attrs: deny_unknown_fields accepts exactly the known keys" {
+    let ok = Document.new().with("a", Value.Int32(1)).with("bee", Value.Int32(2))
+    let s: Strict = Bson.from_bson(Value.Document(ok))?
+    assert s.a == 1i32 && s.b == 2i32
+    let via_alias = Document.new().with("a", Value.Int32(1)).with("bb", Value.Int32(2))
+    let t: Strict = Bson.from_bson(Value.Document(via_alias))?
+    assert t.b == 2i32
+}
+
+test "attrs: deny_unknown_fields names the first unknown key" {
+    let extra = Document.new().with("a", Value.Int32(1)).with("bee", Value.Int32(2)).with("zzz", Value.Int32(3))
+    let r: Result<Strict, ConvertError> = try Bson.from_bson(Value.Document(extra))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "zzz"
+}
+
+test "attrs: deny_unknown_fields refuses a skipped field's name" {
+    let with_cache = Document.new().with("a", Value.Int32(1)).with("bee", Value.Int32(2)).with("cache", Value.String("x"))
+    let r: Result<Strict, ConvertError> = try Bson.from_bson(Value.Document(with_cache))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "cache"
+}
+
+test "attrs: without deny_unknown_fields extra keys are ignored" {
+    let extra = Document.new().with("name", Value.String("a")).with("years", Value.Int32(1)).with("zzz", Value.Int32(3))
+    let a: Aliased = Bson.from_bson(Value.Document(extra))?
+    assert a.name == "a"
+}
+
+test "attrs: deny_unknown_fields wins over a missing field only after the unknown check" {
+    let both = Document.new().with("zzz", Value.Int32(3))
+    let r: Result<Strict, ConvertError> = try Bson.from_bson(Value.Document(both))
+    assert r is .Err(e) && e.path == "zzz"
+}
+
+// ---- Enums: rename_all, rename_all_fields, alias, default, omit_empty, deny_unknown_fields ----
+
+@derive(mongo.bson.Bson, Eq, Show, Copy)
+@mongo.bson.Bson(rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum Event {
+    PageView,
+    ButtonClick { target_id: i32, click_count: i32 },
+    @mongo.bson.Bson(rename: "KEY")
+    KeyPress { key_code: i32 },
+    Scroll(i32),
+}
+
+test "attrs enum: rename_all spells variants and rename_all_fields spells their fields" {
+    assert Bson.to_bson(Event.PageView)? == Value.String("page_view")
+    let click = Bson.to_bson(Event.ButtonClick { target_id: 1, click_count: 2 })?
+    let inner = Document.new().with("targetId", Value.Int32(1)).with("clickCount", Value.Int32(2))
+    assert click == Value.Document(Document.new().with("button_click", Value.Document(inner)))
+}
+
+test "attrs enum: rename beats rename_all" {
+    let v = Bson.to_bson(Event.KeyPress { key_code: 9 })?
+    let inner = Document.new().with("keyCode", Value.Int32(9))
+    assert v == Value.Document(Document.new().with("KEY", Value.Document(inner)))
+}
+
+test "attrs enum: every variant survives a round trip under the conventions" {
+    let all: Vec<Event> = [
+        Event.PageView,
+        Event.ButtonClick { target_id: 1, click_count: 2 },
+        Event.KeyPress { key_code: 9 },
+        Event.Scroll(4),
+    ]
+    for e in all {
+        let back: Event = Bson.from_bson(Bson.to_bson(e)?)?
+        assert back == e
+    }
+}
+
+test "attrs enum: the original names no longer match" {
+    let r: Result<Event, ConvertError> = try Bson.from_bson(Value.String("PageView"))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch
+}
+
+@derive(mongo.bson.Bson, Eq, Show)
+pub enum Shape {
+    Circle {
+        @mongo.bson.Bson(alias: "r")
+        radius: i32,
+        @mongo.bson.Bson(default)
+        label: str,
+        @mongo.bson.Bson(omit_empty)
+        tags: Vec<str>,
+    },
+    Square { side: i32 = 1 },
+}
+
+test "attrs enum: alias, default and omit_empty work inside a variant" {
+    let by_alias = Document.new().with("r", Value.Int32(5))
+    let v = Value.Document(Document.new().with("Circle", Value.Document(by_alias)))
+    let c: Shape = Bson.from_bson(v)?
+    assert c == Shape.Circle { radius: 5, label: "", tags: [] }
+    let w = Bson.to_bson(Shape.Circle { radius: 5, label: "x", tags: [] })?
+    let expected = Document.new().with("radius", Value.Int32(5)).with("label", Value.String("x"))
+    assert w == Value.Document(Document.new().with("Circle", Value.Document(expected)))
+}
+
+@derive(mongo.bson.Bson, Eq, Show, Copy)
+@mongo.bson.Bson(deny_unknown_fields)
+pub enum StrictEvent {
+    A { x: i32 },
+    B(i32),
+}
+
+test "attrs enum: deny_unknown_fields rejects extra keys inside a variant" {
+    let ok = Value.Document(Document.new().with("A", Value.Document(Document.new().with("x", Value.Int32(1)))))
+    let a: StrictEvent = Bson.from_bson(ok)?
+    assert a == StrictEvent.A { x: 1 }
+    let extra = Document.new().with("x", Value.Int32(1)).with("y", Value.Int32(2))
+    let bad = Value.Document(Document.new().with("A", Value.Document(extra)))
+    let r: Result<StrictEvent, ConvertError> = try Bson.from_bson(bad)
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "y"
+}
+
+// ---- Parity with std.Json: both derives must spell the same keys for the same attributes ----
+
+@derive(mongo.bson.Bson, std.Json)
+@mongo.bson.Bson(rename_all: "camelCase")
+@std.Json(rename_all: "camelCase")
+pub struct Twin {
+    first_name: str,
+    user_id_2: i32,
+    @mongo.bson.Bson(rename: "_id")
+    @std.Json(rename: "_id")
+    id: i32,
+    @mongo.bson.Bson(omit_empty)
+    @std.Json(omit_empty)
+    nick: str,
+    @mongo.bson.Bson(omit_empty)
+    @std.Json(omit_empty)
+    list: Vec<i32>,
+    @mongo.bson.Bson(default)
+    @std.Json(default)
+    extra: i32,
+}
+
+priv fn json_keys(text: str) -> Vec<str> {
+    // Top-level keys of a flat JSON object, in order.
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(text)
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 123u8 || c == 91u8 { depth = depth + 1u64 }
+        if c == 125u8 || c == 93u8 { depth = depth - 1u64 }
+        if c == 34u8 && depth == 1u64 {
+            let j = i + 1u64
+            while bytes[j] != 34u8 { j = j + 1u64 }
+            if j + 1u64 < bytes.len() && bytes[j + 1u64] == 58u8 {
+                out.push(std.text.from_utf8(bytes.slice(i + 1u64, j)) ?? "")
+            }
+            i = j
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+test "parity: a struct gets the same keys from std.Json and mongo.bson" {
+    let t = Twin { first_name: "a", user_id_2: 1, id: 2, nick: "", list: [], extra: 0 }
+    assert keys_of(Bson.to_bson(t.clone())?) == json_keys(std.json.encode(t))
+    let full = Twin { first_name: "a", user_id_2: 1, id: 2, nick: "n", list: [1], extra: 0 }
+    assert keys_of(Bson.to_bson(full.clone())?) == json_keys(std.json.encode(full))
+}
+
+@derive(mongo.bson.Bson, std.Json, Copy)
+@mongo.bson.Bson(rename_all: "kebab-case", rename_all_fields: "SCREAMING_SNAKE_CASE")
+@std.Json(rename_all: "kebab-case", rename_all_fields: "SCREAMING_SNAKE_CASE")
+pub enum TwinEnum {
+    FirstThing,
+    SecondThing { inner_name: i32, other_value: i32 },
+    @mongo.bson.Bson(rename: "third")
+    @std.Json(rename: "third")
+    ThirdThing { deep_field: i32 },
+}
+
+test "parity: an enum gets the same variant and field names from both derives" {
+    let cases: Vec<TwinEnum> = [
+        TwinEnum.FirstThing,
+        TwinEnum.SecondThing { inner_name: 1, other_value: 2 },
+        TwinEnum.ThirdThing { deep_field: 3 },
+    ]
+    for c in cases {
+        let bson_form = Bson.to_bson(c)?
+        let json_text = std.json.encode(c)
+        if bson_form is .String(name) {
+            assert json_text == "\"${name}\""
+        } else if bson_form is .Document(d) {
+            let variant = d.fields[0].0.clone()
+            assert json_keys(json_text) == [variant.clone()]
+            if d.fields[0].1 is .Document(inner) {
+                let json_inner = json_inner_keys(json_text, variant)
+                assert keys_of(Value.Document(inner.clone())) == json_inner
+            }
+        } else { assert false }
+    }
+}
+
+/// Keys of the object that sits under `variant` in `{"variant":{...}}`.
+priv fn json_inner_keys(text: str, variant: str) -> Vec<str> {
+    let prefix = "{\"${variant}\":"
+    let rest = text[prefix.len()..text.len() - 1u64]
+    json_keys(rest)
+}
+
+// ---- omit_empty on a field that holds a BSON Null ----
+
+@derive(mongo.bson.Bson)
+pub struct Loose {
+    id: i32,
+    @mongo.bson.Bson(omit_empty)
+    anything: Value,
+}
+
+test "attrs: omit_empty drops a Value that is Null but keeps other values" {
+    assert keys_of(Bson.to_bson(Loose { id: 1, anything: Value.Null })?) == ["id"]
+    assert keys_of(Bson.to_bson(Loose { id: 1, anything: Value.Int32(0) })?) == ["id", "anything"]
+    assert keys_of(Bson.to_bson(Loose { id: 1, anything: Value.Bool(false) })?) == ["id", "anything"]
+}
+
+// ---- Property: attributes never change what a value means ----
+
+@derive(mongo.bson.Bson)
+@mongo.bson.Bson(rename_all: "camelCase")
+pub struct Wild {
+    first_name: str,
+    @mongo.bson.Bson(rename: "_id", alias: "legacy_id")
+    id: i64,
+    @mongo.bson.Bson(omit_empty)
+    nick_name: str,
+    @mongo.bson.Bson(omit_empty)
+    tag_list: Vec<str>,
+    @mongo.bson.Bson(default)
+    retry_count: i32,
+    port_number: i32 = 80,
+    optional_note: Option<str>,
+    @mongo.bson.Bson(skip)
+    cache_blob: str,
+}
+
+priv fn gen_wild(mut t: std.Tape) -> Wild {
+    Wild {
+        first_name: t.utf8(6u64),
+        id: t.int_span(-1_000_000i64, 1_000_000i64),
+        nick_name: if t.pick(2u64) == 1u64 { t.utf8(4u64) } else { "" },
+        tag_list: t.vec(3u64, { mut tt => tt.utf8(3u64) }),
+        retry_count: t.int_span(-100i64, 100i64).to_i32(),
+        port_number: t.int_span(-100i64, 100i64).to_i32(),
+        optional_note: if t.pick(2u64) == 1u64 { Option.Some(t.utf8(4u64)) } else { Option.None },
+        cache_blob: "never stored",
+    }
+}
+
+test "attrs: property, a value with every attribute survives bytes" (seed: u64, mut t: std.Tape) {
+    let w = gen_wild(mut t)
+    let doc = as_doc(Bson.to_bson(w.clone())?)
+    let back: Wild = Bson.from_bson(Value.Document(Document.from_bytes(doc.to_bytes()?)?))?
+    assert back.first_name == w.first_name
+    assert back.id == w.id
+    assert back.nick_name == w.nick_name
+    assert back.tag_list == w.tag_list
+    assert back.retry_count == w.retry_count
+    assert back.port_number == w.port_number
+    assert back.optional_note == w.optional_note
+    assert back.cache_blob == ""
+}
+
+test "attrs: property, empty omit_empty fields never appear and others always do" (seed: u64, mut t: std.Tape) {
+    let w = gen_wild(mut t)
+    let doc = as_doc(Bson.to_bson(w.clone())?)
+    assert (doc.get_view("nickName") is .Some(_)) == (w.nick_name != "")
+    assert (doc.get_view("tagList") is .Some(_)) == (w.tag_list.len() > 0u64)
+    assert (doc.get_view("optionalNote") is .Some(_)) == (w.optional_note is .Some(_))
+    assert doc.get_view("firstName") is .Some(_)
+    assert doc.get_view("_id") is .Some(_)
+    assert doc.get_view("cacheBlob") is .None
+}

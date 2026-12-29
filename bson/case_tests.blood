@@ -1,0 +1,146 @@
+namespace mongo.bson
+
+// Expected spellings were produced by `std.Json`'s own `rename_all`, so both derives agree.
+priv fn spell(case: NameCase, ident: str) -> str {
+    case.apply(ident) ?? "<error>"
+}
+
+test "case: field names match std.Json" {
+    assert spell(NameCase.Snake, "first_name") == "first_name"
+    assert spell(NameCase.Snake, "id") == "id"
+    assert spell(NameCase.Snake, "a_b_c") == "a_b_c"
+    assert spell(NameCase.Snake, "user_id_2") == "user_id_2"
+    assert spell(NameCase.Snake, "http_server") == "http_server"
+    assert spell(NameCase.Snake, "x") == "x"
+    assert spell(NameCase.Camel, "first_name") == "firstName"
+    assert spell(NameCase.Camel, "id") == "id"
+    assert spell(NameCase.Camel, "a_b_c") == "aBC"
+    assert spell(NameCase.Camel, "user_id_2") == "userId2"
+    assert spell(NameCase.Camel, "http_server") == "httpServer"
+    assert spell(NameCase.Camel, "x") == "x"
+    assert spell(NameCase.Kebab, "first_name") == "first-name"
+    assert spell(NameCase.Kebab, "id") == "id"
+    assert spell(NameCase.Kebab, "a_b_c") == "a-b-c"
+    assert spell(NameCase.Kebab, "user_id_2") == "user-id-2"
+    assert spell(NameCase.Kebab, "http_server") == "http-server"
+    assert spell(NameCase.Kebab, "x") == "x"
+    assert spell(NameCase.Lower, "first_name") == "first_name"
+    assert spell(NameCase.Lower, "id") == "id"
+    assert spell(NameCase.Lower, "a_b_c") == "a_b_c"
+    assert spell(NameCase.Lower, "user_id_2") == "user_id_2"
+    assert spell(NameCase.Lower, "http_server") == "http_server"
+    assert spell(NameCase.Lower, "x") == "x"
+    assert spell(NameCase.Upper, "first_name") == "FIRST_NAME"
+    assert spell(NameCase.Upper, "id") == "ID"
+    assert spell(NameCase.Upper, "a_b_c") == "A_B_C"
+    assert spell(NameCase.Upper, "user_id_2") == "USER_ID_2"
+    assert spell(NameCase.Upper, "http_server") == "HTTP_SERVER"
+    assert spell(NameCase.Upper, "x") == "X"
+    assert spell(NameCase.Pascal, "first_name") == "FirstName"
+    assert spell(NameCase.Pascal, "id") == "Id"
+    assert spell(NameCase.Pascal, "a_b_c") == "ABC"
+    assert spell(NameCase.Pascal, "user_id_2") == "UserId2"
+    assert spell(NameCase.Pascal, "http_server") == "HttpServer"
+    assert spell(NameCase.Pascal, "x") == "X"
+    assert spell(NameCase.ScreamingSnake, "first_name") == "FIRST_NAME"
+    assert spell(NameCase.ScreamingSnake, "id") == "ID"
+    assert spell(NameCase.ScreamingSnake, "a_b_c") == "A_B_C"
+    assert spell(NameCase.ScreamingSnake, "user_id_2") == "USER_ID_2"
+    assert spell(NameCase.ScreamingSnake, "http_server") == "HTTP_SERVER"
+    assert spell(NameCase.ScreamingSnake, "x") == "X"
+}
+
+test "case: variant names match std.Json" {
+    assert spell(NameCase.Snake, "FirstName") == "first_name"
+    assert spell(NameCase.Snake, "Id") == "id"
+    assert spell(NameCase.Snake, "ABC") == "abc"
+    assert spell(NameCase.Snake, "UserId2") == "user_id2"
+    assert spell(NameCase.Snake, "HTTPServer") == "http_server"
+    assert spell(NameCase.Snake, "X") == "x"
+    assert spell(NameCase.Snake, "HTTPServerMaxIdle") == "http_server_max_idle"
+    assert spell(NameCase.Snake, "A1B") == "a1_b"
+    assert spell(NameCase.Snake, "IOError") == "io_error"
+    assert spell(NameCase.Camel, "FirstName") == "firstName"
+    assert spell(NameCase.Camel, "Id") == "id"
+    assert spell(NameCase.Camel, "ABC") == "abc"
+    assert spell(NameCase.Camel, "UserId2") == "userId2"
+    assert spell(NameCase.Camel, "HTTPServer") == "httpServer"
+    assert spell(NameCase.Camel, "X") == "x"
+    assert spell(NameCase.Camel, "HTTPServerMaxIdle") == "httpServerMaxIdle"
+    assert spell(NameCase.Camel, "A1B") == "a1B"
+    assert spell(NameCase.Camel, "IOError") == "ioError"
+    assert spell(NameCase.Kebab, "FirstName") == "first-name"
+    assert spell(NameCase.Kebab, "Id") == "id"
+    assert spell(NameCase.Kebab, "ABC") == "abc"
+    assert spell(NameCase.Kebab, "UserId2") == "user-id2"
+    assert spell(NameCase.Kebab, "HTTPServer") == "http-server"
+    assert spell(NameCase.Kebab, "X") == "x"
+    assert spell(NameCase.Kebab, "HTTPServerMaxIdle") == "http-server-max-idle"
+    assert spell(NameCase.Kebab, "A1B") == "a1-b"
+    assert spell(NameCase.Kebab, "IOError") == "io-error"
+    assert spell(NameCase.Lower, "FirstName") == "firstname"
+    assert spell(NameCase.Lower, "Id") == "id"
+    assert spell(NameCase.Lower, "ABC") == "abc"
+    assert spell(NameCase.Lower, "UserId2") == "userid2"
+    assert spell(NameCase.Lower, "HTTPServer") == "httpserver"
+    assert spell(NameCase.Lower, "X") == "x"
+    assert spell(NameCase.Lower, "HTTPServerMaxIdle") == "httpservermaxidle"
+    assert spell(NameCase.Lower, "A1B") == "a1b"
+    assert spell(NameCase.Lower, "IOError") == "ioerror"
+    assert spell(NameCase.Upper, "FirstName") == "FIRSTNAME"
+    assert spell(NameCase.Upper, "Id") == "ID"
+    assert spell(NameCase.Upper, "ABC") == "ABC"
+    assert spell(NameCase.Upper, "UserId2") == "USERID2"
+    assert spell(NameCase.Upper, "HTTPServer") == "HTTPSERVER"
+    assert spell(NameCase.Upper, "X") == "X"
+    assert spell(NameCase.Upper, "HTTPServerMaxIdle") == "HTTPSERVERMAXIDLE"
+    assert spell(NameCase.Upper, "A1B") == "A1B"
+    assert spell(NameCase.Upper, "IOError") == "IOERROR"
+    assert spell(NameCase.Pascal, "FirstName") == "FirstName"
+    assert spell(NameCase.Pascal, "Id") == "Id"
+    assert spell(NameCase.Pascal, "ABC") == "Abc"
+    assert spell(NameCase.Pascal, "UserId2") == "UserId2"
+    assert spell(NameCase.Pascal, "HTTPServer") == "HttpServer"
+    assert spell(NameCase.Pascal, "X") == "X"
+    assert spell(NameCase.Pascal, "HTTPServerMaxIdle") == "HttpServerMaxIdle"
+    assert spell(NameCase.Pascal, "A1B") == "A1B"
+    assert spell(NameCase.Pascal, "IOError") == "IoError"
+    assert spell(NameCase.ScreamingSnake, "FirstName") == "FIRST_NAME"
+    assert spell(NameCase.ScreamingSnake, "Id") == "ID"
+    assert spell(NameCase.ScreamingSnake, "ABC") == "ABC"
+    assert spell(NameCase.ScreamingSnake, "UserId2") == "USER_ID2"
+    assert spell(NameCase.ScreamingSnake, "HTTPServer") == "HTTP_SERVER"
+    assert spell(NameCase.ScreamingSnake, "X") == "X"
+    assert spell(NameCase.ScreamingSnake, "HTTPServerMaxIdle") == "HTTP_SERVER_MAX_IDLE"
+    assert spell(NameCase.ScreamingSnake, "A1B") == "A1_B"
+    assert spell(NameCase.ScreamingSnake, "IOError") == "IO_ERROR"
+}
+
+test "case: parse knows every convention and refuses the rest" {
+    assert NameCase.parse("") is .Some(c) && c == NameCase.Keep
+    assert NameCase.parse("camelCase") is .Some(c) && c == NameCase.Camel
+    assert NameCase.parse("snake_case") is .Some(c) && c == NameCase.Snake
+    assert NameCase.parse("kebab-case") is .Some(c) && c == NameCase.Kebab
+    assert NameCase.parse("lowercase") is .Some(c) && c == NameCase.Lower
+    assert NameCase.parse("UPPERCASE") is .Some(c) && c == NameCase.Upper
+    assert NameCase.parse("PascalCase") is .Some(c) && c == NameCase.Pascal
+    assert NameCase.parse("SCREAMING_SNAKE_CASE") is .Some(c) && c == NameCase.ScreamingSnake
+    assert NameCase.parse("camelcase") is .None
+    assert NameCase.parse("Snake") is .None
+}
+
+test "case: keep, empty and separator-only names are left alone" {
+    assert spell(NameCase.Keep, "Some_Name") == "Some_Name"
+    assert spell(NameCase.Camel, "") == ""
+    assert spell(NameCase.Camel, "_") == "_"
+    assert spell(NameCase.Snake, "__") == "__"
+}
+
+test "case: separators collapse and acronyms stay one word" {
+    assert spell(NameCase.Camel, "a__b") == "aB"
+    assert spell(NameCase.Snake, "_lead") == "lead"
+    assert spell(NameCase.Snake, "trail_") == "trail"
+    assert spell(NameCase.Snake, "HTTPServer_MaxIdle") == "http_server_max_idle"
+    assert spell(NameCase.Lower, "HTTP_PORT") == "http_port"
+    assert spell(NameCase.Upper, "DarkBlue") == "DARKBLUE"
+}
