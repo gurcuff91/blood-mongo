@@ -1,7 +1,7 @@
 /// `mongo`: a MongoDB driver for Blood.
 Package {
     name: "mongo"
-    version: "0.3.0"
+    version: "0.4.0"
     caps: [.Net, .Clock, .Random, .Fs]
     test_caps: [.Net, .Clock, .Random, .Fs, .Scheduler]
     deps: [

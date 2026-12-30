@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+Connection strings, `mongodb+srv://` and a connection pool. `mongo.bson` has no API changes since 0.1.0.
+
 ### Added
 - `mongo`: `Client`, a connection pool built from a `mongodb://` or `mongodb+srv://` string
   (`check_out`, `check_in`, `with`), and `Uri.parse`.

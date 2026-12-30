@@ -5,18 +5,18 @@ MongoDB for the [Blood](https://github.com/anomalyco/blood) programming language
 | Package | What it is | Status |
 |---|---|---|
 | `mongo.bson` (`bson/`) | BSON codec, typed mapping, Extended JSON, ObjectId, UUID, Decimal128 | usable |
-| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation, `SCRAM-SHA-256` and TLS 1.3 (unaudited) |
+| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation, `SCRAM-SHA-256`, TLS 1.3 (unaudited), `mongodb+srv://` and pooling |
 
 Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed with Blood 0.0.25.
 
 ## Install
 
-The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to your
+The driver, which brings `mongo.bson`, `pool`, `tls` and `tls.io` with it. Add this to your
 `package.blood`, then run `blood pkg lock`:
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.3.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.4.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -25,12 +25,13 @@ grants: [
 ]
 ```
 
-`Fs` is used to read the system's root certificates for TLS.
+`Fs` is used to read the system's root certificates for TLS, the `tlsCAFile` of a connection string and
+`/etc/resolv.conf` for `mongodb+srv://`.
 
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.3.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.4.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
