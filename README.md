@@ -11,19 +11,26 @@ Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed
 
 ## Install
 
-The driver, which brings `mongo.bson` with it:
+The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to your
+`package.blood`, then run `blood pkg lock`:
 
-```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.2.0 --path mongo --name mongo --caps Net,Clock,Random
+```blood
+deps: [
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.3.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+]
+grants: [
+    Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
+    Grant { via: ["mongo", "tls"], caps: [.Fs] }
+    Grant { via: ["mongo", "tls.io"], caps: [.Fs, .Net] }
+]
 ```
 
-`blood pkg` then asks you to approve `mongo.bson` too: add the `grants` line it prints to
-`package.blood` and run `blood pkg lock`.
+`Fs` is used to read the system's root certificates for TLS.
 
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.2.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.3.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.

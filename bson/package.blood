@@ -4,7 +4,7 @@
 /// is pure. Consumers that never use `ObjectIds.Live` can grant `caps: []`.
 Package {
     name: "mongo.bson"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock, .Random]
     test_caps: [.Clock, .Random, .Fs]
 }

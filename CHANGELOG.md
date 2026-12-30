@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+The driver gains TLS. `mongo.bson` has no API changes since 0.1.0.
+
 ### Added
 - `mongo`: TLS 1.3 (`Options.tls`, `TlsOptions`, `NetError.Tls`), over Blood's unaudited `tls` and
   `tls.io` packages. The certificate is always verified.
