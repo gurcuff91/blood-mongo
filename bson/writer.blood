@@ -19,7 +19,7 @@ pub fn Document.to_bytes(d: Document) -> Vec<u8> fails { BsonError } {
 }
 
 priv fn write_cstring(mut out: std.bytes.Bytes, s: str) fails { BsonError } {
-    let raw = std.bytes.of_str(s)
+    let raw: [u8] = s
     for b in raw {
         if b == 0u8 { fail BsonError.NulInCString }
     }
@@ -35,7 +35,7 @@ priv fn sorted_options(opts: str) -> Vec<u8> {
 }
 
 priv fn write_string(mut out: std.bytes.Bytes, s: str) {
-    let raw = std.bytes.of_str(s)
+    let raw: [u8] = s
     // The length counts the trailing NUL.
     out.push_u32_le((raw.len() + 1u64).to_u32())
     out.push_bytes(raw)

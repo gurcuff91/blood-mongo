@@ -1,0 +1,149 @@
+/// Performance benchmarks: `blood bench bson`.
+///
+/// Three shapes: a flat command-sized document, a typical record with nesting, and a batch of 1000
+/// records, which is what a `find` cursor returns.
+namespace mongo.bson
+
+@derive(mongo.bson.Bson)
+pub struct BenchAddress { city: str, zip: u32 }
+
+@derive(mongo.bson.Bson)
+pub struct BenchUser {
+    id: ObjectId,
+    name: str,
+    email: str,
+    age: i32,
+    score: f64,
+    active: bool,
+    tags: Vec<str>,
+    address: BenchAddress,
+}
+
+@derive(mongo.bson.Bson)
+pub struct BenchBatch { users: Vec<BenchUser> }
+
+priv fn small_doc() -> Document {
+    Document.new()
+        .with("ping", Value.Int32(1))
+        .with("db", Value.String("admin"))
+        .with("ok", Value.Bool(true))
+}
+
+priv fn user() -> BenchUser {
+    BenchUser {
+        id: ObjectId.zero(),
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        age: 36,
+        score: 99.5,
+        active: true,
+        tags: ["admin", "math", "engine"],
+        address: BenchAddress { city: "London", zip: 12345 },
+    }
+}
+
+priv fn batch() -> BenchBatch {
+    let users: Vec<BenchUser> = []
+    for _ in 0..1000u64 { users.push(user()) }
+    BenchBatch { users }
+}
+
+priv fn doc_of<T: Bson>(x: T) -> Document {
+    let v = try Bson.to_bson(x)
+    if v is .Ok(value) {
+        if value is .Document(d) { return d.clone() }
+    }
+    Document.new()
+}
+
+priv fn bytes_of(d: Document) -> Vec<u8> {
+    d.to_bytes() ?? []
+}
+
+// ---- raw codec ----
+
+pub fn bench_encode_small(mut b: std.perf.Bencher) -> u64 {
+    let d = small_doc()
+    let n: u64 = 0u64
+    while b.step() { n = bytes_of(d).len().black_box() }
+    n
+}
+
+pub fn bench_decode_small(mut b: std.perf.Bencher) -> u64 {
+    let bytes = bytes_of(small_doc())
+    let n: u64 = 0u64
+    while b.step() {
+        let r = try Document.from_bytes(bytes)
+        if r is .Ok(d) { n = d.len().black_box() }
+    }
+    n
+}
+
+pub fn bench_encode_user(mut b: std.perf.Bencher) -> u64 {
+    let d = doc_of<BenchUser>(user())
+    let n: u64 = 0u64
+    while b.step() { n = bytes_of(d).len().black_box() }
+    n
+}
+
+pub fn bench_decode_user(mut b: std.perf.Bencher) -> u64 {
+    let bytes = bytes_of(doc_of<BenchUser>(user()))
+    let n: u64 = 0u64
+    while b.step() {
+        let r = try Document.from_bytes(bytes)
+        if r is .Ok(d) { n = d.len().black_box() }
+    }
+    n
+}
+
+pub fn bench_encode_batch(mut b: std.perf.Bencher) -> u64 {
+    let d = doc_of<BenchBatch>(batch())
+    let n: u64 = 0u64
+    while b.step() { n = bytes_of(d).len().black_box() }
+    n
+}
+
+pub fn bench_decode_batch(mut b: std.perf.Bencher) -> u64 {
+    let bytes = bytes_of(doc_of<BenchBatch>(batch()))
+    let n: u64 = 0u64
+    while b.step() {
+        let r = try Document.from_bytes(bytes)
+        if r is .Ok(d) { n = d.len().black_box() }
+    }
+    n
+}
+
+// ---- typed: struct <-> Document ----
+
+pub fn bench_to_bson_user(mut b: std.perf.Bencher) -> u64 {
+    let u = user()
+    let n: u64 = 0u64
+    while b.step() { n = doc_of<BenchUser>(u).len().black_box() }
+    n
+}
+
+pub fn bench_from_bson_user(mut b: std.perf.Bencher) -> u64 {
+    let v = Value.Document(doc_of<BenchUser>(user()))
+    let n: u64 = 0u64
+    while b.step() {
+        let r: Result<BenchUser, ConvertError> = try Bson.from_bson(v)
+        if r is .Ok(u) { n = u.tags.len().black_box() }
+    }
+    n
+}
+
+pub fn bench_from_bson_batch(mut b: std.perf.Bencher) -> u64 {
+    let v = Value.Document(doc_of<BenchBatch>(batch()))
+    let n: u64 = 0u64
+    while b.step() {
+        let r: Result<BenchBatch, ConvertError> = try Bson.from_bson(v)
+        if r is .Ok(x) { n = x.users.len().black_box() }
+    }
+    n
+}
+
+test "bench fixtures are valid" {
+    assert bytes_of(small_doc()).len() > 0u64
+    assert Document.from_bytes(bytes_of(doc_of<BenchBatch>(batch())))?.len() == 1u64
+    assert bytes_of(doc_of<BenchUser>(user())).len() > 100u64
+}

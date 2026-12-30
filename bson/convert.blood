@@ -301,7 +301,7 @@ impl<T: Bson> Bson for Vec<T> {
                 let out: Vec<T> = []
                 let n: u64 = 0
                 for item in items {
-                    let dec: Result<T, ConvertError> = try Bson.from_bson(item.clone())
+                    let dec: Result<T, ConvertError> = try Bson.from_bson(item)
                     match dec {
                         .Ok(item_value) => out.push(item_value),
                         .Err(err) => fail err.at_index(n),
@@ -1282,7 +1282,7 @@ impl<T: Bson> Bson for std.OrderedMap<str, T> {
             .Document(d) => {
                 let out: std.OrderedMap<str, T> = std.OrderedMap.new()
                 for f in d.fields {
-                    let dec: Result<T, ConvertError> = try Bson.from_bson(f.1.clone())
+                    let dec: Result<T, ConvertError> = try Bson.from_bson(f.1)
                     match dec {
                         .Ok(item) => out.insert(f.0.clone(), item),
                         .Err(err) => fail err.at(f.0),
