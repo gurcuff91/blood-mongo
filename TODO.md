@@ -8,10 +8,10 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       order). Rare: ambiguous variants can be picked silently and errors cannot say why nothing
       matched. A `Value` field covers mixed-type data meanwhile. Also: storing a unit-only enum as
       an integer.
-- [ ] **Typed encoding: remaining field types.** `std.Duration`, `std.time.Timestamp`,
-      `Rc`/`Shared`, `std.Redacted<T>`, tuples longer than four, map keys other than `str`, `u64`
-      and `i64`, and `Vec<u8>` as `Binary` (the impls overlap: `ambiguous_impl`). Fixed-size arrays
-      `[T; N]` can only be implemented one written length at a time: Blood has no generic length.
+- [ ] **Typed encoding: remaining field types.** `Rc`/`Shared`, `std.Redacted<T>`, tuples longer
+      than eight, map keys other than `str`, `u64` and `i64`, and `Vec<u8>` as `Binary` (the impls
+      overlap: `ambiguous_impl`). Fixed-size arrays `[T; N]` can only be implemented one written
+      length at a time: Blood has no generic length.
 - [ ] **Extended JSON (canonical and relaxed), lives in `bson/`.** NOT part of the BSON standard
       (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
       (`EJSON`) all ship it inside their BSON package. Low priority. Oracle behaviour for both

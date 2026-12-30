@@ -1,0 +1,88 @@
+/// `std.time` types and tuples of five to eight elements. The expected milliseconds match what
+/// pymongo writes for the same instants.
+namespace mongo.bson
+
+priv fn at(ns: i64) -> std.time.Timestamp { std.time.Timestamp { ns } }
+priv fn span(ns: i64) -> std.time.Duration { std.time.Duration { ns } }
+
+priv fn millis_of(ns: i64) -> i64 fails { ConvertError } {
+    let v = Bson.to_bson(at(ns))?
+    match v { .DateTime(ms) => ms, _ => 0i64 }
+}
+
+test "std time: a Timestamp is a DateTime in milliseconds, rounded down" {
+    assert millis_of(0)? == 0i64
+    assert millis_of(1500000)? == 1i64
+    assert millis_of(999999)? == 0i64
+    assert millis_of(-1)? == -1i64
+    assert millis_of(-1500000)? == -2i64
+    assert millis_of(-2000000)? == -2i64
+}
+
+test "std time: a Timestamp reads back and refuses what it cannot hold" {
+    let t: std.time.Timestamp = Bson.from_bson(Value.DateTime(-1500))?
+    assert t == at(-1500000000)
+    for ms in [9223372036854i64, -9223372036854i64] {
+        let ok: std.time.Timestamp = Bson.from_bson(Value.DateTime(ms))?
+        assert ok == at(ms * 1000000i64)
+    }
+    for ms in [9223372036855i64, -9223372036855i64] {
+        let r: Result<std.time.Timestamp, ConvertError> = try Bson.from_bson(Value.DateTime(ms))
+        assert r is .Err(e) && e.kind == ConvertKind.OutOfRange
+    }
+    let wrong: Result<std.time.Timestamp, ConvertError> = try Bson.from_bson(Value.Int64(1))
+    assert wrong is .Err(e) && e.kind == ConvertKind.TypeMismatch
+}
+
+test "std time: a Duration is its nanoseconds" {
+    assert Bson.to_bson(span(-7))? == Value.Int64(-7)
+    let d: std.time.Duration = Bson.from_bson(Value.Int64(9223372036854775807))?
+    assert d == span(9223372036854775807i64)
+    let small: std.time.Duration = Bson.from_bson(Value.Int32(5))?
+    assert small == span(5)
+    let r: Result<std.time.Duration, ConvertError> = try Bson.from_bson(Value.String("1s"))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch
+}
+
+@derive(mongo.bson.Bson, Copy)
+pub struct Job { started: std.time.Timestamp, took: std.time.Duration, ended: Option<std.time.Timestamp> }
+
+test "std time: fields of a derived struct" {
+    let j = Job { started: at(1000000), took: span(3), ended: .None }
+    let v = Bson.to_bson(j)?
+    assert v == Value.Document(Document.new().with("started", Value.DateTime(1)).with("took", Value.Int64(3)))
+    let back: Job = Bson.from_bson(v)?
+    assert back.started == at(1000000) && back.took == span(3) && back.ended is .None
+}
+
+// ---- Tuples ----
+
+priv fn ints(n: u64) -> Value {
+    let out: Vec<Value> = []
+    for i in 0..n { out.push(Value.Int32(i.to_i32())) }
+    Value.Array(out)
+}
+
+test "tuples: five to eight elements keep their order" {
+    let a: (i32, i32, i32, i32, i32) = Bson.from_bson(ints(5))?
+    assert a.0 == 0i32 && a.1 == 1i32 && a.2 == 2i32 && a.3 == 3i32 && a.4 == 4i32
+    assert Bson.to_bson(a)? == ints(5)
+    let b: (i32, i32, i32, i32, i32, i32) = Bson.from_bson(ints(6))?
+    assert b.5 == 5i32 && Bson.to_bson(b)? == ints(6)
+    let c: (i32, i32, i32, i32, i32, i32, i32) = Bson.from_bson(ints(7))?
+    assert c.6 == 6i32 && Bson.to_bson(c)? == ints(7)
+    let d: (i32, i32, i32, i32, i32, i32, i32, i32) = Bson.from_bson(ints(8))?
+    assert d.7 == 7i32 && Bson.to_bson(d)? == ints(8)
+}
+
+test "tuples: a long tuple of mixed types, and its errors" {
+    let t: (i32, str, bool, f64, u8) = (1, "x", true, 2.5, 9)
+    let back: (i32, str, bool, f64, u8) = Bson.from_bson(Bson.to_bson(t)?)?
+    assert back.1 == "x" && back.2 && back.3 == 2.5 && back.4 == 9u8
+    let short: Result<(i32, i32, i32, i32, i32), ConvertError> = try Bson.from_bson(ints(4))
+    assert short is .Err(e) && e.kind == ConvertKind.MissingField && e.path == "[4]"
+    let long: Result<(i32, i32, i32, i32, i32), ConvertError> = try Bson.from_bson(ints(6))
+    assert long is .Err(e) && e.kind == ConvertKind.TypeMismatch
+    let bad: Result<(i32, str, i32, i32, i32), ConvertError> = try Bson.from_bson(ints(5))
+    assert bad is .Err(e) && e.path == "[1]"
+}

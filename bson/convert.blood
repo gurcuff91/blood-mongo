@@ -1420,3 +1420,105 @@ impl<T: Bson> Bson for Box<T> {
 priv fn encode_boxed<T: Bson>(x: T) -> Value fails { ConvertError } {
     Bson.to_bson(x)?
 }
+
+// ---- std.time ----
+
+/// `std.time.Timestamp` is a BSON `DateTime`, which holds milliseconds: a finer part is rounded
+/// down (toward the past, also before 1970), as the official drivers do.
+impl Bson for std.time.Timestamp {
+    fn to_bson(x: std.time.Timestamp) -> Value fails { ConvertError } {
+        let ms = x.ns / 1000000i64
+        if x.ns % 1000000i64 < 0i64 { return Value.DateTime(ms - 1i64) }
+        Value.DateTime(ms)
+    }
+    /// Fails `OutOfRange` for a date outside what a `Timestamp` covers (years 1677 to 2262).
+    fn from_bson(v: Value) -> std.time.Timestamp fails { ConvertError } {
+        match v {
+            .DateTime(ms) => {
+                if ms > 9223372036854i64 || ms < -9223372036854i64 { fail ConvertError.new(ConvertKind.OutOfRange) }
+                std.time.Timestamp { ns: ms * 1000000i64 }
+            }
+            _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+        }
+    }
+}
+
+/// `std.time.Duration` is its nanoseconds as an `Int64`, as Go writes `time.Duration`.
+impl Bson for std.time.Duration {
+    fn to_bson(x: std.time.Duration) -> Value fails { ConvertError } { Value.Int64(x.ns) }
+    fn from_bson(v: Value) -> std.time.Duration fails { ConvertError } {
+        std.time.Duration { ns: numeric_i64(v)? }
+    }
+}
+
+// ---- Longer tuples ----
+
+impl<A: Bson, B: Bson, C: Bson, D: Bson, E: Bson> Bson for (A, B, C, D, E) {
+    fn to_bson(x: (A, B, C, D, E)) -> Value fails { ConvertError } {
+        let items: Vec<Value> = []
+        items.push(encode_item(x.0, 0u64)?)
+        items.push(encode_item(x.1, 1u64)?)
+        items.push(encode_item(x.2, 2u64)?)
+        items.push(encode_item(x.3, 3u64)?)
+        items.push(encode_item(x.4, 4u64)?)
+        Value.Array(items)
+    }
+    fn from_bson(v: Value) -> (A, B, C, D, E) fails { ConvertError } {
+        let items = array_of(v, 5u64)?
+        (decode_item(items[0], 0u64)?, decode_item(items[1], 1u64)?, decode_item(items[2], 2u64)?, decode_item(items[3], 3u64)?, decode_item(items[4], 4u64)?)
+    }
+}
+
+impl<A: Bson, B: Bson, C: Bson, D: Bson, E: Bson, F: Bson> Bson for (A, B, C, D, E, F) {
+    fn to_bson(x: (A, B, C, D, E, F)) -> Value fails { ConvertError } {
+        let items: Vec<Value> = []
+        items.push(encode_item(x.0, 0u64)?)
+        items.push(encode_item(x.1, 1u64)?)
+        items.push(encode_item(x.2, 2u64)?)
+        items.push(encode_item(x.3, 3u64)?)
+        items.push(encode_item(x.4, 4u64)?)
+        items.push(encode_item(x.5, 5u64)?)
+        Value.Array(items)
+    }
+    fn from_bson(v: Value) -> (A, B, C, D, E, F) fails { ConvertError } {
+        let items = array_of(v, 6u64)?
+        (decode_item(items[0], 0u64)?, decode_item(items[1], 1u64)?, decode_item(items[2], 2u64)?, decode_item(items[3], 3u64)?, decode_item(items[4], 4u64)?, decode_item(items[5], 5u64)?)
+    }
+}
+
+impl<A: Bson, B: Bson, C: Bson, D: Bson, E: Bson, F: Bson, G: Bson> Bson for (A, B, C, D, E, F, G) {
+    fn to_bson(x: (A, B, C, D, E, F, G)) -> Value fails { ConvertError } {
+        let items: Vec<Value> = []
+        items.push(encode_item(x.0, 0u64)?)
+        items.push(encode_item(x.1, 1u64)?)
+        items.push(encode_item(x.2, 2u64)?)
+        items.push(encode_item(x.3, 3u64)?)
+        items.push(encode_item(x.4, 4u64)?)
+        items.push(encode_item(x.5, 5u64)?)
+        items.push(encode_item(x.6, 6u64)?)
+        Value.Array(items)
+    }
+    fn from_bson(v: Value) -> (A, B, C, D, E, F, G) fails { ConvertError } {
+        let items = array_of(v, 7u64)?
+        (decode_item(items[0], 0u64)?, decode_item(items[1], 1u64)?, decode_item(items[2], 2u64)?, decode_item(items[3], 3u64)?, decode_item(items[4], 4u64)?, decode_item(items[5], 5u64)?, decode_item(items[6], 6u64)?)
+    }
+}
+
+impl<A: Bson, B: Bson, C: Bson, D: Bson, E: Bson, F: Bson, G: Bson, H: Bson> Bson for (A, B, C, D, E, F, G, H) {
+    fn to_bson(x: (A, B, C, D, E, F, G, H)) -> Value fails { ConvertError } {
+        let items: Vec<Value> = []
+        items.push(encode_item(x.0, 0u64)?)
+        items.push(encode_item(x.1, 1u64)?)
+        items.push(encode_item(x.2, 2u64)?)
+        items.push(encode_item(x.3, 3u64)?)
+        items.push(encode_item(x.4, 4u64)?)
+        items.push(encode_item(x.5, 5u64)?)
+        items.push(encode_item(x.6, 6u64)?)
+        items.push(encode_item(x.7, 7u64)?)
+        Value.Array(items)
+    }
+    fn from_bson(v: Value) -> (A, B, C, D, E, F, G, H) fails { ConvertError } {
+        let items = array_of(v, 8u64)?
+        (decode_item(items[0], 0u64)?, decode_item(items[1], 1u64)?, decode_item(items[2], 2u64)?, decode_item(items[3], 3u64)?, decode_item(items[4], 4u64)?, decode_item(items[5], 5u64)?, decode_item(items[6], 6u64)?, decode_item(items[7], 7u64)?)
+    }
+}

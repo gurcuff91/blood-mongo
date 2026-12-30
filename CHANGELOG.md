@@ -72,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is about 28% faster.
 - `content`, with `tag`, for adjacently tagged enums: `{ tag: "Name", content: data }`, matching
   serde.
+- `Bson` for `std.time.Timestamp` (a `DateTime`, rounded down to the millisecond),
+  `std.time.Duration` (nanoseconds as `Int64`) and tuples of five to eight elements.
 
 ### Fixed
 - A missing field inside an enum variant now takes the value declared in the variant.
@@ -79,4 +81,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reader reports `Truncated` for incomplete input and `MissingNul` for a wrong terminator,
   instead of `BadLength`.
 - A tuple enum variant now refuses an array with extra values instead of ignoring them.
-
