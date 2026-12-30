@@ -1,0 +1,111 @@
+/// Replies built by the dnspython library, plus hostile variants.
+namespace mongo
+
+priv const SRV_NAME: str = "_mongodb._tcp.c0.example.com";
+priv const SRV_REPLY: str = "123481800001000200000000085f6d6f6e676f6462045f746370026330076578616d706c6503636f6d0000210001c00c002100010000003c000a0000000069890161c01dc00c002100010000003c000a00000000698a0162c01d";
+priv const TXT_REPLY: str = "123481800001000100000000026330076578616d706c6503636f6d0000100001c00c001000010000003c00201f61757468536f757263653d61646d696e267265706c6963615365743d727330";
+priv const TXT_SPLIT: str = "123481800001000100000000026330076578616d706c6503636f6d0000100001c00c001000010000003c00120d61757468536f757263653d6164036d696e";
+priv const NXDOMAIN: str = "123481830001000000000000026330076578616d706c6503636f6d0000100001";
+
+priv fn unhex(h: str) -> Vec<u8> { std.enc.hex_decode_vec(h) ?? [] }
+
+priv fn srv_fails(reply: str, want: DnsFailure) {
+    let r = try dns_srv_reply(unhex(reply).view_of(), 0x1234u16, SRV_NAME)
+    assert r is .Err(e) && e == want
+}
+
+test "dns: the query asks what dnspython asks" {
+    let q = dns_query(0x1234u16, SRV_NAME, dns_type_srv())?
+    assert std.enc.hex_str(q) == "123401000001000000000001085f6d6f6e676f6462045f746370026330076578616d706c6503636f6d00002100010000291000000000000000"
+}
+
+test "dns: names that cannot be written are refused" {
+    for name in ["", "a..b", ".a", "a.", "a_very_long_label_that_goes_on_and_on_past_the_sixty_three_bytes_dns_allows.com"] {
+        let r = try dns_query(1u16, name, dns_type_srv())
+        assert r is .Err(e) && e == DnsFailure.BadName
+    }
+}
+
+test "dns: SRV and TXT answers, with compressed names" {
+    let targets = dns_srv_reply(unhex(SRV_REPLY).view_of(), 0x1234u16, SRV_NAME)?
+    assert targets == [SrvTarget { host: "a.example.com", port: 27017 }, SrvTarget { host: "b.example.com", port: 27018 }]
+    let text = dns_txt_reply(unhex(TXT_REPLY).view_of(), 0x1234u16, "c0.example.com")?
+    assert text == ["authSource=admin&replicaSet=rs0"]
+    // The strings of one record are joined.
+    assert dns_txt_reply(unhex(TXT_SPLIT).view_of(), 0x1234u16, "C0.Example.com")? == ["authSource=admin"]
+}
+
+test "dns: a reply to another question or another id is refused" {
+    let wrong_id = try dns_srv_reply(unhex(SRV_REPLY).view_of(), 0x4321u16, SRV_NAME)
+    assert wrong_id is .Err(e) && e == DnsFailure.BadReply
+    let wrong_name = try dns_srv_reply(unhex(SRV_REPLY).view_of(), 0x1234u16, "_mongodb._tcp.evil.com")
+    assert wrong_name is .Err(e) && e == DnsFailure.BadReply
+    let wrong_type = try dns_txt_reply(unhex(SRV_REPLY).view_of(), 0x1234u16, SRV_NAME)
+    assert wrong_type is .Err(e) && e == DnsFailure.BadReply
+    // A query is not a reply.
+    let echo = dns_query(0x1234u16, SRV_NAME, dns_type_srv())?
+    let r = try dns_srv_reply(echo.view_of(), 0x1234u16, SRV_NAME)
+    assert r is .Err(e) && e == DnsFailure.BadReply
+}
+
+test "dns: error codes and truncation" {
+    let missing = try dns_txt_reply(unhex(NXDOMAIN).view_of(), 0x1234u16, "c0.example.com")
+    assert missing is .Err(e) && e == DnsFailure.NotFound { rcode: 3u8 }
+    let cut = unhex(SRV_REPLY)
+    cut[2] = cut[2] | 0x02u8
+    let r = try dns_srv_reply(cut.view_of(), 0x1234u16, SRV_NAME)
+    assert r is .Err(e) && e == DnsFailure.Truncated
+}
+
+test "dns: pointers that loop or go forwards are refused" {
+    // The first answer's name points at itself, then forwards.
+    let at: u64 = 46u64
+    for target in [46u8, 90u8] {
+        let reply = unhex(SRV_REPLY)
+        assert reply[at] == 0xc0u8
+        reply[at + 1u64] = target
+        let r = try dns_srv_reply(reply.view_of(), 0x1234u16, SRV_NAME)
+        assert r is .Err(e) && e == DnsFailure.BadReply
+    }
+}
+
+test "dns: property, truncated and corrupted replies never crash" (seed: u64, mut t: std.Tape) {
+    let reply = unhex(SRV_REPLY)
+    let cut = t.pick(reply.len())
+    let short = try dns_srv_reply(reply[0u64..cut], 0x1234u16, SRV_NAME)
+    assert short is .Err(_)
+    let at = t.pick(reply.len())
+    reply[at] = reply[at] ^ (1u8 + t.pick(255u64).to_u8())
+    let changed = try dns_srv_reply(reply.view_of(), 0x1234u16, SRV_NAME)
+    assert changed is .Ok(_) || changed is .Err(_)
+}
+
+test "dns: nameservers from resolv.conf" {
+    let text = "# comment\ndomain lan\nnameserver 1.1.1.1\n  nameserver\t2606:4700::1111\nnameservers 9.9.9.9\n"
+    assert dns_servers(text) == ["1.1.1.1", "2606:4700::1111"]
+    assert dns_servers("").len() == 0u64
+}
+
+// ---- Which hosts a +srv name may lead to ----
+
+priv fn trusted(seed: str, target: str) -> str {
+    let r = try checked_target(seed, target)
+    match r {
+        .Ok(host) => host,
+        .Err(_) => "refused",
+    }
+}
+
+test "seedlist: hosts must belong to the seed's domain" {
+    assert trusted("cluster0.abc.mongodb.net", "shard-00.abc.mongodb.net.") == "shard-00.abc.mongodb.net"
+    assert trusted("cluster0.abc.mongodb.net", "SHARD.ABC.MongoDB.net") == "shard.abc.mongodb.net"
+    for target in ["shard.evil.com", "shard.abc.mongodb.net.evil.com", "abc.mongodb.net", "xabc.mongodb.net", "mongodb.net", "a b.abc.mongodb.net", "a..abc.mongodb.net", "a:1.abc.mongodb.net"] {
+        assert trusted("cluster0.abc.mongodb.net", target) == "refused"
+    }
+    // A two-label seed needs targets one level below it.
+    assert trusted("example.com", "db.example.com") == "db.example.com"
+    assert trusted("example.com", "example.com") == "refused"
+    assert trusted("example.com", "db.example.org") == "refused"
+    assert trusted("localhost", "a.localhost") == "a.localhost"
+    assert trusted("localhost", "localhost") == "refused"
+}

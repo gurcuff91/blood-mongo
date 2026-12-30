@@ -47,6 +47,8 @@ pub struct Options {
     pub credential: Option<Credential> = .None,
     /// `None` sends everything in the clear: use only on a trusted network.
     pub tls: Option<TlsOptions> = .None,
+    /// If set, the server must belong to this replica set.
+    pub replica_set: str = "",
 }
 
 pub linear struct Connection {
@@ -218,6 +220,10 @@ pub fn Connection.open(options: Options) -> Connection
     match greeted {
         .Ok(reply) => {
             let info = server_info(reply)
+            if options.replica_set != "" && text(reply, "setName") != options.replica_set {
+                transport.close()
+                fail Error.Unexpected { reason: "the server is not a member of replica set ${options.replica_set}" }
+            }
             if info.max_wire_version < 6i32 {
                 transport.close()
                 fail Error.Unexpected { reason: "the server is older than MongoDB 3.6" }
@@ -324,6 +330,11 @@ priv fn authenticate(mut c: Connection, credential: Credential, nonce: str)
         .with("payload", payload(""))
     let closing = sasl_step(mut c, credential.source, last)?
     if !done(closing) { fail Error.Auth { error: ScramError.BadMessage } }
+}
+
+/// Whether an earlier failure left the connection unusable.
+pub fn Connection.is_broken(c: Connection) -> bool {
+    c.broken
 }
 
 /// What the server reported in `hello`.

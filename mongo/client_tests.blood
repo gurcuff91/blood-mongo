@@ -1,0 +1,166 @@
+/// The pool, against a scripted server that serves several connections one after another.
+namespace mongo
+
+/// Accepts `sessions.len()` connections and answers each with its own replies. Returns how many
+/// requests each connection sent.
+priv fn serve_many(listener: std.os.Fd, sessions: Vec<Vec<str>>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let report: str = ""
+    for replies in sessions {
+        let seen = record(listener, replies)
+        let n = seen.len()
+        report.push("$n;")
+    }
+    report
+}
+
+priv const PRIMARY: str = "{\"ok\":1,\"maxWireVersion\":21,\"isWritablePrimary\":true,\"setName\":\"rs0\"}";
+priv const SECONDARY: str = "{\"ok\":1,\"maxWireVersion\":21,\"isWritablePrimary\":false,\"setName\":\"rs0\"}";
+priv const OK: str = "{\"ok\":1}";
+
+priv fn client_state(c: Client) -> str {
+    let s = c.pool.stats()
+    let idle = s.idle
+    let used = s.in_use
+    "$idle idle, $used used"
+}
+
+/// Runs `steps` against a client connected to a server playing `sessions`.
+priv fn pooled(move sessions: Vec<Vec<str>>, query: str, steps: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    scope {
+        let server = fork { serve_many(listener, sessions) }
+        let uri = "mongodb://127.0.0.1:${port}/${query}"
+        let connected: Result<Client, ClientError> = try Client.connect(uri, ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                if steps == "reuse" {
+                    for _ in 0..3u64 {
+                        let r: Result<Result<(), Error>, ClientError> = try client.with({ mut c => try c.ping() })
+                        match r {
+                            .Ok(done) => report.push(show(done)),
+                            .Err(e) => report.push("$e"),
+                        }
+                        report.push(" ")
+                    }
+                } else if steps == "exhaust" {
+                    let first: Result<Lease, ClientError> = try client.check_out()
+                    let second: Result<Lease, ClientError> = try client.check_out()
+                    match move second {
+                        .Ok(l) => { report.push("lent ") ; client.check_in(l) }
+                        .Err(e) => { report.push("$e ") }
+                    }
+                    match move first {
+                        .Ok(l) => client.check_in(l),
+                        .Err(e) => { report.push("$e ") }
+                    }
+                } else if steps == "broken" {
+                    for _ in 0..2u64 {
+                        let r: Result<Result<(), Error>, ClientError> = try client.with({ mut c => try c.ping() })
+                        match r {
+                            .Ok(done) => report.push(show(done)),
+                            .Err(e) => report.push("$e"),
+                        }
+                        report.push(" ")
+                    }
+                }
+                report.push(client_state(client))
+                client.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        report.push(" | ")
+        report.push(server.join_ok())
+    }
+    report
+}
+
+test "client: one connection serves several calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // One handshake, then three pings on the same socket.
+        let got = pooled([[PRIMARY, OK, OK, OK]], "", "reuse")?
+        assert got == "ok ok ok 1 idle, 0 used | 4;"
+    }
+}
+
+test "client: a broken connection is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The second request on the first socket gets no answer: the socket closes.
+        let got = pooled([[PRIMARY], [PRIMARY, OK]], "", "broken")?
+        assert got == "Error.Net { error: NetError.Closed } ok 1 idle, 0 used | 1;2;"
+    }
+}
+
+test "client: no more than maxPoolSize connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = pooled([[PRIMARY]], "?maxPoolSize=1", "exhaust")?
+        assert got == "ClientError.PoolExhausted 1 idle, 0 used | 1;"
+    }
+}
+
+test "client: a secondary is not used unless the connection is direct" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = pooled([[SECONDARY]], "", "none")?
+        assert got == "ClientError.NoPrimary { reason: the server is not the primary } | 1;"
+        let direct = pooled([[SECONDARY]], "?directConnection=true", "none")?
+        assert direct == "1 idle, 0 used | 1;"
+    }
+}
+
+test "client: the replica set name must match" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let good = pooled([[PRIMARY]], "?replicaSet=rs0", "none")?
+        assert good == "1 idle, 0 used | 1;"
+        let bad = pooled([[PRIMARY]], "?replicaSet=other", "none")?
+        assert bad.contains("not a member of replica set other")
+    }
+}
+
+test "client: a bad connection string fails before any network" {
+    provide { std.sys.Host } {
+        let r: Result<Client, ClientError> = try Client.connect("mongodb://h/?tlsInsecure=true", ClientOptions {})
+        match move r {
+            .Ok(c) => { c.close()
+                        assert false }
+            .Err(e) => { assert e == ClientError.Uri { error: UriError.Unsupported { name: "tlsInsecure" } } }
+        }
+    }
+}
+
+test "client: the first host that answers as primary is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let closed = listen_loopback()?
+        let dead: u16 = std.sys.Net.local_port(closed) ?? 0u16
+        std.sys.Net.close(move closed)?
+        let listener = listen_loopback()?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_many(listener, [[PRIMARY, OK]]) }
+            let connected: Result<Client, ClientError> = try Client.connect("mongodb://127.0.0.1:${dead},127.0.0.1:${port}", ClientOptions {})
+            let report: str = ""
+            match move connected {
+                .Ok(client) => {
+                    let first = client.hosts[0].port
+                    report.push(if first == port { "moved to front " } else { "not moved " })
+                    let r: Result<Result<(), Error>, ClientError> = try client.with({ mut c => try c.ping() })
+                    match r {
+                        .Ok(done) => report.push(show(done)),
+                        .Err(e) => report.push("$e"),
+                    }
+                    client.close()
+                }
+                .Err(e) => { report.push("$e") }
+            }
+            let _ = server.join_ok()
+            assert report == "moved to front ok"
+        }
+    }
+}

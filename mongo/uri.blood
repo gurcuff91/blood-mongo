@@ -1,0 +1,224 @@
+/// Connection strings: `mongodb://` and `mongodb+srv://`.
+///
+/// An option this driver does not implement is refused, not ignored, so a setting that matters is
+/// never silently dropped. Errors never quote the string, which holds the password.
+namespace mongo
+
+/// Why a connection string is not usable.
+@derive(Eq, Show)
+pub enum UriError {
+    /// It does not start with `mongodb://` or `mongodb+srv://`.
+    Scheme,
+    /// The user or password has a character that must be percent-encoded, or a bad escape.
+    Userinfo,
+    /// A host or port is not well formed, or `+srv` was given a port or several hosts.
+    Host,
+    /// An option has a value that cannot be used.
+    Option { name: str },
+    /// The option is valid MongoDB but this driver does not implement it.
+    Unsupported { name: str },
+}
+
+/// One address of the cluster.
+@derive(Eq, Show)
+pub struct Host {
+    pub name: str,
+    pub port: u16 = 27017,
+}
+
+/// A parsed connection string. For `+srv`, `hosts` holds the single name to look up.
+@derive(Eq)
+pub struct Uri {
+    pub srv: bool,
+    pub hosts: Vec<Host>,
+    pub username: str = "",
+    pub password: str = "",
+    /// The database after the `/`, empty if none.
+    pub database: str = "",
+    pub auth_source: str = "",
+    pub app_name: str = "",
+    pub replica_set: str = "",
+    /// `None` if the string does not say: `+srv` then uses TLS and `mongodb://` does not.
+    pub tls: Option<bool> = .None,
+    pub tls_ca_file: str = "",
+    pub connect_timeout_ms: Option<u64> = .None,
+    pub socket_timeout_ms: Option<u64> = .None,
+    pub max_pool_size: Option<u64> = .None,
+    pub direct_connection: bool = false,
+}
+
+impl std.Show for Uri {
+    fn show(x: Self, mut s: str) {
+        let scheme = if x.srv { "mongodb+srv" } else { "mongodb" }
+        s.push("Uri { ${scheme}, hosts:")
+        for h in x.hosts { s.push(" ${h.name}:${h.port}") }
+        s.push(", username: ${x.username}, password: <redacted> }")
+    }
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return Option.Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return Option.Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return Option.Some(c - 55u8) }
+    Option.None
+}
+
+/// Resolves `%XX` escapes.
+priv fn percent_decode(s: str) -> Option<str> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 {
+            if i + 2u64 >= b.len() { return Option.None }
+            let high = hex_value(b[i + 1u64]) ?? return Option.None
+            let low = hex_value(b[i + 2u64]) ?? return Option.None
+            out.push(high * 16u8 + low)
+            i = i + 3u64
+        } else {
+            out.push(b[i])
+            i = i + 1u64
+        }
+    }
+    let text: Option<str> = try std.bytes.to_str(out.view_of())
+    text
+}
+
+/// The position of the first or last `c` in `s`.
+priv fn position(s: str, c: u8, last: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        if b[i] == c {
+            found = .Some(i)
+            if !last { break }
+        }
+    }
+    found
+}
+
+priv fn split_on(s: str, c: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(s)
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == c {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..b.len()].clone())
+    out
+}
+
+priv fn parse_port(s: str) -> u16 fails { UriError } {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    let port = n ?? fail UriError.Host
+    if port == 0u64 || port > 65535u64 { fail UriError.Host }
+    port.to_u16()
+}
+
+/// `name`, `name:port` or `[ipv6]:port`.
+priv fn parse_host(s: str) -> Host fails { UriError } {
+    if s.starts_with("[") {
+        let close = position(s, 93u8, false) ?? fail UriError.Host
+        let name: str = s[1u64..close].clone()
+        let rest: str = s[(close + 1u64)..s.len()].clone()
+        if rest == "" { return Host { name } }
+        if !rest.starts_with(":") { fail UriError.Host }
+        return Host { name, port: parse_port(rest[1u64..rest.len()].clone())? }
+    }
+    let parts = split_on(s, 58u8)
+    if parts.len() > 2u64 || parts[0] == "" { fail UriError.Host }
+    let name: str = percent_decode(parts[0]) ?? fail UriError.Host
+    if name.contains("/") { fail UriError.Unsupported { name: "unix sockets" } }
+    if parts.len() == 1u64 { return Host { name } }
+    Host { name, port: parse_port(parts[1])? }
+}
+
+priv fn parse_bool(value: str, name: str) -> bool fails { UriError } {
+    if value == "true" { return true }
+    if value == "false" { return false }
+    fail UriError.Option { name: name.clone() }
+}
+
+priv fn parse_count(value: str, name: str) -> u64 fails { UriError } {
+    let n: Option<u64> = try std.num.parse_u64(value)
+    n ?? fail UriError.Option { name: name.clone() }
+}
+
+/// Applies one `key=value`. Keys are case-insensitive.
+priv fn apply(mut uri: Uri, key: str, value: str) fails { UriError } {
+    let k = std.text.ascii_lower_str(key)
+    if k == "authsource" { uri.auth_source = value.clone() }
+    else if k == "appname" { uri.app_name = value.clone() }
+    else if k == "replicaset" { uri.replica_set = value.clone() }
+    else if k == "tls" || k == "ssl" {
+        let on = parse_bool(value, key)?
+        if uri.tls is .Some(before) && before != on { fail UriError.Option { name: key.clone() } }
+        uri.tls = .Some(on)
+    }
+    else if k == "tlscafile" { uri.tls_ca_file = value.clone() }
+    else if k == "connecttimeoutms" { uri.connect_timeout_ms = .Some(parse_count(value, key)?) }
+    else if k == "sockettimeoutms" { uri.socket_timeout_ms = .Some(parse_count(value, key)?) }
+    else if k == "maxpoolsize" { uri.max_pool_size = .Some(parse_count(value, key)?) }
+    else if k == "directconnection" { uri.direct_connection = parse_bool(value, key)? }
+    else if k == "authmechanism" {
+        if value != "SCRAM-SHA-256" { fail UriError.Unsupported { name: key.clone() } }
+    }
+    // Writes are never retried, so asking for that changes nothing.
+    else if k == "retrywrites" || k == "retryreads" { let _ = parse_bool(value, key)? }
+    // The server's defaults are what `w=majority` asks for.
+    else if k == "w" && value == "majority" {}
+    else if k == "readpreference" && value == "primary" {}
+    else if k == "compressors" {}
+    else { fail UriError.Unsupported { name: key.clone() } }
+}
+
+/// Parses a connection string.
+pub fn Uri.parse(text: str) -> Uri fails { UriError } {
+    let srv = text.starts_with("mongodb+srv://")
+    if !srv && !text.starts_with("mongodb://") { fail UriError.Scheme }
+    let rest: str = if srv { text[14u64..text.len()].clone() } else { text[10u64..text.len()].clone() }
+
+    // The query starts at the first `?`; it may hold `/` (a file path), the hosts may not.
+    let question = position(rest, 63u8, false)
+    let before: str = if question is .Some(q) { rest[0u64..q].clone() } else { rest.clone() }
+    let query: str = if question is .Some(q) { rest[(q + 1u64)..rest.len()].clone() } else { "" }
+
+    // The last `@` ends the credentials.
+    let at = position(before, 64u8, true)
+    let userinfo: str = if at is .Some(a) { before[0u64..a].clone() } else { "" }
+    let remainder: str = if at is .Some(a) { before[(a + 1u64)..before.len()].clone() } else { before.clone() }
+    let slash = position(remainder, 47u8, false)
+    let hosts_text: str = if slash is .Some(x) { remainder[0u64..x].clone() } else { remainder.clone() }
+    let database: str = if slash is .Some(x) { remainder[(x + 1u64)..remainder.len()].clone() } else { "" }
+
+    let username: str = ""
+    let password: str = ""
+    if at is .Some(_) {
+        let parts = split_on(userinfo, 58u8)
+        if parts.len() > 2u64 || userinfo.contains("@") || userinfo.contains("/") { fail UriError.Userinfo }
+        username = percent_decode(parts[0]) ?? fail UriError.Userinfo
+        if parts.len() == 2u64 { password = percent_decode(parts[1]) ?? fail UriError.Userinfo }
+        if username == "" { fail UriError.Userinfo }
+    }
+
+    if hosts_text == "" { fail UriError.Host }
+    let hosts: Vec<Host> = []
+    for h in split_on(hosts_text, 44u8) { hosts.push(parse_host(h)?) }
+    if srv && (hosts.len() != 1u64 || hosts_text.contains(":")) { fail UriError.Host }
+
+    let uri = Uri { srv, hosts, username, password, database: percent_decode(database) ?? fail UriError.Host }
+    if query != "" {
+        for pair in split_on(query, 38u8) {
+            if pair == "" { continue }
+            let eq = position(pair, 61u8, false) ?? fail UriError.Option { name: pair.clone() }
+            let key: str = pair[0u64..eq].clone()
+            let value: str = percent_decode(pair[(eq + 1u64)..pair.len()].clone()) ?? fail UriError.Option { name: key.clone() }
+            apply(mut uri, key, value)?
+        }
+    }
+    if uri.direct_connection && (srv || uri.hosts.len() > 1u64) { fail UriError.Option { name: "directConnection" } }
+    uri
+}

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `mongo`: `Client`, a connection pool built from a `mongodb://` or `mongodb+srv://` string
+  (`check_out`, `check_in`, `with`), and `Uri.parse`.
+- `mongo`: a DNS client for the `SRV` and `TXT` records of `+srv`, with the seedlist specification's
+  checks on the returned hosts.
+- `Options.replica_set`.
+
 ## [0.3.0] - 2026-12-30
 
 The driver gains TLS. `mongo.bson` has no API changes since 0.1.0.

@@ -104,6 +104,25 @@ let c = mongo.Connection.open(mongo.Options { credential: .Some(credential) })?
 Only `SCRAM-SHA-256` is supported (MongoDB 4.0 or later). Passwords are used as UTF-8 without
 SASLprep, because `std` does not have it.
 
+### Connection strings and pooling
+
+`Client` takes a `mongodb://` or `mongodb+srv://` string and reuses connections:
+
+```blood
+let client = mongo.Client.connect(uri, mongo.ClientOptions {})?
+defer client.close()
+let users = mongo.Collection.of("shop", "users")
+let found: Result<u64, mongo.Error> = client.with({ mut c => try c.count_documents(users, mongo.bson.Document.new()) })?
+```
+
+`+srv` turns TLS on. Supported options: `authSource`, `appName`, `replicaSet`, `tls`/`ssl`,
+`tlsCAFile`, `connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize` and `directConnection`. An option
+this driver does not implement is **refused**, not ignored.
+
+The client looks for the primary when it opens a connection, and replaces a broken one. It does not
+monitor the cluster, retry operations or read from secondaries by itself, and one `Client` is used by
+one task at a time.
+
 ### TLS
 
 Without `tls`, everything travels in the clear. With it, the server's certificate is always

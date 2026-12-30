@@ -1,0 +1,75 @@
+namespace mongo
+
+priv fn parsed(text: str) -> Uri {
+    let r = try Uri.parse(text)
+    match r {
+        .Ok(u) => u.clone(),
+        .Err(_) => { assert false
+                     Uri { srv: false, hosts: [] } }
+    }
+}
+
+priv fn refused_uri(text: str, want: UriError) {
+    let r = try Uri.parse(text)
+    assert r is .Err(e) && e == want
+}
+
+test "uri: hosts, ports and database" {
+    let u = parsed("mongodb://a.example:27018,b.example,[::1]:5/shop")
+    assert u.hosts == [Host { name: "a.example", port: 27018 }, Host { name: "b.example" }, Host { name: "::1", port: 5 }]
+    assert u.database == "shop" && !u.srv && u.username == "" && u.tls is .None
+}
+
+test "uri: credentials are percent-decoded and the last @ ends them" {
+    let u = parsed("mongodb://an%40a:p%3A%2F%25ss@host/db?authSource=admin")
+    assert u.username == "an@a" && u.password == "p:/%ss" && u.auth_source == "admin"
+    for bad in ["mongodb://a@b:c@host", "mongodb://a:b:c@host", "mongodb://a:%zz@host", "mongodb://a:%2@host", "mongodb://:pw@host"] {
+        refused_uri(bad, UriError.Userinfo)
+    }
+}
+
+test "uri: options" {
+    let u = parsed("mongodb://h/?appName=My%20App&replicaSet=rs0&tls=true&tlsCAFile=%2Ftmp%2Fca.pem&connectTimeoutMS=5&socketTimeoutMS=6&maxPoolSize=7&retryWrites=true&w=majority")
+    assert u.app_name == "My App" && u.replica_set == "rs0" && u.tls_ca_file == "/tmp/ca.pem"
+    assert u.tls is .Some(on) && on
+    assert u.connect_timeout_ms is .Some(c) && c == 5u64
+    assert u.socket_timeout_ms is .Some(s) && s == 6u64
+    assert u.max_pool_size is .Some(m) && m == 7u64
+    assert parsed("mongodb://h/?SSL=false").tls is .Some(off) && !off
+    assert parsed("mongodb://h/?directConnection=true").direct_connection
+}
+
+test "uri: what is not implemented is refused, not ignored" {
+    refused_uri("mongodb://h/?tlsInsecure=true", UriError.Unsupported { name: "tlsInsecure" })
+    refused_uri("mongodb://h/?tlsAllowInvalidCertificates=true", UriError.Unsupported { name: "tlsAllowInvalidCertificates" })
+    refused_uri("mongodb://h/?w=0", UriError.Unsupported { name: "w" })
+    refused_uri("mongodb://h/?readPreference=secondary", UriError.Unsupported { name: "readPreference" })
+    refused_uri("mongodb://h/?authMechanism=SCRAM-SHA-1", UriError.Unsupported { name: "authMechanism" })
+    refused_uri("mongodb://%2Ftmp%2Fmongo.sock", UriError.Unsupported { name: "unix sockets" })
+}
+
+test "uri: malformed strings" {
+    refused_uri("http://h", UriError.Scheme)
+    for bad in ["mongodb://", "mongodb://h:0", "mongodb://h:65536", "mongodb://h:x", "mongodb://a,,b", "mongodb://[::1", "mongodb+srv://h:27017", "mongodb+srv://a,b"] {
+        refused_uri(bad, UriError.Host)
+    }
+    refused_uri("mongodb://h/?tls=yes", UriError.Option { name: "tls" })
+    refused_uri("mongodb://h/?tls=true&ssl=false", UriError.Option { name: "ssl" })
+    refused_uri("mongodb://h/?appName", UriError.Option { name: "appName" })
+    refused_uri("mongodb://a,b/?directConnection=true", UriError.Option { name: "directConnection" })
+}
+
+test "uri: printing hides the password" {
+    let shown = "${parsed("mongodb://ana:hunter2secret@h/")}"
+    assert !shown.contains("hunter2secret") && shown.contains("ana")
+}
+
+test "uri: +srv turns TLS on, mongodb:// does not, and authSource falls back to the path" {
+    let srv = settings(parsed("mongodb+srv://u:p@c.example.com/shop"), "")
+    assert srv.tls is .Some(_)
+    assert srv.credential is .Some(c) && c.source == "shop"
+    let plain = settings(parsed("mongodb://u:p@h"), "")
+    assert plain.tls is .None
+    assert plain.credential is .Some(c2) && c2.source == "admin"
+    assert settings(parsed("mongodb+srv://c.example.com/?tls=false"), "").tls is .None
+}

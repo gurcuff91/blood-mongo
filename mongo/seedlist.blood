@@ -1,0 +1,141 @@
+/// Turning a `mongodb+srv://` name into the hosts to connect to (the `initial-dns-seedlist-discovery`
+/// specification).
+namespace mongo
+
+/// Why the hosts could not be found.
+@derive(Eq, Show)
+pub enum SeedlistError {
+    Dns { failure: DnsFailure },
+    /// The answer names a host outside the domain asked for, so it is not trusted.
+    ForeignHost { host: str },
+    /// The `TXT` record sets something other than `authSource`, `replicaSet` or `loadBalanced`.
+    BadTxt,
+}
+
+/// The labels of a name, lowercased and without a trailing dot.
+priv fn labels(name: str) -> Vec<str> {
+    let lower: str = std.text.ascii_lower_str(name)
+    let trimmed: str = if lower.ends_with(".") { lower[0u64..(lower.len() - 1u64)].clone() } else { lower.clone() }
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(trimmed)
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 46u8 {
+            out.push(trimmed[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(trimmed[start..b.len()].clone())
+    out
+}
+
+priv fn label_is_clean(label: str) -> bool {
+    if label == "" { return false }
+    for c in std.bytes.of_str(label) {
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// The target, normalized, if it may be trusted for `seed`: it must be in the seed's domain, so a
+/// forged answer cannot send the password elsewhere.
+pub fn checked_target(seed: str, target: str) -> str fails { SeedlistError } {
+    let asked = labels(seed)
+    let got = labels(target)
+    // The domain is the seed without its first label, or all of a two-label seed.
+    let skip: u64 = if asked.len() >= 3u64 { 1u64 } else { 0u64 }
+    let kept = asked.len() - skip
+    let minimum: u64 = if asked.len() < 3u64 { asked.len() + 1u64 } else { asked.len() }
+    let foreign = SeedlistError.ForeignHost { host: target.clone() }
+    if got.len() < minimum { fail foreign }
+    for i in 0..kept {
+        if got[got.len() - 1u64 - i] != asked[asked.len() - 1u64 - i] { fail foreign }
+    }
+    let out: str = ""
+    for i in 0..got.len() {
+        if !label_is_clean(got[i]) { fail foreign }
+        if i > 0u64 { out.push(".") }
+        out.push(got[i])
+    }
+    out
+}
+
+/// What the `TXT` record may set.
+priv fn apply_txt(mut uri: Uri, txt: str) fails { SeedlistError } {
+    let probe: str = "mongodb://h/?${txt}"
+    let parsed: Result<Uri, UriError> = try Uri.parse(probe)
+    let options: Uri = match move parsed {
+        .Ok(u) => u,
+        .Err(_) => {
+            // `loadBalanced=false` changes nothing and is the only other key allowed.
+            if txt == "loadBalanced=false" { return }
+            fail SeedlistError.BadTxt
+        }
+    }
+    let allowed = options.auth_source != "" || options.replica_set != ""
+    let extra = options.app_name != "" || options.tls is .Some(_) || options.tls_ca_file != ""
+        || options.connect_timeout_ms is .Some(_) || options.socket_timeout_ms is .Some(_)
+        || options.max_pool_size is .Some(_) || options.direct_connection
+    if extra || !allowed { fail SeedlistError.BadTxt }
+    // What the connection string says wins over the record.
+    if uri.auth_source == "" { uri.auth_source = options.auth_source.clone() }
+    if uri.replica_set == "" { uri.replica_set = options.replica_set.clone() }
+}
+
+/// The URI with its `SRV` name replaced by the real hosts and the `TXT` options filled in.
+pub fn Uri.resolve(uri: Uri) -> Uri
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { SeedlistError }
+{
+    let out = Uri {
+        srv: uri.srv,
+        hosts: uri.hosts.clone(),
+        username: uri.username.clone(),
+        password: uri.password.clone(),
+        database: uri.database.clone(),
+        auth_source: uri.auth_source.clone(),
+        app_name: uri.app_name.clone(),
+        replica_set: uri.replica_set.clone(),
+        tls: uri.tls,
+        tls_ca_file: uri.tls_ca_file.clone(),
+        connect_timeout_ms: uri.connect_timeout_ms,
+        socket_timeout_ms: uri.socket_timeout_ms,
+        max_pool_size: uri.max_pool_size,
+        direct_connection: uri.direct_connection,
+    }
+    if !uri.srv { return out }
+    let seed: str = uri.hosts[0].name.clone()
+    let read: Option<str> = try std.sys.Fs.read_text("/etc/resolv.conf")
+    let servers: Vec<str> = dns_servers(read ?? "")
+    if servers.len() == 0u64 { fail SeedlistError.Dns { failure: DnsFailure.NoServer } }
+
+    let name: str = "_mongodb._tcp.${seed}"
+    let found: Result<Vec<SrvTarget>, DnsFailure> = try {
+        let (id, reply) = dns_exchange(servers, name, dns_type_srv())?
+        dns_srv_reply(reply.view_of(), id, name)?
+    }
+    let targets: Vec<SrvTarget> = match move found {
+        .Ok(t) => t,
+        .Err(failure) => fail SeedlistError.Dns { failure },
+    }
+    let hosts: Vec<Host> = []
+    for t in targets { hosts.push(Host { name: checked_target(seed, t.host)?, port: t.port }) }
+    out.hosts = hosts
+
+    let text: Result<Vec<str>, DnsFailure> = try {
+        let (id, reply) = dns_exchange(servers, seed, dns_type_txt())?
+        dns_txt_reply(reply.view_of(), id, seed)?
+    }
+    match move text {
+        .Ok(records) => {
+            if records.len() > 1u64 { fail SeedlistError.BadTxt }
+            apply_txt(mut out, records[0])?
+        }
+        // Having no TXT record is normal.
+        .Err(failure) => {
+            if !(failure is .NotFound { .. }) { fail SeedlistError.Dns { failure } }
+        }
+    }
+    out
+}

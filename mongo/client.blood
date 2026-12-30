@@ -1,0 +1,232 @@
+/// A pool of connections to one MongoDB deployment, built from a connection string.
+namespace mongo
+
+/// Why a client could not be used.
+@derive(Eq, Show)
+pub enum ClientError {
+    Uri { error: UriError },
+    Seedlist { error: SeedlistError },
+    /// No host accepted the connection as a primary. `reason` is the last failure.
+    NoPrimary { reason: str },
+    /// Every connection is in use: `max_pool_size` were already checked out.
+    PoolExhausted,
+    Closed,
+}
+
+/// What a client needs beyond the connection string.
+@derive(Copy, Eq)
+pub struct ClientOptions {
+    /// Connections kept open at most. The connection string's `maxPoolSize` wins.
+    pub max_pool_size: u64 = 10,
+    /// An idle connection is closed after this long instead of being reused. `0` keeps it.
+    pub max_idle_ms: u64 = 60_000,
+    /// Accept a server that is not the primary, for reading from a secondary.
+    pub any_member: bool = false,
+}
+
+/// Reuses connections. `linear`: close it to release them. One task at a time may use it.
+pub linear struct Client {
+    priv hosts: Vec<Host>,
+    priv template: Options,
+    priv pool: pool.Pool<Connection>,
+    priv any_member: bool,
+    priv database: str,
+}
+
+/// A connection lent by a client. `linear`: give it back with `Client.check_in`. Most code uses
+/// `Client.with`, which does both.
+pub linear struct Lease {
+    priv connection: Connection,
+    priv ticket: pool.LeaseTicket,
+}
+
+priv fn settings(uri: Uri, ca_pem: str) -> Options {
+    let use_tls: bool = if uri.tls is .Some(on) { on } else { uri.srv }
+    let credential: Option<Credential> = if uri.username == "" {
+        Option.None
+    } else {
+        // `authSource` wins, then the database in the path, then `admin`.
+        let source: str = if uri.auth_source != "" { uri.auth_source.clone() }
+            else if uri.database != "" { uri.database.clone() }
+            else { "admin" }
+        Option.Some(Credential { username: uri.username.clone(), password: uri.password.clone(), source })
+    }
+    let connect: u64 = uri.connect_timeout_ms ?? 10_000u64
+    let socket: u64 = uri.socket_timeout_ms ?? 30_000u64
+    Options {
+        connect_timeout_ms: connect,
+        timeout_ms: socket,
+        app_name: uri.app_name.clone(),
+        credential,
+        tls: if use_tls { Option.Some(TlsOptions { ca_pem: ca_pem.clone() }) } else { Option.None },
+        replica_set: if uri.direct_connection { "" } else { uri.replica_set.clone() },
+    }
+}
+
+priv fn options_for(template: Options, host: Host) -> Options {
+    Options {
+        host: host.name.clone(),
+        port: host.port,
+        connect_timeout_ms: template.connect_timeout_ms,
+        timeout_ms: template.timeout_ms,
+        app_name: template.app_name.clone(),
+        credential: template.credential.clone(),
+        tls: template.tls.clone(),
+        replica_set: template.replica_set.clone(),
+    }
+}
+
+/// Connects to the first host that qualifies and returns it first in the list from then on.
+priv fn dial(mut c: Client) -> Connection
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let reason: str = "there are no hosts"
+    for i in 0..c.hosts.len() {
+        let opened: Result<Connection, Error> = try Connection.open(options_for(c.template, c.hosts[i]))
+        match move opened {
+            .Ok(connection) => {
+                if c.any_member || connection.server().writable_primary {
+                    if i > 0u64 {
+                        let chosen = c.hosts[i].clone()
+                        c.hosts[i] = c.hosts[0].clone()
+                        c.hosts[0] = chosen
+                    }
+                    return connection
+                }
+                connection.close()
+                reason = "the server is not the primary"
+            }
+            .Err(e) => { reason = "$e" }
+        }
+    }
+    fail ClientError.NoPrimary { reason }
+}
+
+/// Checks the server through a lent connection.
+pub fn Lease.ping(mut l: Lease)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    l.connection.ping()?
+}
+
+/// Parses the connection string, looks up `+srv` hosts and checks that a server answers.
+pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs }
+    fails { ClientError }
+{
+    let parsed: Result<Uri, UriError> = try Uri.parse(uri_text)
+    let uri: Uri = match move parsed {
+        .Ok(u) => u,
+        .Err(error) => fail ClientError.Uri { error },
+    }
+    let looked: Result<Uri, SeedlistError> = try uri.resolve()
+    let resolved: Uri = match move looked {
+        .Ok(u) => u,
+        .Err(error) => fail ClientError.Seedlist { error },
+    }
+    let ca_pem: str = ""
+    if resolved.tls_ca_file != "" {
+        let read: Option<str> = try std.sys.Fs.read_text(resolved.tls_ca_file)
+        ca_pem = read ?? fail ClientError.Uri { error: UriError.Option { name: "tlsCAFile" } }
+    }
+    let size: u64 = resolved.max_pool_size ?? options.max_pool_size
+    let config = pool.Config { max_size: size, idle_ttl_ns: options.max_idle_ms * 1_000_000u64 }
+    let made: Result<pool.Pool<Connection>, pool.Error> = try pool.Pool.new(config)
+    let connections: pool.Pool<Connection> = match move made {
+        .Ok(p) => p,
+        // `maxPoolSize=0` means no limit to MongoDB; a pool here always has one.
+        .Err(_) => fail ClientError.Uri { error: UriError.Option { name: "maxPoolSize" } },
+    }
+    let client = Client {
+        hosts: resolved.hosts.clone(),
+        template: settings(resolved, ca_pem),
+        pool: connections,
+        any_member: options.any_member || resolved.direct_connection,
+        database: resolved.database.clone(),
+    }
+    let first: Result<Lease, ClientError> = try client.check_out()
+    match move first {
+        .Ok(lease) => {
+            client.check_in(lease)
+            client
+        }
+        .Err(e) => {
+            client.close()
+            fail e.clone()
+        }
+    }
+}
+
+/// The database named in the connection string, empty if none.
+pub fn Client.database(c: Client) -> str {
+    c.database.clone()
+}
+
+priv fn close_all(move connections: Vec<Connection>) needs { std.sys.Net } {
+    for connection in move connections { connection.close() }
+}
+
+/// Lends an idle connection, or opens one if the limit allows.
+pub fn Client.check_out(mut c: Client) -> Lease
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    close_all(c.pool.drain_retired())
+    let now = std.sys.Clock.now()
+    let got: Result<pool.AcquireOutcome<Connection>, pool.Error> = try c.pool.acquire(now)
+    let outcome: pool.AcquireOutcome<Connection> = match move got {
+        .Ok(o) => o,
+        .Err(e) => fail if e is .Closed { ClientError.Closed } else { ClientError.PoolExhausted },
+    }
+    match move outcome {
+        .Reused { value, ticket } => Lease { connection: value, ticket },
+        .Create { ticket } => {
+            let opened: Result<Connection, ClientError> = try dial(mut c)
+            match move opened {
+                .Ok(connection) => Lease { connection, ticket },
+                .Err(e) => {
+                    c.pool.discard(ticket)
+                    fail e.clone()
+                }
+            }
+        }
+    }
+}
+
+/// Takes a connection back. A broken one is closed instead of being reused.
+pub fn Client.check_in(mut c: Client, move lease: Lease) needs { std.sys.Net, std.sys.Clock } {
+    let Lease { connection, ticket } = move lease
+    if connection.is_broken() {
+        c.pool.discard(ticket)
+        connection.close()
+        return
+    }
+    let now = std.sys.Clock.now()
+    let refused = c.pool.release(ticket, connection, now)
+    match move refused {
+        .Some(old) => old.close(),
+        .None => (),
+    }
+}
+
+/// Runs `work` with a pooled connection and takes it back afterwards. A failure is part of what
+/// `work` returns, so the connection always comes back:
+/// `client.with({ mut c => try c.find_one(users, filter) })`.
+pub fn Client.with<T>(mut c: Client, work: (mut Connection) -> T) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let lease = c.check_out()?
+    let Lease { connection, ticket } = move lease
+    let done: T = work(mut connection)
+    c.check_in(Lease { connection, ticket })
+    done
+}
+
+/// Closes every idle connection. Check in all leases first.
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { hosts, template, pool: connections, any_member, database } = move c
+    close_all(connections.into_idle())
+}

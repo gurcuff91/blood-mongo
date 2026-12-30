@@ -1,0 +1,253 @@
+/// A small DNS client for the `SRV` and `TXT` records that `mongodb+srv://` needs, which `std`
+/// cannot look up. UDP only, one question per query. Encoding and decoding are pure.
+namespace mongo
+
+priv const TYPE_TXT: u16 = 16u16;
+priv const TYPE_SRV: u16 = 33u16;
+priv const CLASS_IN: u16 = 1u16;
+priv const MAX_REPLY: u64 = 4_096u64;
+/// A name is at most 255 bytes on the wire, which also bounds compression loops.
+priv const MAX_NAME: u64 = 255u64;
+
+/// Why a lookup failed.
+@derive(Copy, Eq, Show)
+pub enum DnsFailure {
+    /// A name that cannot be written in DNS.
+    BadName,
+    /// The reply is not a well formed answer to the question asked.
+    BadReply,
+    /// The name has no records of that type, or the server answered an error code.
+    NotFound { rcode: u8 },
+    /// The answer did not fit in a datagram; TCP is not implemented.
+    Truncated,
+    /// No server answered.
+    NoServer,
+}
+
+/// One `SRV` record. Priority and weight are ignored, as the seedlist specification asks.
+@derive(Eq, Show)
+pub struct SrvTarget {
+    pub host: str,
+    pub port: u16,
+}
+
+/// The wire form of a query with recursion desired, asking for up to `MAX_REPLY` bytes (EDNS0).
+pub fn dns_query(id: u16, name: str, kind: u16) -> Vec<u8> fails { DnsFailure } {
+    let out: Vec<u8> = []
+    push_u16(mut out, id)
+    push_u16(mut out, 0x0100u16)
+    push_u16(mut out, 1u16)
+    push_u16(mut out, 0u16)
+    push_u16(mut out, 0u16)
+    push_u16(mut out, 1u16)
+    let b = std.bytes.of_str(name)
+    let start: u64 = 0u64
+    for i in 0..(b.len() + 1u64) {
+        if i == b.len() || b[i] == 46u8 {
+            let n = i - start
+            if n == 0u64 || n > 63u64 { fail DnsFailure.BadName }
+            out.push(n.to_u8())
+            for j in start..i { out.push(b[j]) }
+            start = i + 1u64
+        }
+    }
+    if b.len() > 253u64 { fail DnsFailure.BadName }
+    out.push(0u8)
+    push_u16(mut out, kind)
+    push_u16(mut out, CLASS_IN)
+    // The OPT record: root name, type 41, the payload size in place of the class.
+    out.push(0u8)
+    push_u16(mut out, 41u16)
+    push_u16(mut out, MAX_REPLY.to_u16())
+    for _ in 0..6u64 { out.push(0u8) }
+    out
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8u16).to_u8())
+    out.push(v.to_u8())
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u16 fails { DnsFailure } {
+    if at + 2u64 > b.len() { fail DnsFailure.BadReply }
+    (b[at].to_u16() << 8u16) | b[at + 1u64].to_u16()
+}
+
+priv struct Name {
+    priv text: str,
+    /// Where the bytes after the name begin, in the place it was read from.
+    priv next: u64,
+}
+
+/// Reads a name, following compression pointers. Pointers may only go backwards, so reading always
+/// ends.
+priv fn read_name(b: [u8], start: u64) -> Name fails { DnsFailure } {
+    let labels: Vec<u8> = []
+    let at = start
+    let next: u64 = 0u64
+    let jumped = false
+    let lowest = start
+    while true {
+        if at >= b.len() { fail DnsFailure.BadReply }
+        let n = b[at].to_u64()
+        if n == 0u64 {
+            if !jumped { next = at + 1u64 }
+            break
+        }
+        if n >= 192u64 {
+            if at + 1u64 >= b.len() { fail DnsFailure.BadReply }
+            let target = ((n - 192u64) << 8u64) | b[at + 1u64].to_u64()
+            if target >= lowest { fail DnsFailure.BadReply }
+            if !jumped { next = at + 2u64 }
+            jumped = true
+            lowest = target
+            at = target
+        } else {
+            if n > 63u64 || at + 1u64 + n > b.len() { fail DnsFailure.BadReply }
+            if labels.len() > 0u64 { labels.push(46u8) }
+            for i in (at + 1u64)..(at + 1u64 + n) {
+                // A dot or NUL inside a label would change what the name means once joined.
+                if b[i] == 46u8 || b[i] == 0u8 { fail DnsFailure.BadReply }
+                labels.push(b[i])
+            }
+            if labels.len() > MAX_NAME { fail DnsFailure.BadReply }
+            at = at + 1u64 + n
+        }
+    }
+    let text: Option<str> = try std.bytes.to_str(labels.view_of())
+    Name { text: text ?? fail DnsFailure.BadReply, next }
+}
+
+/// Where one record's data sits.
+@derive(Copy)
+priv struct Record {
+    priv at: u64,
+    priv len: u64,
+}
+
+/// The records of type `kind` answering query `id` for `name`.
+priv fn answers(reply: [u8], id: u16, name: str, kind: u16) -> Vec<Record> fails { DnsFailure } {
+    if reply.len() < 12u64 { fail DnsFailure.BadReply }
+    let flags = u16_at(reply, 2u64)?
+    if u16_at(reply, 0u64)? != id || (flags & 0x8000u16) == 0u16 { fail DnsFailure.BadReply }
+    if (flags & 0x0200u16) != 0u16 { fail DnsFailure.Truncated }
+    let rcode = (flags & 0x000fu16).to_u8()
+    if rcode != 0u8 { fail DnsFailure.NotFound { rcode } }
+    if u16_at(reply, 4u64)? != 1u16 { fail DnsFailure.BadReply }
+    let count = u16_at(reply, 6u64)?
+    let question = read_name(reply, 12u64)?
+    if std.text.ascii_lower_str(question.text) != std.text.ascii_lower_str(name) { fail DnsFailure.BadReply }
+    if u16_at(reply, question.next)? != kind { fail DnsFailure.BadReply }
+    let at = question.next + 4u64
+    let out: Vec<Record> = []
+    for _ in 0..count.to_u64() {
+        let owner = read_name(reply, at)?
+        let record_kind = u16_at(reply, owner.next)?
+        let len = u16_at(reply, owner.next + 8u64)?.to_u64()
+        let data = owner.next + 10u64
+        if data + len > reply.len() { fail DnsFailure.BadReply }
+        // Aliases and other types may be mixed in.
+        if record_kind == kind { out.push(Record { at: data, len }) }
+        at = data + len
+    }
+    if out.len() == 0u64 { fail DnsFailure.NotFound { rcode: 0u8 } }
+    out
+}
+
+/// The targets in the answer to an `SRV` query.
+pub fn dns_srv_reply(reply: [u8], id: u16, name: str) -> Vec<SrvTarget> fails { DnsFailure } {
+    let out: Vec<SrvTarget> = []
+    for r in answers(reply, id, name, TYPE_SRV)? {
+        if r.len < 7u64 { fail DnsFailure.BadReply }
+        let port = u16_at(reply, r.at + 4u64)?
+        let target = read_name(reply, r.at + 6u64)?
+        out.push(SrvTarget { host: target.text.clone(), port })
+    }
+    out
+}
+
+/// The text of each `TXT` record, its character strings joined.
+pub fn dns_txt_reply(reply: [u8], id: u16, name: str) -> Vec<str> fails { DnsFailure } {
+    let out: Vec<str> = []
+    for r in answers(reply, id, name, TYPE_TXT)? {
+        let joined: Vec<u8> = []
+        let at = r.at
+        while at < r.at + r.len {
+            let n = reply[at].to_u64()
+            if at + 1u64 + n > r.at + r.len { fail DnsFailure.BadReply }
+            for i in (at + 1u64)..(at + 1u64 + n) { joined.push(reply[i]) }
+            at = at + 1u64 + n
+        }
+        let text: Option<str> = try std.bytes.to_str(joined.view_of())
+        out.push(text ?? fail DnsFailure.BadReply)
+    }
+    out
+}
+
+/// The `nameserver` addresses of a `resolv.conf` text.
+pub fn dns_servers(resolv_conf: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(resolv_conf) {
+        let trimmed = line.trim()
+        if trimmed.starts_with("nameserver ") || trimmed.starts_with("nameserver\t") {
+            out.push(trimmed[11u64..trimmed.len()].trim().clone())
+        }
+    }
+    out
+}
+
+/// Sends one question to `server` and returns the raw reply, or `None` if it does not answer.
+priv fn ask(server: str, query: [u8], timeout_ms: u64) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(server)
+    let ip = parsed ?? return Option.None
+    let family = if server.contains(":") { std.sys.IpFamily.V6 } else { std.sys.IpFamily.V4 }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.socket(family, std.sys.SockKind.Datagram)
+    match move opened {
+        .Err(_) => Option.None,
+        .Ok(fd) => {
+            defer std.sys.Net.close(move fd) ?? ()
+            let ready = try std.sys.Net.set_nonblocking(fd, true)
+            if ready is .Err(_) { return Option.None }
+            let address = std.sys.SocketAddr.from_ip(ip, 53u16)
+            let sent: Option<u64> = try std.sys.Net.send_to(fd, address, query)
+            if sent is .None { return Option.None }
+            let waited: Result<(), NetError> = try wait_ready(fd.borrow(), std.sys.Interest.of(.Readable), deadline_after(timeout_ms))
+            if waited is .Err(_) { return Option.None }
+            let buffer = std.bytes.Bytes.new()
+            let got: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(fd, mut buffer, MAX_REPLY)
+            let info = got ?? return Option.None
+            // Only the server that was asked may answer.
+            if info.addr != address { return Option.None }
+            Option.Some(std.bytes.Bytes.into_vec(move buffer))
+        }
+    }
+}
+
+/// Asks each server in turn, twice over, and returns the reply and the id it must carry.
+pub fn dns_exchange(servers: Vec<str>, name: str, kind: u16) -> (u16, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { DnsFailure }
+{
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(2u64)
+    let random: Vec<u8> = match drawn {
+        .Ok(b) => b.clone(),
+        .Err(_) => fail DnsFailure.NoServer,
+    }
+    let id = (random[0].to_u16() << 8u16) | random[1].to_u16()
+    let query = dns_query(id, name, kind)?
+    for _ in 0..2u64 {
+        for server in servers {
+            let reply = ask(server, query.view_of(), 2_000u64)
+            if reply is .Some(bytes) { return (id, bytes.clone()) }
+        }
+    }
+    fail DnsFailure.NoServer
+}
+
+/// The `SRV` record type number, for `dns_exchange`.
+pub fn dns_type_srv() -> u16 { TYPE_SRV }
+
+/// The `TXT` record type number.
+pub fn dns_type_txt() -> u16 { TYPE_TXT }

@@ -17,8 +17,9 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       Decide when the driver shows it matters.
 ## Driver (`mongo`)
 
-- [ ] Connection follow-ups: integration tests against a real server in CI, automatic reconnect,
-      and reusing one poller per connection instead of opening one per wait.
+- [ ] Connection follow-ups: integration tests against a real server in CI, and investigate reads of
+      very large replies: 116 MB from Atlas took 20.6 s against 15.7 s for `mongosh` (one sample). A
+      poller is opened for every wait, which may be why.
 - [ ] CRUD options still missing: collation, hint, `let`, comment, array filters, bypass of
       validation, a write concern and read preference per call, `maxTimeMS`, and `findOneAndUpdate`
       / `Replace` / `Delete`, `distinct`, `estimatedDocumentCount`, `bulkWrite`, database-level
@@ -27,9 +28,10 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] A typed cursor, so each document decodes into a struct as it is read.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
-- [ ] Phase 7: connection pool, `mongodb://` and `mongodb+srv://` URIs (`std` cannot look up `SRV`
-      or `TXT` records, so `+srv` needs a small DNS client), `Mongo.Stub` layer for tests without a
-      server.
+- [ ] Client: share one pool between tasks, monitor the cluster (SDAM) instead of looking for the
+      primary only when connecting, read preferences, retryable reads and writes, `maxPoolSize=0`.
+- [ ] DNS: TCP fallback for truncated answers, Windows (no `resolv.conf`), and Punycode names.
+- [ ] A `Mongo.Stub` layer so users can test without a server.
 - [ ] TLS follow-ups: client certificates (X.509), TLS 1.2 if a server needs it (`tls` has only
       1.3), and a test against MongoDB Atlas.
 - [ ] Wire compression (snappy, zstd) and OP_COMPRESSED.
