@@ -50,7 +50,7 @@ priv fn serve(listener: std.os.Fd, script: Vec<Act>)
         std.sys.Net.close(move fd) ?? ()
         fail e.clone()
     }
-    let t = Transport { fd }
+    let t = Transport.plain(move fd)
     defer t.close()
     for act in script {
         let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(5_000u64))
@@ -87,7 +87,7 @@ priv fn show<T>(r: Result<T, Error>) -> str {
 
 /// Connects to a server playing `script` and runs `pings` pings, reporting every outcome.
 priv fn session(move script: Vec<Act>, pings: u64, timeout_ms: u64) -> str
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed }
 {
     let report: str = ""

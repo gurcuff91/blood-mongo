@@ -43,8 +43,10 @@ pub struct Options {
     pub timeout_ms: u64 = 30_000,
     /// Reported to the server, shown in its logs.
     pub app_name: str = "",
-    /// `None` connects without authenticating. Sent without TLS: use only on a trusted network.
+    /// `None` connects without authenticating.
     pub credential: Option<Credential> = .None,
+    /// `None` sends everything in the clear: use only on a trusted network.
+    pub tls: Option<TlsOptions> = .None,
 }
 
 pub linear struct Connection {
@@ -88,7 +90,7 @@ priv fn checked(move reply: mongo.bson.Document) -> mongo.bson.Document fails { 
     fail Error.Command { code: code.to_i32(), name: text(reply, "codeName"), message: text(reply, "errmsg") }
 }
 
-priv fn receive_message(t: Transport, limits: WireLimits, deadline: u64) -> Vec<u8>
+priv fn receive_message(mut t: Transport, limits: WireLimits, deadline: u64) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -101,6 +103,7 @@ priv fn receive_message(t: Transport, limits: WireLimits, deadline: u64) -> Vec<
         NetError.Write { reason } => fail Error.Net { error: NetError.Write { reason: reason.clone() } },
         NetError.Closed => fail Error.Net { error: NetError.Closed },
         NetError.TimedOut => fail Error.Net { error: NetError.TimedOut },
+        NetError.Tls { reason } => fail Error.Net { error: NetError.Tls { reason: reason.clone() } },
         other => fail wire_failure(other),
     }
 }
@@ -121,7 +124,7 @@ priv fn request_bytes(command: Message, request_id: u32, limits: WireLimits) -> 
 /// Sends a request and reads its reply, without judging the reply's `ok`. Any failure here means
 /// the connection can no longer be used.
 priv fn exchange(
-    t: Transport,
+    mut t: Transport,
     request: [u8],
     request_id: u32,
     limits: WireLimits,
@@ -132,7 +135,7 @@ priv fn exchange(
 {
     let sent = try t.send(request, deadline)
     if sent is .Err(error) { fail Error.Net { error } }
-    let raw: Vec<u8> = receive_message(t, limits, deadline)?
+    let raw: Vec<u8> = receive_message(mut t, limits, deadline)?
     let decoded = try Received.decode(raw.view_of(), limits)
     match decoded {
         .Ok(reply) => {
@@ -188,19 +191,28 @@ priv fn server_info(reply: mongo.bson.Document) -> ServerInfo {
 ///
 /// `OP_MSG` needs wire version 6 (MongoDB 3.6); an older server fails `Unexpected`.
 pub fn Connection.open(options: Options) -> Connection
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { Error }
 {
     let deadline = deadline_after(options.connect_timeout_ms)
     let dialed: Result<Transport, NetError> = try Transport.connect(options.host, options.port, deadline)
-    let transport: Transport = match move dialed {
+    let plain: Transport = match move dialed {
         .Ok(t) => t,
         .Err(error) => fail Error.Net { error },
+    }
+    let transport: Transport = if options.tls is .Some(settings) {
+        let secured: Result<Transport, NetError> = try plain.secure(settings, options.host, deadline)
+        match move secured {
+            .Ok(t) => t,
+            .Err(error) => fail Error.Net { error },
+        }
+    } else {
+        plain
     }
     let limits = WireLimits.standard()
     let greeted: Result<mongo.bson.Document, Error> = try {
         let request = request_bytes(Message { body: hello_command(options.app_name) }, 1u32, limits)?
-        let reply = exchange(transport, request.view_of(), 1u32, limits, deadline)?
+        let reply = exchange(mut transport, request.view_of(), 1u32, limits, deadline)?
         checked(reply)?
     }
     match greeted {
@@ -330,7 +342,7 @@ priv fn run_command(mut c: Connection, database: str, command: mongo.bson.Docume
     c.next_id = if id == 0x7fff_ffffu32 { 1u32 } else { id + 1u32 }
     let request = request_bytes(Message { body, sequences }, id, c.limits)?
     let deadline = deadline_after(c.timeout_ms)
-    let answered: Result<mongo.bson.Document, Error> = try exchange(c.transport, request.view_of(), id, c.limits, deadline)
+    let answered: Result<mongo.bson.Document, Error> = try exchange(mut c.transport, request.view_of(), id, c.limits, deadline)
     match answered {
         .Ok(reply) => checked(reply.clone())?,
         .Err(error) => {

@@ -1,0 +1,132 @@
+/// TLS against a scripted server on the loopback interface.
+///
+/// The certificates below are throwaway test data: a private key in a public repository protects
+/// nothing. The server's certificate is for 127.0.0.1 only and expires in a hundred years.
+namespace mongo
+
+priv const TEST_CA: str = "-----BEGIN CERTIFICATE-----\nMIIBozCCAUmgAwIBAgIUOTpKsCqlgXX0VsYlbW76iatFVxowCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTYmxvb2QtbW9uZ28gdGVzdCBDQTAgFw0yNjEyMzAxNjIwNDZa\nGA8yMTI2MTIwNjE2MjA0NlowHjEcMBoGA1UEAwwTYmxvb2QtbW9uZ28gdGVzdCBD\nQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABM8fb4ylfBnKt6eAx+1RbE/6JlIg\nr6JolO4wSjKBlIwwTdk5WZFdfxLLnZiUM/734HDgj5XskTPe8vuz/Kje3L6jYzBh\nMB0GA1UdDgQWBBRCxbwWVjee3jeb8J/1UqoOZz1CpTAfBgNVHSMEGDAWgBRCxbwW\nVjee3jeb8J/1UqoOZz1CpTAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB\nBjAKBggqhkjOPQQDAgNIADBFAiAdEVFdSEVQcZ3cNWBNvBNXDm8Zh1Eii7Zq/tKO\n9PlUOgIhAJa5jA1xr8cn6ZkRN2L2UXc+/JEMDxShxcFmfW20ju66\n-----END CERTIFICATE-----\n";
+priv const TEST_OTHER_CA: str = "-----BEGIN CERTIFICATE-----\nMIIBhTCCASugAwIBAgIUaeQDXk8vHMMo8drrJccl+WDng4EwCgYIKoZIzj0EAwIw\nEDEOMAwGA1UEAwwFb3RoZXIwHhcNMjYxMjMwMTYxOTI1WhcNMjcwMTA2MTYxOTI1\nWjAQMQ4wDAYDVQQDDAVvdGhlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABPKH\nuvpqX9XhhL0T3dyQPs/kk0A5tj1bJEWbXazBdDFK80yJkGHYD51NOlqCVKpkrQll\nQb1m+UdSd1P3hoqf6YGjYzBhMB0GA1UdDgQWBBSddryxdH2p2OADopgARwi4IN+H\nFzAfBgNVHSMEGDAWgBSddryxdH2p2OADopgARwi4IN+HFzAPBgNVHRMBAf8EBTAD\nAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggqhkjOPQQDAgNIADBFAiEA9jMJnSYKJqqD\nTi6ekZaBQahleIsKrPd8kQ0fPDmhONECICjsHumdGNBfRrGFBohLe+xY3H7IzaKh\neUNPDh/z3NHr\n-----END CERTIFICATE-----\n";
+priv const TEST_CERT: str = "-----BEGIN CERTIFICATE-----\nMIIBtzCCAVygAwIBAgIUHtLN17rso4yj4nI/BjBW9jmiJUMwCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTYmxvb2QtbW9uZ28gdGVzdCBDQTAgFw0yNjEyMzAxNjIwNDZa\nGA8yMTI2MTIwNjE2MjA0NlowDzENMAsGA1UEAwwEdGVzdDBZMBMGByqGSM49AgEG\nCCqGSM49AwEHA0IABAOMXyr0lsKZMzZ3LYjLK5fu38OlXyKtlxtzBrYjR9YctGYG\nlOZJuqSg+93WC2jFIYjZsPb0gX5zYpA9WMNX4VKjgYQwgYEwCQYDVR0TBAIwADAO\nBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwDwYDVR0RBAgwBocE\nfwAAATAdBgNVHQ4EFgQU9BBcnstfxI5a4wEPb4UqoGCrloUwHwYDVR0jBBgwFoAU\nQsW8FlY3nt43m/Cf9VKqDmc9QqUwCgYIKoZIzj0EAwIDSQAwRgIhAKnwIaO6pWv9\n5JhnnT7QD1R3tzYNdvfUqJBmvow2cSMZAiEA6iWa0QNpbeg8UTuUforr4Gz/X10L\nNIdZnvZT5PvgL8I=\n-----END CERTIFICATE-----\n";
+priv const TEST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgeQd7pOrebqFxyZ9y\n7fT6SInQ+8dIQIJOAb8eehWXRKyhRANCAAQDjF8q9JbCmTM2dy2IyyuX7t/DpV8i\nrZcbcwa2I0fWHLRmBpTmSbqkoPvd1gtoxSGI2bD29IF+c2KQPVjDV+FS\n-----END PRIVATE KEY-----\n";
+
+priv fn identity() -> tls.TlsServer {
+    let names: Vec<str> = ["localhost"]
+    let loaded = try tls.ServerIdentity.from_pem(std.bytes.of_str(TEST_CERT), std.bytes.of_str(TEST_KEY), move names)
+    match move loaded {
+        .Ok(id) => {
+            let identities: Vec<tls.ServerIdentity> = []
+            identities.push(move id)
+            let built = try tls.TlsServer.from_config(tls.ServerConfig { identities, fallback: .Some(0u64) })
+            match move built {
+                .Ok(server) => server,
+                .Err(_) => { assert false
+                             identity() }
+            }
+        }
+        .Err(_) => { assert false
+                     identity() }
+    }
+}
+
+/// Accepts one connection, speaks TLS, and answers each request with the next reply.
+priv fn serve_tls(listener: std.os.Fd, replies: Vec<str>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let server = identity()
+    defer server.close()
+    let answered: u64 = 0u64
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    match move accepted {
+        .Some(fd) => {
+            let ready = try std.sys.Net.set_nonblocking(fd, true)
+            if ready is .Err(_) {
+                std.sys.Net.close(move fd) ?? ()
+            } else {
+                let seed: [u8; 32] = [7u8; 32]
+                let started = tls.io.Handshake.server_manual(server, move fd, seed)
+                loop (hs: tls.io.Handshake = started) {
+                    let step: Option<tls.io.Drive> = try hs.advance()
+                    let drive: tls.io.Drive = step ?? break
+                    match move drive {
+                        .Open { stream } => {
+                            let t = Transport { link: Link.Tls(move stream) }
+                            defer t.close()
+                            for reply in replies {
+                                let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(2_000u64))
+                                let raw: Vec<u8> = got ?? break
+                                let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+                                let request = decoded ?? break
+                                let body = mongo.bson.Document.from_json(reply) ?? mongo.bson.Document.new()
+                                let m = Message { body }
+                                let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+                                let _ = try t.send(out.view_of(), deadline_after(2_000u64))
+                                answered = answered + 1u64
+                            }
+                            break
+                        }
+                        .Waiting { hs: next } => {
+                            std.sys.Clock.sleep(std.time.millis(1))
+                            continue(next)
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    answered
+}
+
+priv const TLS_HELLO: str = "{\"ok\":1,\"maxWireVersion\":21}";
+
+/// Connects with `settings` to a TLS server and pings once.
+priv fn tls_session(settings: TlsOptions) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    scope {
+        let running = fork { serve_tls(listener, [TLS_HELLO, "{\"ok\":1}"]) }
+        let opened: Result<Connection, Error> = try Connection.open(Options { port, timeout_ms: 3_000u64, connect_timeout_ms: 3_000u64, tls: .Some(TlsOptions { ca_pem: settings.ca_pem.clone(), server_name: settings.server_name.clone() }) })
+        match move opened {
+            .Ok(c) => {
+                let pinged: Result<(), Error> = try c.ping()
+                report.push(show(pinged))
+                c.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        let _ = running.join_ok()
+    }
+    report
+}
+
+test "tls: handshake, hello and a command over an encrypted connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert tls_session(TlsOptions { ca_pem: TEST_CA })? == "ok"
+    }
+}
+
+test "tls: a certificate from an unknown authority is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = tls_session(TlsOptions { ca_pem: TEST_OTHER_CA })?
+        assert got == "Error.Net { error: NetError.Tls { reason: Error.Cert { fault: CertError.UnknownIssuer, depth: 0 } } }"
+    }
+}
+
+test "tls: a certificate for another name is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = tls_session(TlsOptions { ca_pem: TEST_CA, server_name: "db.example.com" })?
+        assert got == "Error.Net { error: NetError.Tls { reason: Error.Cert { fault: CertError.NameMismatch, depth: 0 } } }"
+    }
+}
+
+test "tls: a CA file without certificates is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = tls_session(TlsOptions { ca_pem: "not a certificate" })?
+        assert got == "Error.Net { error: NetError.Tls { reason: there are no certificates to trust } }"
+    }
+}

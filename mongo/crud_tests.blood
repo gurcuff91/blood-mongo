@@ -17,7 +17,7 @@ priv fn record(listener: std.os.Fd, replies: Vec<str>) -> Vec<str>
     match move accepted {
         .Some(fd) => {
             let ready = try std.sys.Net.set_nonblocking(fd, true)
-            let t = Transport { fd }
+            let t = Transport.plain(move fd)
             defer t.close()
             if ready is .Ok(_) {
                 for reply in replies {
@@ -47,7 +47,7 @@ priv fn hello(batch: u64, message: u64) -> str {
 }
 
 priv fn connect(port: u16) -> Connection
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { Error }
 {
     Connection.open(Options { port, timeout_ms: 2_000u64 })?
@@ -82,7 +82,7 @@ priv fn inserted(c_result: Result<WriteResult, Error>) -> str {
 
 /// Runs one insert of `n` documents and returns the outcome and the requests after `hello`.
 priv fn insert_session(n: u64, ordered: bool, move replies: Vec<str>) -> str
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed }
 {
     let listener = listen_loopback()?
@@ -158,7 +158,7 @@ priv fn cursor_reply(id: u64, key: str, items: str) -> str {
 
 /// Opens a find, reads `take` documents, closes, and returns everything after `hello`.
 priv fn find_session(take: u64, move replies: Vec<str>) -> str
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed }
 {
     let listener = listen_loopback()?

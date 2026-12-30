@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `mongo`: TLS 1.3 (`Options.tls`, `TlsOptions`, `NetError.Tls`), over Blood's unaudited `tls` and
+  `tls.io` packages. The certificate is always verified.
+- `examples/tls.blood`.
+
+### Changed
+- `mongo` now depends on `tls` and `tls.io` and needs the `Fs` capability (to read the system's
+  root certificates), so installing it asks for more approvals.
+
 ## [0.2.0] - 2026-12-30
 
 First release of the `mongo` driver. It has no TLS yet: use it only on a network you trust.

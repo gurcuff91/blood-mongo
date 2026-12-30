@@ -5,7 +5,7 @@ MongoDB for the [Blood](https://github.com/anomalyco/blood) programming language
 | Package | What it is | Status |
 |---|---|---|
 | `mongo.bson` (`bson/`) | BSON codec, typed mapping, Extended JSON, ObjectId, UUID, Decimal128 | usable |
-| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation and `SCRAM-SHA-256`; no TLS yet |
+| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation, `SCRAM-SHA-256` and TLS 1.3 (unaudited) |
 
 Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed with Blood 0.0.25.
 
@@ -74,8 +74,8 @@ let query = mongo.bson.Document.from_json("{\"age\":{\"$$gt\":21}}")?   // `$$` 
 
 ## Driver
 
-The driver has CRUD, aggregation, cursors, `SCRAM-SHA-256` authentication and `command` for
-anything else. It has **no TLS yet**, so use it only on a network you trust:
+The driver has CRUD, aggregation, cursors, `SCRAM-SHA-256` authentication, TLS and `command` for
+anything else:
 
 ```blood
 provide { std.sys.Host } {
@@ -96,6 +96,21 @@ let c = mongo.Connection.open(mongo.Options { credential: .Some(credential) })?
 
 Only `SCRAM-SHA-256` is supported (MongoDB 4.0 or later). Passwords are used as UTF-8 without
 SASLprep, because `std` does not have it.
+
+### TLS
+
+Without `tls`, everything travels in the clear. With it, the server's certificate is always
+verified:
+
+```blood
+let options = mongo.Options { host: "db.example.com", tls: .Some(mongo.TlsOptions {}), credential: .Some(credential) }
+```
+
+`TlsOptions.ca_pem` trusts a private CA instead of the system's roots, and `server_name` sets the
+name the certificate must carry when it differs from `host`. Only TLS 1.3 is spoken, and there are
+no client certificates.
+
+> **Blood's TLS is early pre-alpha and unaudited. Do not rely on it to protect real data.**
 
 | On a `Connection` | |
 |---|---|

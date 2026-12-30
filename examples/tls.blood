@@ -1,0 +1,48 @@
+/// `blood run examples.tls.main`, against a server that requires TLS. Reads `MONGO_PORT`,
+/// `MONGO_HOST`, `MONGO_CA` (path of a PEM file; empty uses the system's roots) and
+/// `MONGO_TLS_NAME` from the environment.
+namespace examples.tls
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback.clone()
+}
+
+pub fn main() fails { mongo.Error, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let ca_path = setting("MONGO_CA", "")
+        let ca_pem: str = if ca_path == "" { "" } else { std.sys.Fs.read_text(ca_path)? }
+        let port: Option<u64> = try std.num.parse_u64(setting("MONGO_PORT", "27017"))
+        let options = mongo.Options {
+            host: setting("MONGO_HOST", "127.0.0.1"),
+            port: (port ?? 27017u64).to_u16(),
+            connect_timeout_ms: 5_000,
+            tls: if setting("MONGO_PLAIN", "") == "" {
+                Option.Some(mongo.TlsOptions { ca_pem, server_name: setting("MONGO_TLS_NAME", "") })
+            } else { Option.None },
+        }
+        let opened: Result<mongo.Connection, mongo.Error> = try mongo.Connection.open(options)
+        match move opened {
+            .Ok(c) => {
+                defer c.close()
+                c.ping()?
+                // A few megabytes each way, so messages span many TLS records.
+                let text: str = "0123456789abcdef"
+                for _ in 0..18u64 { let copy = text.clone()
+                                    text.push(copy) }
+                let big = mongo.bson.Document.new().with("echo", mongo.bson.Value.String(text.clone()))
+                let pipeline: Vec<mongo.bson.Document> = [
+                    mongo.bson.Document.new().with("$$documents", mongo.bson.Value.Array([mongo.bson.Value.Document(big)])),
+                ]
+                let command = mongo.bson.Document.new()
+                    .with("aggregate", mongo.bson.Value.Int32(1))
+                    .with("pipeline", mongo.bson.Value.Array([mongo.bson.Value.Document(pipeline[0].clone())]))
+                    .with("cursor", mongo.bson.Value.Document(mongo.bson.Document.new()))
+                let reply = c.command("admin", command)?
+                let size = reply.to_bytes() ?? []
+                let n = size.len()
+                std.sys.Stdio.eprintln("secure ping ok, echoed ${n} bytes")
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("refused: $e") }
+        }
+    }
+}

@@ -1,8 +1,11 @@
-/// A TCP connection that sends and receives `OP_MSG` messages, each call bounded by a deadline.
+/// A TCP connection, plain or TLS 1.3, that sends and receives `OP_MSG` messages, each call bounded
+/// by a deadline.
 namespace mongo
 
 priv const READ_CHUNK: u64 = 65_536;
 priv const POLL_SLICE_NS: u64 = 100_000_000;
+/// The most plaintext given to TLS at once: one record.
+priv const TLS_CHUNK: u64 = 16_384;
 
 /// Why the network failed. After any of these the connection must be closed.
 @derive(Eq, Show)
@@ -15,11 +18,32 @@ pub enum NetError {
     /// The server closed the connection before a whole message arrived.
     Closed,
     TimedOut,
+    /// The TLS handshake or a record failed, including a certificate that does not check out.
+    Tls { reason: str },
+}
+
+/// How to verify the server. Verification cannot be turned off.
+@derive(Eq, Show)
+pub struct TlsOptions {
+    /// PEM certificates to trust instead of the system's, for a private CA.
+    pub ca_pem: str = "",
+    /// The name the certificate must carry. Empty means the host connected to.
+    pub server_name: str = "",
+}
+
+priv linear enum Link {
+    Plain(std.os.Fd),
+    Tls(tls.io.Stream),
 }
 
 /// An open socket in non-blocking mode. `linear`: it must be closed.
 pub linear struct Transport {
-    priv fd: std.os.Fd,
+    priv link: Link,
+}
+
+/// A connection over a socket already in non-blocking mode.
+fn Transport.plain(move fd: std.os.Fd) -> Transport {
+    Transport { link: Link.Plain(move fd) }
 }
 
 /// The monotonic time `timeout_ms` from now; `0` means no limit.
@@ -76,7 +100,7 @@ pub fn Transport.connect(host: str, port: u16, deadline: u64) -> Transport
                     std.sys.Net.close(move fd) ?? ()
                     fail NetError.Connect { reason: "${e}" }
                 }
-                return Transport { fd }
+                return Transport.plain(move fd)
             }
             .Err(e) => {
                 if e.kind is .TimedOut { fail NetError.TimedOut }
@@ -87,10 +111,102 @@ pub fn Transport.connect(host: str, port: u16, deadline: u64) -> Transport
     fail NetError.Connect { reason }
 }
 
-/// Closes the socket. A failure to close is ignored: the connection is being discarded.
+/// Closes the socket, telling a TLS peer first. A failure to close is ignored: the connection is
+/// being discarded.
 pub fn Transport.close(move t: Transport) needs { std.sys.Net } {
-    let Transport { fd } = move t
-    std.sys.Net.close(move fd) ?? ()
+    let Transport { link } = move t
+    match move link {
+        .Plain(fd) => { std.sys.Net.close(move fd) ?? () }
+        .Tls(stream) => { let _ = stream.shutdown_write().close() }
+    }
+}
+
+priv fn trust_store(options: TlsOptions) -> tls.TrustStore needs { std.sys.TlsRoots } fails { NetError } {
+    let loaded: Result<tls.TrustStore, tls.Error> = if options.ca_pem == "" {
+        try tls.TrustStore.system()
+    } else {
+        try tls.TrustStore.from_pem(std.bytes.of_str(options.ca_pem))
+    }
+    let roots: tls.TrustStore = match move loaded {
+        .Ok(r) => r,
+        .Err(e) => fail NetError.Tls { reason: "${e}" },
+    }
+    if roots.len() == 0u64 { fail NetError.Tls { reason: "there are no certificates to trust" } }
+    roots
+}
+
+priv fn client_config(options: TlsOptions, host: str) -> tls.ClientConfig needs { std.sys.TlsRoots } fails { NetError } {
+    let name: str = if options.server_name == "" { host.clone() } else { options.server_name.clone() }
+    let parsed: Result<tls.ServerName, tls.BadServerName> = try tls.ServerName.parse(name)
+    let server_name: tls.ServerName = match move parsed {
+        .Ok(n) => n,
+        .Err(e) => fail NetError.Tls { reason: "${e}" },
+    }
+    tls.ClientConfig { server_name, roots: trust_store(options)? }
+}
+
+priv fn tls_seed() -> [u8; 32] needs { std.sys.Random } fails { NetError } {
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(32u64)
+    let bytes: Vec<u8> = match drawn {
+        .Ok(b) => b.clone(),
+        .Err(_) => fail NetError.Tls { reason: "the system has no random bytes to give" },
+    }
+    if bytes.len() != 32u64 { fail NetError.Tls { reason: "the system gave too few random bytes" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = bytes[i] }
+    seed
+}
+
+/// Runs the handshake over a connected, non-blocking socket, which it closes on failure.
+priv fn handshake(move fd: std.os.Fd, move config: tls.ClientConfig, seed: [u8; 32], deadline: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let first = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+    loop (hs: tls.io.Handshake = first) {
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        let drive: tls.io.Drive = match move step {
+            .Ok(d) => d,
+            .Err(e) => fail NetError.Tls { reason: "${e}" },
+        }
+        match move drive {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => {
+                let want = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                let ready: Result<(), NetError> = try wait_ready(next.borrow_fd(), want, deadline)
+                if ready is .Err(e) {
+                    next.close()
+                    fail e.clone()
+                }
+                continue(next)
+            }
+        }
+    }
+}
+
+/// Turns a plain connection into a TLS one. On failure the socket is closed.
+pub fn Transport.secure(move t: Transport, options: TlsOptions, host: str, deadline: u64) -> Transport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { NetError }
+{
+    let Transport { link } = move t
+    let fd: std.os.Fd = match move link {
+        .Plain(raw) => raw,
+        .Tls(stream) => return Transport { link: Link.Tls(move stream) },
+    }
+    let prepared: Result<(tls.ClientConfig, [u8; 32]), NetError> = try {
+        (client_config(options, host)?, tls_seed()?)
+    }
+    match move prepared {
+        .Ok(ready) => {
+            let (config, seed) = move ready
+            Transport { link: Link.Tls(handshake(move fd, move config, seed, deadline)?) }
+        }
+        .Err(e) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e.clone()
+        }
+    }
 }
 
 priv fn would_block(e: std.sys.IoError) -> bool {
@@ -100,7 +216,7 @@ priv fn would_block(e: std.sys.IoError) -> bool {
 }
 
 /// Sleeps until the socket is ready for `want`, the deadline passes or the task is cancelled.
-priv fn wait_ready(t: Transport, want: std.sys.Interest, deadline: u64)
+priv fn wait_ready(fd: std.os.BorrowedFd, want: std.sys.Interest, deadline: u64)
     needs { std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
@@ -110,7 +226,7 @@ priv fn wait_ready(t: Transport, want: std.sys.Interest, deadline: u64)
         .Err(e) => fail NetError.Read { reason: "${e}" },
     }
     defer std.sys.Poll.close(mut poll) ?? ()
-    let added = try std.sys.Poll.register_fd(mut poll, t.fd.borrow(), std.sys.Token { raw: 1 }, want)
+    let added = try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, want)
     if added is .Err(e) { fail NetError.Read { reason: "${e}" } }
     let events: Vec<std.sys.PollEvent> = []
     while true {
@@ -131,55 +247,175 @@ priv fn wait_ready(t: Transport, want: std.sys.Interest, deadline: u64)
     }
 }
 
-/// Writes all of `bytes`.
-pub fn Transport.send(t: Transport, bytes: [u8], deadline: u64)
+priv fn plain_send(fd: std.os.Fd, bytes: [u8], deadline: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
     let empty: [u8; 0] = []
     let at: u64 = 0u64
     while at < bytes.len() {
-        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(t.fd, bytes[at..], empty)
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(fd, bytes[at..], empty)
         match sent {
             .Ok(n) => {
                 if n == 0u64 { fail NetError.Write { reason: "no progress" } }
                 at = at + n
             }
             .Err(e) => {
-                if would_block(e) { wait_ready(t, std.sys.Interest.of(.Writable), deadline)? }
+                if would_block(e) { wait_ready(fd.borrow(), std.sys.Interest.of(.Writable), deadline)? }
                 else if !e.is_interrupted() { fail NetError.Write { reason: "${e}" } }
             }
         }
     }
 }
 
+priv struct TlsStep {
+    priv moved: u64,
+    priv ended: bool,
+    priv failure: str,
+}
+
+priv fn step_of(flow: tls.io.Flow) -> TlsStep {
+    match flow {
+        .Moved { n } => TlsStep { moved: n, ended: false, failure: "" },
+        .Blocked => TlsStep { moved: 0u64, ended: false, failure: "" },
+        .Ended => TlsStep { moved: 0u64, ended: true, failure: "" },
+        .Failed { error } => TlsStep { moved: 0u64, ended: false, failure: "${error}" },
+    }
+}
+
+/// Encrypts and writes all of `bytes`, waiting for the socket whenever it is full.
+priv fn tls_send(mut link: Link, bytes: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let at: u64 = 0u64
+    while true {
+        let held = move link
+        match move held {
+            .Plain(fd) => {
+                link = Link.Plain(move fd)
+                fail NetError.Write { reason: "not a TLS connection" }
+            }
+            .Tls(stream) => {
+                let waiting = stream.wants_write()
+                if at >= bytes.len() && !waiting {
+                    link = Link.Tls(move stream)
+                    return
+                }
+                let chunk = std.num.min<u64>(TLS_CHUNK, bytes.len() - at)
+                let (next, flow) = if chunk == 0u64 {
+                    let flushed = stream.flush()
+                    let done: tls.io.Flow = match flushed {
+                        .Done => tls.io.Flow.Moved { n: 0u64 },
+                        .Pending => tls.io.Flow.Blocked,
+                        .Failed { error } => tls.io.Flow.Failed { error },
+                    }
+                    (stream, done)
+                } else {
+                    stream.write(bytes[at..(at + chunk)])
+                }
+                let step = step_of(flow)
+                let blocked = next.wants_write()
+                let ready: Result<(), NetError> = if blocked && step.failure == "" && !step.ended {
+                    try wait_ready(next.borrow_fd(), std.sys.Interest.of(.Writable), deadline)
+                } else {
+                    .Ok(())
+                }
+                link = Link.Tls(move next)
+                if step.failure != "" { fail NetError.Write { reason: step.failure.clone() } }
+                if step.ended { fail NetError.Closed }
+                if ready is .Err(e) { fail e.clone() }
+                at = at + step.moved
+            }
+        }
+    }
+}
+
+/// Writes all of `bytes`.
+pub fn Transport.send(mut t: Transport, bytes: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if t.link is .Plain(fd) {
+        plain_send(fd, bytes, deadline)?
+        return
+    }
+    tls_send(mut t.link, bytes, deadline)?
+}
+
 /// Appends to `into` until it holds `wanted` bytes.
-priv fn fill(t: Transport, mut into: std.bytes.Bytes, wanted: u64, deadline: u64)
+priv fn plain_fill(fd: std.os.Fd, mut into: std.bytes.Bytes, wanted: u64, deadline: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
     while into.len() < wanted {
         // Room is taken as data arrives, so a declared length alone reserves nothing.
         let step = std.num.min<u64>(wanted - into.len(), READ_CHUNK)
-        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(t.fd, mut into, step)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, step)
         match got {
             .Ok(n) => { if n == 0u64 { fail NetError.Closed } }
             .Err(e) => {
-                if would_block(e) { wait_ready(t, std.sys.Interest.of(.Readable), deadline)? }
+                if would_block(e) { wait_ready(fd.borrow(), std.sys.Interest.of(.Readable), deadline)? }
                 else if !e.is_interrupted() { fail NetError.Read { reason: "${e}" } }
             }
         }
     }
 }
 
+/// Appends at least up to `wanted` bytes of plaintext. A TLS record may carry more than asked; the
+/// message decoder refuses any excess.
+priv fn tls_fill(mut link: Link, mut into: std.bytes.Bytes, wanted: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    while into.len() < wanted {
+        let held = move link
+        match move held {
+            .Plain(fd) => {
+                link = Link.Plain(move fd)
+                fail NetError.Read { reason: "not a TLS connection" }
+            }
+            .Tls(stream) => {
+                let (next, flow) = stream.read(mut into)
+                let step = step_of(flow)
+                let ready: Result<(), NetError> = if step.moved == 0u64 && step.failure == "" && !step.ended {
+                    let want = if next.wants_write() {
+                        std.sys.Interest.of(.Readable).with(.Writable)
+                    } else {
+                        std.sys.Interest.of(.Readable)
+                    }
+                    try wait_ready(next.borrow_fd(), want, deadline)
+                } else {
+                    .Ok(())
+                }
+                link = Link.Tls(move next)
+                if step.failure != "" { fail NetError.Read { reason: step.failure.clone() } }
+                if step.ended { fail NetError.Closed }
+                if ready is .Err(e) { fail e.clone() }
+            }
+        }
+    }
+}
+
+priv fn fill(mut t: Transport, mut into: std.bytes.Bytes, wanted: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if t.link is .Plain(fd) {
+        plain_fill(fd, mut into, wanted, deadline)?
+        return
+    }
+    tls_fill(mut t.link, mut into, wanted, deadline)?
+}
+
 /// Reads one whole message. The header is checked before the rest is read.
-pub fn Transport.receive(t: Transport, limits: WireLimits, deadline: u64) -> Vec<u8>
+pub fn Transport.receive(mut t: Transport, limits: WireLimits, deadline: u64) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError, WireError }
 {
     let buffer = std.bytes.Bytes.new()
-    fill(t, mut buffer, HEADER_BYTES, deadline)?
+    fill(mut t, mut buffer, HEADER_BYTES, deadline)?
     let header = Header.decode(buffer.view_of(), limits)?
-    fill(t, mut buffer, header.length.to_u64(), deadline)?
+    fill(mut t, mut buffer, header.length.to_u64(), deadline)?
     std.bytes.Bytes.into_vec(move buffer)
 }

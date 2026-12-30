@@ -73,7 +73,7 @@ priv fn step(text: str, done: bool) -> str {
 /// Authenticates with the RFC's nonce against a server giving `replies`, and returns the outcome
 /// and how many requests followed `hello`.
 priv fn conversation(move replies: Vec<str>) -> str
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed }
 {
     let listener = listen_loopback()?

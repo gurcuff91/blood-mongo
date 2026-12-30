@@ -27,8 +27,11 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] A typed cursor, so each document decodes into a struct as it is read.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
-- [ ] Phase 7: TLS, connection pool, `mongodb://` and `mongodb+srv://` URIs, `Mongo.Stub` layer
-      for tests without a server.
+- [ ] Phase 7: connection pool, `mongodb://` and `mongodb+srv://` URIs (`std` cannot look up `SRV`
+      or `TXT` records, so `+srv` needs a small DNS client), `Mongo.Stub` layer for tests without a
+      server.
+- [ ] TLS follow-ups: client certificates (X.509), TLS 1.2 if a server needs it (`tls` has only
+      1.3), and a test against MongoDB Atlas.
 - [ ] Wire compression (snappy, zstd) and OP_COMPRESSED.
 - [ ] Transactions, change streams, GridFS, aggregation helpers, index management.
 - [ ] Retryable reads and writes, server selection, replica sets and sharded clusters.

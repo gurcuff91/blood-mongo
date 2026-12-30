@@ -2,7 +2,11 @@
 Package {
     name: "mongo"
     version: "0.2.0"
-    caps: [.Net, .Clock, .Random]
-    test_caps: [.Net, .Clock, .Random, .Scheduler]
-    deps: [Dep { name: "mongo.bson", caps: [.Clock, .Random] }]
+    caps: [.Net, .Clock, .Random, .Fs]
+    test_caps: [.Net, .Clock, .Random, .Fs, .Scheduler]
+    deps: [
+        Dep { name: "mongo.bson", caps: [.Clock, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
 }
