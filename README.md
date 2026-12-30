@@ -11,7 +11,7 @@ Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed
 
 ## Install
 
-The driver, which brings `mongo.bson`, `pool`, `tls` and `tls.io` with it. Add this to your
+The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to your
 `package.blood`, then run `blood pkg lock`:
 
 ```blood
@@ -117,12 +117,33 @@ let found: Result<u64, mongo.Error> = client.with({ mut c => try c.count_documen
 ```
 
 `+srv` turns TLS on. Supported options: `authSource`, `appName`, `replicaSet`, `tls`/`ssl`,
-`tlsCAFile`, `connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize` and `directConnection`. An option
+`tlsCAFile`, `connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize`, `waitQueueTimeoutMS` and `directConnection`. An option
 this driver does not implement is **refused**, not ignored.
 
 The client looks for the primary when it opens a connection, and replaces a broken one. It does not
-monitor the cluster, retry operations or read from secondaries by itself, and one `Client` is used by
-one task at a time.
+monitor the cluster, retry operations or read from secondaries by itself.
+
+### Sharing a client between tasks
+
+One `Client` serves many tasks. Each `with` takes a connection, opening one if fewer than
+`maxPoolSize` (10 by default, at most 10000) exist, and waits for one when all are in use. After
+`waitQueueTimeoutMS` (10000 by default, `0` waits without limit) it fails with
+`ClientError.PoolExhausted`. Provide `std.tasks.PoolTasks` to run the tasks:
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks } {
+    let client = mongo.Client.connect(uri, mongo.ClientOptions {})?
+    scope {
+        let running: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+        for _ in 0..100u64 { running.push(fork { count_users(client) }) }
+        for t in move running { let _ = t.join_ok() }
+    }
+    client.close()
+}
+```
+
+Here `count_users` is your function calling `client.with`. Finish any cursor inside `with`, and do
+not call `with` again from inside it: with a small pool, every task could end up waiting for another.
 
 ### TLS
 

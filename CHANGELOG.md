@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `mongo`: one `Client` can be shared by many tasks.
+- `waitQueueTimeoutMS` and `ClientOptions.wait_queue_timeout_ms` (default 10000, `0` waits without
+  limit).
+
+### Changed
+- When every connection is in use, `Client.check_out` and `with` now wait for one instead of failing
+  at once with `PoolExhausted`.
+- `maxPoolSize` must be from 1 to 10000.
+
+### Removed
+- The dependency on Blood's `pool` package.
+
 ## [0.4.0] - 2026-12-30
 
 Connection strings, `mongodb+srv://` and a connection pool. `mongo.bson` has no API changes since 0.1.0.

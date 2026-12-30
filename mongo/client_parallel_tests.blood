@@ -1,0 +1,167 @@
+/// One client shared by many tasks, against a scripted server that serves connections at once.
+namespace mongo
+
+/// Answers every request on one socket until the client closes it. `delay_ms` holds each command,
+/// not the handshake. Returns the commands answered.
+priv fn converse(move fd: std.os.Fd, delay_ms: i64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let ready = try std.sys.Net.set_nonblocking(fd, true)
+    let t = Transport.plain(move fd)
+    defer t.close()
+    let answered: u64 = 0u64
+    if ready is .Err(_) { return 0u64 }
+    let first = true
+    while true {
+        let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(5_000u64))
+        let raw: Vec<u8> = got ?? break
+        let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+        let request = decoded ?? break
+        if !first { std.sys.Clock.sleep(std.time.millis(delay_ms)) }
+        let m = Message { body: mongo.bson.Document.from_json(PRIMARY) ?? mongo.bson.Document.new() }
+        let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+        let _ = try t.send(out.view_of(), deadline_after(5_000u64))
+        if !first { answered = answered + 1u64 }
+        first = false
+    }
+    answered
+}
+
+/// Accepts exactly `count` connections, serving them concurrently. Returns the commands answered
+/// by all of them.
+priv fn accept_one(listener: std.os.Fd, delay_ms: i64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    match move accepted {
+        .Some(fd) => converse(move fd, delay_ms),
+        .None => 0u64,
+    }
+}
+
+/// Accepts exactly `count` connections, serving them concurrently. Returns the commands answered
+/// by all of them.
+priv fn serve_parallel(listener: std.os.Fd, count: u64, delay_ms: i64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    let total: u64 = 0u64
+    scope {
+        let handlers: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+        for _ in 0..count { handlers.push(fork { accept_one(listener, delay_ms) }) }
+        for h in move handlers { total = total + h.join_ok() }
+    }
+    total
+}
+
+priv fn ping_once(client: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let r: Result<Result<(), Error>, ClientError> = try client.with({ mut c => try c.ping() })
+    match r {
+        .Ok(done) => show(done),
+        .Err(e) => "$e",
+    }
+}
+
+priv fn pings(client: Client, tasks: u64) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let ok: u64 = 0u64
+    let other: str = ""
+    scope {
+        let running: Vec<std.tasks.Task<str, std.tasks.NoError>> = []
+        for _ in 0..tasks { running.push(fork { ping_once(client) }) }
+        for t in move running {
+            let outcome = t.join_ok()
+            if outcome == "ok" { ok = ok + 1u64 } else { other = outcome }
+        }
+    }
+    "$ok ok $other"
+}
+
+/// Connects a client limited to `size` to a server that will accept `size` connections.
+priv fn crowd(size: u64, tasks: u64, delay_ms: i64, query: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    scope {
+        let server = fork { serve_parallel(listener, size, delay_ms) }
+        let uri = "mongodb://127.0.0.1:${port}/?maxPoolSize=${size}${query}"
+        let connected: Result<Client, ClientError> = try Client.connect(uri, ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                let started = std.sys.Clock.now()
+                report.push(pings(client, tasks))
+                let ms = (std.sys.Clock.now() - started) / 1_000_000u64
+                // Not faster than the limit allows.
+                let floor = (tasks / size) * delay_ms.to_u64()
+                report.push(if ms >= floor { "queued" } else { " too fast: ${ms}" })
+                let free = client.permits.len()
+                report.push(", $free free")
+                // Connections the crowd never needed are opened here, so the server can finish.
+                let spare: Vec<Lease> = []
+                for _ in 0..size {
+                    let lent: Result<Lease, ClientError> = try client.check_out()
+                    match move lent {
+                        .Ok(l) => spare.push(l),
+                        .Err(e) => report.push(" $e"),
+                    }
+                }
+                for l in move spare { client.check_in(l) }
+                client.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        let answered = server.join_ok()
+        report.push(", $answered answered")
+    }
+    report
+}
+
+test "client: many tasks share few connections and wait their turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The server accepts four connections and no more, so a fifth would hang the test.
+        let got = crowd(4u64, 40u64, 20i64, "")?
+        assert got == "40 ok queued, 4 free, 40 answered"
+    }
+}
+
+test "client: a single connection serves tasks one at a time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = crowd(1u64, 10u64, 10i64, "")?
+        assert got == "10 ok queued, 1 free, 10 answered"
+    }
+}
+
+test "client: a waitQueueTimeoutMS of zero waits without limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = crowd(1u64, 4u64, 40i64, "&waitQueueTimeoutMS=0")?
+        assert got == "4 ok queued, 1 free, 4 answered"
+    }
+}
+
+test "client: waiting for a connection gives up after waitQueueTimeoutMS" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // One task holds the only connection for 300 ms; the others give up after 50.
+        let got = crowd(1u64, 3u64, 300i64, "&waitQueueTimeoutMS=50")?
+        assert got.contains("1 ok ClientError.PoolExhausted")
+        assert got.contains("1 free, 1 answered")
+    }
+}
+
+test "client: maxPoolSize out of range is refused" {
+    provide { std.sys.Host } {
+        for size in ["0", "10001"] {
+            let r: Result<Client, ClientError> = try Client.connect("mongodb://127.0.0.1:1/?maxPoolSize=${size}", ClientOptions {})
+            match move r {
+                .Ok(c) => { c.close()
+                            assert false }
+                .Err(e) => { assert e == ClientError.Uri { error: UriError.Option { name: "maxPoolSize" } } }
+            }
+        }
+    }
+}

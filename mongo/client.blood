@@ -1,4 +1,8 @@
 /// A pool of connections to one MongoDB deployment, built from a connection string.
+///
+/// One `Client` may be shared by many tasks. Two channels make the pool: `permits` holds one token
+/// per connection allowed, so taking one is the limit and the queue, and `idle` holds the open
+/// connections nobody is using.
 namespace mongo
 
 /// Why a client could not be used.
@@ -8,7 +12,7 @@ pub enum ClientError {
     Seedlist { error: SeedlistError },
     /// No host accepted the connection as a primary. `reason` is the last failure.
     NoPrimary { reason: str },
-    /// Every connection is in use: `max_pool_size` were already checked out.
+    /// No connection came free within `wait_queue_timeout_ms`.
     PoolExhausted,
     Closed,
 }
@@ -16,29 +20,44 @@ pub enum ClientError {
 /// What a client needs beyond the connection string.
 @derive(Copy, Eq)
 pub struct ClientOptions {
-    /// Connections kept open at most. The connection string's `maxPoolSize` wins.
+    /// Connections open at most, from 1 to 10000. The connection string's `maxPoolSize` wins.
     pub max_pool_size: u64 = 10,
+    /// How long to wait for a connection when all are in use. `0` waits without limit. The
+    /// connection string's `waitQueueTimeoutMS` wins.
+    pub wait_queue_timeout_ms: u64 = 10_000,
     /// An idle connection is closed after this long instead of being reused. `0` keeps it.
     pub max_idle_ms: u64 = 60_000,
     /// Accept a server that is not the primary, for reading from a secondary.
     pub any_member: bool = false,
 }
 
-/// Reuses connections. `linear`: close it to release them. One task at a time may use it.
-pub linear struct Client {
+/// Reuses connections. It holds channels, so it must be closed, and tasks may borrow it at once.
+pub struct Client {
     priv hosts: Vec<Host>,
     priv template: Options,
-    priv pool: pool.Pool<Connection>,
+    priv permits: std.sync.Channel<u8>,
+    priv idle: std.sync.Channel<Idle>,
+    /// The index of the host that last qualified, tried first.
+    priv preferred: std.sync.Atomic<u64>,
+    priv max_idle_ns: u64,
+    priv wait_ns: u64,
     priv any_member: bool,
     priv database: str,
+}
+
+/// An open connection waiting to be used.
+priv linear struct Idle {
+    priv connection: Connection,
+    priv since: u64,
 }
 
 /// A connection lent by a client. `linear`: give it back with `Client.check_in`. Most code uses
 /// `Client.with`, which does both.
 pub linear struct Lease {
     priv connection: Connection,
-    priv ticket: pool.LeaseTicket,
 }
+
+priv const MAX_POOL_SIZE: u64 = 10_000;
 
 priv fn settings(uri: Uri, ca_pem: str) -> Options {
     let use_tls: bool = if uri.tls is .Some(on) { on } else { uri.srv }
@@ -76,22 +95,21 @@ priv fn options_for(template: Options, host: Host) -> Options {
     }
 }
 
-/// Connects to the first host that qualifies and returns it first in the list from then on.
-priv fn dial(mut c: Client) -> Connection
+/// Connects to the first host that qualifies, starting with the one that did last time.
+priv fn dial(c: Client) -> Connection
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
     let reason: str = "there are no hosts"
-    for i in 0..c.hosts.len() {
+    let n = c.hosts.len()
+    let first = c.preferred.load(std.sync.Ordering.Relaxed)
+    for k in 0..n {
+        let i = (first + k) % n
         let opened: Result<Connection, Error> = try Connection.open(options_for(c.template, c.hosts[i]))
         match move opened {
             .Ok(connection) => {
                 if c.any_member || connection.server().writable_primary {
-                    if i > 0u64 {
-                        let chosen = c.hosts[i].clone()
-                        c.hosts[i] = c.hosts[0].clone()
-                        c.hosts[0] = chosen
-                    }
+                    c.preferred.store(i, std.sync.Ordering.Relaxed)
                     return connection
                 }
                 connection.close()
@@ -132,20 +150,21 @@ pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
         ca_pem = read ?? fail ClientError.Uri { error: UriError.Option { name: "tlsCAFile" } }
     }
     let size: u64 = resolved.max_pool_size ?? options.max_pool_size
-    let config = pool.Config { max_size: size, idle_ttl_ns: options.max_idle_ms * 1_000_000u64 }
-    let made: Result<pool.Pool<Connection>, pool.Error> = try pool.Pool.new(config)
-    let connections: pool.Pool<Connection> = match move made {
-        .Ok(p) => p,
-        // `maxPoolSize=0` means no limit to MongoDB; a pool here always has one.
-        .Err(_) => fail ClientError.Uri { error: UriError.Option { name: "maxPoolSize" } },
-    }
+    // MongoDB reads `maxPoolSize=0` as no limit; this pool always has one.
+    if size == 0u64 || size > MAX_POOL_SIZE { fail ClientError.Uri { error: UriError.Option { name: "maxPoolSize" } } }
+    let wait_ms: u64 = resolved.wait_queue_timeout_ms ?? options.wait_queue_timeout_ms
     let client = Client {
         hosts: resolved.hosts.clone(),
         template: settings(resolved, ca_pem),
-        pool: connections,
+        permits: std.sync.Channel.new(size),
+        idle: std.sync.Channel.new(size),
+        preferred: std.sync.Atomic.new(0u64),
+        max_idle_ns: std.u64.saturating_mul(options.max_idle_ms, 1_000_000u64),
+        wait_ns: if wait_ms == 0u64 { std.u64.MAX } else { std.u64.saturating_mul(wait_ms, 1_000_000u64) },
         any_member: options.any_member || resolved.direct_connection,
         database: resolved.database.clone(),
     }
+    for _ in 0..size { return_permit(client) }
     let first: Result<Lease, ClientError> = try client.check_out()
     match move first {
         .Ok(lease) => {
@@ -164,30 +183,47 @@ pub fn Client.database(c: Client) -> str {
     c.database.clone()
 }
 
-priv fn close_all(move connections: Vec<Connection>) needs { std.sys.Net } {
-    for connection in move connections { connection.close() }
+priv fn return_permit(c: Client) {
+    // The channel has room for every permit, and is open while the client is borrowed.
+    let _ = c.permits.send(1u8)
 }
 
-/// Lends an idle connection, or opens one if the limit allows.
-pub fn Client.check_out(mut c: Client) -> Lease
+/// The next idle connection that has not sat too long, closing the ones that have.
+priv fn take_idle(c: Client) -> Option<Connection>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    while true {
+        let got: Result<Idle, std.sync.TryRecvError> = c.idle.try_recv()
+        match move got {
+            .Ok(entry) => {
+                let Idle { connection, since } = move entry
+                let age = std.u64.saturating_sub(std.sys.Clock.now(), since)
+                if c.max_idle_ns == 0u64 || age < c.max_idle_ns { return Option.Some(connection) }
+                connection.close()
+            }
+            .Err(_) => break,
+        }
+    }
+    Option.None
+}
+
+/// Lends an idle connection, or opens one if the limit allows, waiting while all are in use.
+pub fn Client.check_out(c: Client) -> Lease
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    close_all(c.pool.drain_retired())
-    let now = std.sys.Clock.now()
-    let got: Result<pool.AcquireOutcome<Connection>, pool.Error> = try c.pool.acquire(now)
-    let outcome: pool.AcquireOutcome<Connection> = match move got {
-        .Ok(o) => o,
-        .Err(e) => fail if e is .Closed { ClientError.Closed } else { ClientError.PoolExhausted },
+    let permit: Result<u8, std.sync.RecvTimeoutError> = c.permits.recv_timeout(c.wait_ns)
+    if permit is .Err(e) {
+        fail if e is .Closed { ClientError.Closed } else { ClientError.PoolExhausted }
     }
-    match move outcome {
-        .Reused { value, ticket } => Lease { connection: value, ticket },
-        .Create { ticket } => {
-            let opened: Result<Connection, ClientError> = try dial(mut c)
+    match move take_idle(c) {
+        .Some(connection) => Lease { connection },
+        .None => {
+            let opened: Result<Connection, ClientError> = try dial(c)
             match move opened {
-                .Ok(connection) => Lease { connection, ticket },
+                .Ok(connection) => Lease { connection },
                 .Err(e) => {
-                    c.pool.discard(ticket)
+                    return_permit(c)
                     fail e.clone()
                 }
             }
@@ -196,37 +232,51 @@ pub fn Client.check_out(mut c: Client) -> Lease
 }
 
 /// Takes a connection back. A broken one is closed instead of being reused.
-pub fn Client.check_in(mut c: Client, move lease: Lease) needs { std.sys.Net, std.sys.Clock } {
-    let Lease { connection, ticket } = move lease
+pub fn Client.check_in(c: Client, move lease: Lease) needs { std.sys.Net, std.sys.Clock } {
+    let Lease { connection } = move lease
     if connection.is_broken() {
-        c.pool.discard(ticket)
         connection.close()
-        return
+    } else {
+        // Before the permit, so whoever wakes for it finds the connection.
+        match move c.idle.send(Idle { connection, since: std.sys.Clock.now() }) {
+            .Ok(_) => (),
+            .Err(refused) => {
+                match move refused {
+                    .Full { item } => discard(move item),
+                    .Closed { item } => discard(move item),
+                }
+            }
+        }
     }
-    let now = std.sys.Clock.now()
-    let refused = c.pool.release(ticket, connection, now)
-    match move refused {
-        .Some(old) => old.close(),
-        .None => (),
-    }
+    return_permit(c)
+}
+
+priv fn discard(move entry: Idle) needs { std.sys.Net } {
+    let Idle { connection, since } = move entry
+    connection.close()
 }
 
 /// Runs `work` with a pooled connection and takes it back afterwards. A failure is part of what
 /// `work` returns, so the connection always comes back:
 /// `client.with({ mut c => try c.find_one(users, filter) })`.
-pub fn Client.with<T>(mut c: Client, work: (mut Connection) -> T) -> T
+///
+/// Finish any cursor inside `work`.
+pub fn Client.with<T>(c: Client, work: (mut Connection) -> T) -> T
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
     let lease = c.check_out()?
-    let Lease { connection, ticket } = move lease
+    let Lease { connection } = move lease
     let done: T = work(mut connection)
-    c.check_in(Lease { connection, ticket })
+    c.check_in(Lease { connection })
     done
 }
 
-/// Closes every idle connection. Check in all leases first.
+/// Closes every connection. Tasks that borrow the client must have finished, which a `scope`
+/// guarantees.
 pub fn Client.close(move c: Client) needs { std.sys.Net } {
-    let Client { hosts, template, pool: connections, any_member, database } = move c
-    close_all(connections.into_idle())
+    let Client { hosts, template, permits, idle, preferred, max_idle_ns, wait_ns, any_member, database } = move c
+    std.sync.Channel.release(move permits)
+    std.sync.Channel.close(idle)
+    std.sync.Channel.close_drain(move idle) { move entry => discard(move entry) }
 }

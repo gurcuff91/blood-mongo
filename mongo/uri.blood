@@ -44,6 +44,7 @@ pub struct Uri {
     pub connect_timeout_ms: Option<u64> = .None,
     pub socket_timeout_ms: Option<u64> = .None,
     pub max_pool_size: Option<u64> = .None,
+    pub wait_queue_timeout_ms: Option<u64> = .None,
     pub direct_connection: bool = false,
 }
 
@@ -162,6 +163,7 @@ priv fn apply(mut uri: Uri, key: str, value: str) fails { UriError } {
     else if k == "connecttimeoutms" { uri.connect_timeout_ms = .Some(parse_count(value, key)?) }
     else if k == "sockettimeoutms" { uri.socket_timeout_ms = .Some(parse_count(value, key)?) }
     else if k == "maxpoolsize" { uri.max_pool_size = .Some(parse_count(value, key)?) }
+    else if k == "waitqueuetimeoutms" { uri.wait_queue_timeout_ms = .Some(parse_count(value, key)?) }
     else if k == "directconnection" { uri.direct_connection = parse_bool(value, key)? }
     else if k == "authmechanism" {
         if value != "SCRAM-SHA-256" { fail UriError.Unsupported { name: key.clone() } }

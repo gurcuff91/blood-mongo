@@ -20,10 +20,9 @@ priv const SECONDARY: str = "{\"ok\":1,\"maxWireVersion\":21,\"isWritablePrimary
 priv const OK: str = "{\"ok\":1}";
 
 priv fn client_state(c: Client) -> str {
-    let s = c.pool.stats()
-    let idle = s.idle
-    let used = s.in_use
-    "$idle idle, $used used"
+    let idle = c.idle.len()
+    let free = c.permits.len()
+    "$idle idle, $free free"
 }
 
 /// Runs `steps` against a client connected to a server playing `sessions`.
@@ -61,8 +60,9 @@ priv fn pooled(move sessions: Vec<Vec<str>>, query: str, steps: str) -> str
                         .Ok(l) => client.check_in(l),
                         .Err(e) => { report.push("$e ") }
                     }
-                } else if steps == "broken" {
-                    for _ in 0..2u64 {
+                } else if steps == "broken" || steps == "recover" {
+                    let calls: u64 = if steps == "recover" { 3u64 } else { 2u64 }
+                    for _ in 0..calls {
                         let r: Result<Result<(), Error>, ClientError> = try client.with({ mut c => try c.ping() })
                         match r {
                             .Ok(done) => report.push(show(done)),
@@ -86,7 +86,7 @@ test "client: one connection serves several calls" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // One handshake, then three pings on the same socket.
         let got = pooled([[PRIMARY, OK, OK, OK]], "", "reuse")?
-        assert got == "ok ok ok 1 idle, 0 used | 4;"
+        assert got == "ok ok ok 1 idle, 10 free | 4;"
     }
 }
 
@@ -94,14 +94,52 @@ test "client: a broken connection is replaced" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // The second request on the first socket gets no answer: the socket closes.
         let got = pooled([[PRIMARY], [PRIMARY, OK]], "", "broken")?
-        assert got == "Error.Net { error: NetError.Closed } ok 1 idle, 0 used | 1;2;"
+        // Closed or reset, depending on whether the request arrived before the close.
+        assert got.starts_with("Error.Net ")
+        assert got.ends_with(" ok 1 idle, 10 free | 1;2;")
     }
 }
 
 test "client: no more than maxPoolSize connections" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let got = pooled([[PRIMARY]], "?maxPoolSize=1", "exhaust")?
-        assert got == "ClientError.PoolExhausted 1 idle, 0 used | 1;"
+        let got = pooled([[PRIMARY]], "?maxPoolSize=1&waitQueueTimeoutMS=100", "exhaust")?
+        assert got == "ClientError.PoolExhausted 1 idle, 1 free | 1;"
+    }
+}
+
+test "client: a failed connection gives its place back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The only connection breaks, its replacement is refused, and the one after that works.
+        let got = pooled([[PRIMARY], [SECONDARY], [PRIMARY, OK]], "?maxPoolSize=1&waitQueueTimeoutMS=100", "recover")?
+        assert got.contains("NoPrimary { reason: the server is not the primary } ok 1 idle, 1 free | 1;1;2;")
+    }
+}
+
+test "client: a connection idle for too long is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_many(listener, [[PRIMARY], [PRIMARY, OK]]) }
+            let connected: Result<Client, ClientError> = try Client.connect("mongodb://127.0.0.1:${port}", ClientOptions { max_idle_ms: 1 })
+            let report: str = ""
+            match move connected {
+                .Ok(client) => {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    let r: Result<Result<(), Error>, ClientError> = try client.with({ mut c => try c.ping() })
+                    match r {
+                        .Ok(done) => report.push(show(done)),
+                        .Err(e) => report.push("$e"),
+                    }
+                    client.close()
+                }
+                .Err(e) => { report.push("$e") }
+            }
+            report.push(" | ")
+            report.push(server.join_ok())
+            assert report == "ok | 1;2;"
+        }
     }
 }
 
@@ -110,14 +148,14 @@ test "client: a secondary is not used unless the connection is direct" {
         let got = pooled([[SECONDARY]], "", "none")?
         assert got == "ClientError.NoPrimary { reason: the server is not the primary } | 1;"
         let direct = pooled([[SECONDARY]], "?directConnection=true", "none")?
-        assert direct == "1 idle, 0 used | 1;"
+        assert direct == "1 idle, 10 free | 1;"
     }
 }
 
 test "client: the replica set name must match" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let good = pooled([[PRIMARY]], "?replicaSet=rs0", "none")?
-        assert good == "1 idle, 0 used | 1;"
+        assert good == "1 idle, 10 free | 1;"
         let bad = pooled([[PRIMARY]], "?replicaSet=other", "none")?
         assert bad.contains("not a member of replica set other")
     }
@@ -148,8 +186,8 @@ test "client: the first host that answers as primary is used" {
             let report: str = ""
             match move connected {
                 .Ok(client) => {
-                    let first = client.hosts[0].port
-                    report.push(if first == port { "moved to front " } else { "not moved " })
+                    let chosen = client.preferred.load(std.sync.Ordering.Relaxed)
+                    report.push(if chosen == 1u64 { "remembered " } else { "forgot " })
                     let r: Result<Result<(), Error>, ClientError> = try client.with({ mut c => try c.ping() })
                     match r {
                         .Ok(done) => report.push(show(done)),
@@ -160,7 +198,7 @@ test "client: the first host that answers as primary is used" {
                 .Err(e) => { report.push("$e") }
             }
             let _ = server.join_ok()
-            assert report == "moved to front ok"
+            assert report == "remembered ok"
         }
     }
 }

@@ -28,7 +28,7 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] A typed cursor, so each document decodes into a struct as it is read.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
-- [ ] Client: share one pool between tasks, monitor the cluster (SDAM) instead of looking for the
+- [ ] Client: monitor the cluster (SDAM) instead of looking for the
       primary only when connecting, read preferences, retryable reads and writes, `maxPoolSize=0`.
 - [ ] DNS: TCP fallback for truncated answers, Windows (no `resolv.conf`), and Punycode names.
 - [ ] A `Mongo.Stub` layer so users can test without a server.
