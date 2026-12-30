@@ -1,0 +1,363 @@
+/// Reading Extended JSON, canonical or relaxed, into a `Document`.
+///
+/// A `$` key that names a type must form exactly that type's shape, or the text is refused. Other
+/// `$` keys, such as a query's `$gt` or a DBRef's `$ref`, are ordinary fields.
+namespace mongo.bson
+
+/// Why a text is not Extended JSON.
+@derive(Eq, Show)
+pub enum ExtJsonError {
+    /// The text is not valid JSON.
+    Syntax,
+    /// The top level is not a plain object.
+    NotADocument,
+    /// A type wrapper such as `$oid` has the wrong shape or an invalid value.
+    BadWrapper { key: str },
+    /// A key or a regular expression holds a NUL character.
+    NulInCString,
+    /// Nesting is deeper than 100 levels.
+    TooDeep,
+}
+
+priv const EXT_MAX_DEPTH: u64 = 100u64;
+
+/// Parses canonical or relaxed Extended JSON.
+pub fn Document.from_json(text: str) -> Document fails { ExtJsonError } {
+    let parsed = try std.json.decode_value_bytes(std.bytes.of_str(text), 256u64)
+    let root: std.json.Value = match parsed {
+        .Ok(v) => v.clone(),
+        .Err(_) => fail ExtJsonError.Syntax,
+    }
+    let value = ext_read(root, 1u64)?
+    match value {
+        .Document(d) => d.clone(),
+        _ => fail ExtJsonError.NotADocument,
+    }
+}
+
+priv fn bad_wrapper(key: str) -> ExtJsonError { ExtJsonError.BadWrapper { key: key.clone() } }
+
+priv fn has_nul(s: str) -> bool {
+    for c in std.bytes.of_str(s) {
+        if c == 0u8 { return true }
+    }
+    false
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = try v.get(key)
+    match found {
+        .Ok(x) => Option.Some(x.clone()),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn string_of(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn number_of(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number { value } => Option.Some(value.text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn size_of(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, values } => std.buf.len(keys),
+        _ => 0u64,
+    }
+}
+
+/// The string under `key` of an object, or a `BadWrapper` naming `wrapper`.
+priv fn need_string(v: std.json.Value, key: str, wrapper: str) -> str fails { ExtJsonError } {
+    let found = member(v, key) ?? fail bad_wrapper(wrapper)
+    string_of(found) ?? fail bad_wrapper(wrapper)
+}
+
+priv fn ext_read(v: std.json.Value, depth: u64) -> Value fails { ExtJsonError } {
+    match v {
+        .Null => Value.Null,
+        .Bool { value } => Value.Bool(value),
+        .Number { value } => plain_number(value.text)?,
+        .Str { value } => Value.String(value.clone()),
+        .List { items } => {
+            if depth > EXT_MAX_DEPTH { fail ExtJsonError.TooDeep }
+            let out: Vec<Value> = []
+            for i in 0..std.buf.len(items) { out.push(ext_read(std.buf.get(items, i).clone(), depth + 1u64)?) }
+            Value.Array(out)
+        }
+        .Object { keys, values } => ext_object(v, depth)?,
+    }
+}
+
+/// A JSON number without a wrapper: `Int32`, else `Int64`, else `Double`.
+priv fn plain_number(text: str) -> Value fails { ExtJsonError } {
+    let fractional = false
+    for c in std.bytes.of_str(text) {
+        if c == 46u8 || c == 101u8 || c == 69u8 { fractional = true }
+    }
+    if !fractional {
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        if whole is .Some(n) {
+            if n >= -2147483648i64 && n <= 2147483647i64 { return Value.Int32(n.to_i32()) }
+            return Value.Int64(n)
+        }
+    }
+    let real = try std.num.parse_f64(text)
+    match real {
+        .Ok(x) => Value.Double(x),
+        .Err(_) => fail ExtJsonError.Syntax,
+    }
+}
+
+priv fn ext_object(v: std.json.Value, depth: u64) -> Value fails { ExtJsonError } {
+    if member(v, "$$oid") is .Some(x) { return Value.ObjectId(read_oid(v)?) }
+    if member(v, "$$symbol") is .Some(x) { return Value.Symbol(sole_string(v, "$$symbol")?) }
+    if member(v, "$$numberInt") is .Some(x) {
+        let n = read_integer(v, "$$numberInt")?
+        if n < -2147483648i64 || n > 2147483647i64 { fail bad_wrapper("$$numberInt") }
+        return Value.Int32(n.to_i32())
+    }
+    if member(v, "$$numberLong") is .Some(x) { return Value.Int64(read_integer(v, "$$numberLong")?) }
+    if member(v, "$$numberDouble") is .Some(x) { return Value.Double(read_double(v)?) }
+    if member(v, "$$numberDecimal") is .Some(x) {
+        let parsed = try Decimal128.parse(sole_string(v, "$$numberDecimal")?)
+        match parsed {
+            .Ok(d) => { return Value.Decimal128(d) }
+            .Err(_) => fail bad_wrapper("$$numberDecimal"),
+        }
+    }
+    if member(v, "$$binary") is .Some(inner) { return Value.Binary(read_binary(v, inner)?) }
+    if member(v, "$$uuid") is .Some(x) { return Value.Binary(read_uuid(v)?) }
+    if member(v, "$$code") is .Some(x) { return read_code(v, depth)? }
+    if member(v, "$$timestamp") is .Some(inner) { return Value.Timestamp(read_timestamp(v, inner)?) }
+    if member(v, "$$regularExpression") is .Some(inner) { return Value.Regex(read_regex(v, inner)?) }
+    if member(v, "$$dbPointer") is .Some(inner) { return Value.DbPointer(read_pointer(v, inner)?) }
+    if member(v, "$$date") is .Some(inner) { return Value.DateTime(read_date(v, inner)?) }
+    if member(v, "$$minKey") is .Some(x) {
+        if size_of(v) != 1u64 || (number_of(x) ?? "") != "1" { fail bad_wrapper("$$minKey") }
+        return Value.MinKey
+    }
+    if member(v, "$$maxKey") is .Some(x) {
+        if size_of(v) != 1u64 || (number_of(x) ?? "") != "1" { fail bad_wrapper("$$maxKey") }
+        return Value.MaxKey
+    }
+    if member(v, "$$undefined") is .Some(x) {
+        let yes = match x {
+            .Bool { value } => value,
+            _ => false,
+        }
+        if size_of(v) != 1u64 || !yes { fail bad_wrapper("$$undefined") }
+        return Value.Undefined
+    }
+    Value.Document(plain_document(v, depth)?)
+}
+
+priv fn plain_document(v: std.json.Value, depth: u64) -> Document fails { ExtJsonError } {
+    if depth > EXT_MAX_DEPTH { fail ExtJsonError.TooDeep }
+    let fields: Vec<(str, Value)> = []
+    match v {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                let key: str = std.buf.get(keys, i).clone()
+                if has_nul(key) { fail ExtJsonError.NulInCString }
+                fields.push((key, ext_read(std.buf.get(values, i).clone(), depth + 1u64)?))
+            }
+        }
+        _ => fail ExtJsonError.NotADocument,
+    }
+    Document { fields }
+}
+
+/// The string of a wrapper that must be the only key.
+priv fn sole_string(v: std.json.Value, key: str) -> str fails { ExtJsonError } {
+    if size_of(v) != 1u64 { fail bad_wrapper(key) }
+    need_string(v, key, key)?
+}
+
+priv fn read_integer(v: std.json.Value, key: str) -> i64 fails { ExtJsonError } {
+    let text = sole_string(v, key)?
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    parsed ?? fail bad_wrapper(key)
+}
+
+priv fn read_double(v: std.json.Value) -> f64 fails { ExtJsonError } {
+    let text = sole_string(v, "$$numberDouble")?
+    if text == "Infinity" { return std.f64.from_bits(0x7ff0000000000000u64) }
+    if text == "-Infinity" { return std.f64.from_bits(0xfff0000000000000u64) }
+    if text == "NaN" { return std.f64.from_bits(0x7ff8000000000000u64) }
+    let parsed = try std.num.parse_f64(text)
+    match parsed {
+        .Ok(x) => x,
+        .Err(_) => fail bad_wrapper("$$numberDouble"),
+    }
+}
+
+priv fn read_oid(v: std.json.Value) -> ObjectId fails { ExtJsonError } {
+    let parsed = try ObjectId.parse(sole_string(v, "$$oid")?)
+    match parsed {
+        .Ok(id) => id,
+        .Err(_) => fail bad_wrapper("$$oid"),
+    }
+}
+
+priv fn read_binary(v: std.json.Value, inner: std.json.Value) -> Binary fails { ExtJsonError } {
+    if size_of(v) != 1u64 || size_of(inner) != 2u64 { fail bad_wrapper("$$binary") }
+    let encoded = need_string(inner, "base64", "$$binary")?
+    let sub = need_string(inner, "subType", "$$binary")?
+    if sub.len() < 1u64 || sub.len() > 2u64 { fail bad_wrapper("$$binary") }
+    let padded: str = if sub.len() == 1u64 { "0${sub}" } else { sub.clone() }
+    let subtype = try std.enc.hex_decode_vec(padded)
+    let data = try std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)
+    let code: u8 = match subtype {
+        .Ok(b) => b[0],
+        .Err(_) => fail bad_wrapper("$$binary"),
+    }
+    match data {
+        .Ok(bytes) => Binary { subtype: code, data: bytes.clone() },
+        .Err(_) => fail bad_wrapper("$$binary"),
+    }
+}
+
+priv fn read_uuid(v: std.json.Value) -> Binary fails { ExtJsonError } {
+    let parsed = try uuid_parse(sole_string(v, "$$uuid")?)
+    let bytes: Vec<u8> = match parsed {
+        .Ok(b) => b.clone(),
+        .Err(_) => fail bad_wrapper("$$uuid"),
+    }
+    let made = try Binary.from_uuid(bytes)
+    match made {
+        .Ok(b) => b.clone(),
+        .Err(_) => fail bad_wrapper("$$uuid"),
+    }
+}
+
+priv fn read_code(v: std.json.Value, depth: u64) -> Value fails { ExtJsonError } {
+    let code = need_string(v, "$$code", "$$code")?
+    if size_of(v) == 1u64 { return Value.JavaScript(code) }
+    if size_of(v) != 2u64 { fail bad_wrapper("$$code") }
+    let scope = member(v, "$$scope") ?? fail bad_wrapper("$$code")
+    let value = ext_read(scope, depth + 1u64)?
+    match value {
+        .Document(d) => Value.JavaScriptWithScope(CodeWithScope { code, scope: d.clone() }),
+        _ => fail bad_wrapper("$$code"),
+    }
+}
+
+/// An unsigned 32-bit JSON number.
+priv fn uint32_member(v: std.json.Value, key: str) -> u64 fails { ExtJsonError } {
+    let found = member(v, key) ?? fail bad_wrapper("$$timestamp")
+    let text = number_of(found) ?? fail bad_wrapper("$$timestamp")
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let n = parsed ?? fail bad_wrapper("$$timestamp")
+    if n > 4294967295u64 { fail bad_wrapper("$$timestamp") }
+    n
+}
+
+priv fn read_timestamp(v: std.json.Value, inner: std.json.Value) -> u64 fails { ExtJsonError } {
+    if size_of(v) != 1u64 || size_of(inner) != 2u64 { fail bad_wrapper("$$timestamp") }
+    (uint32_member(inner, "t")? << 32u64) | uint32_member(inner, "i")?
+}
+
+priv fn read_regex(v: std.json.Value, inner: std.json.Value) -> Regex fails { ExtJsonError } {
+    if size_of(v) != 1u64 || size_of(inner) != 2u64 { fail bad_wrapper("$$regularExpression") }
+    let pattern = need_string(inner, "pattern", "$$regularExpression")?
+    let options = need_string(inner, "options", "$$regularExpression")?
+    if has_nul(pattern) || has_nul(options) { fail ExtJsonError.NulInCString }
+    Regex { pattern, options }
+}
+
+priv fn read_pointer(v: std.json.Value, inner: std.json.Value) -> DbPointer fails { ExtJsonError } {
+    if size_of(v) != 1u64 || size_of(inner) != 2u64 { fail bad_wrapper("$$dbPointer") }
+    let collection = need_string(inner, "$$ref", "$$dbPointer")?
+    let target = member(inner, "$$id") ?? fail bad_wrapper("$$dbPointer")
+    DbPointer { collection, id: read_oid(target)? }
+}
+
+priv fn read_date(v: std.json.Value, inner: std.json.Value) -> i64 fails { ExtJsonError } {
+    if size_of(v) != 1u64 { fail bad_wrapper("$$date") }
+    match inner {
+        .Str { value } => parse_instant(value) ?? fail bad_wrapper("$$date"),
+        .Object { keys, values } => {
+            if member(inner, "$$numberLong") is .None { fail bad_wrapper("$$date") }
+            read_integer(inner, "$$numberLong")?
+        }
+        _ => fail bad_wrapper("$$date"),
+    }
+}
+
+/// `n` decimal digits starting at `from`.
+priv fn digits_at(b: [u8], from: u64, n: u64) -> Option<u64> {
+    if from + n > b.len() { return Option.None }
+    let out: u64 = 0u64
+    for i in from..(from + n) {
+        if b[i] < 48u8 || b[i] > 57u8 { return Option.None }
+        out = out * 10u64 + (b[i] - 48u8).to_u64()
+    }
+    Option.Some(out)
+}
+
+priv fn byte_is(b: [u8], at: u64, want: u8) -> bool { at < b.len() && b[at] == want }
+
+/// Milliseconds since the epoch of an RFC 3339 instant; digits past milliseconds are dropped.
+priv fn parse_instant(s: str) -> Option<i64> {
+    let b = std.bytes.of_str(s)
+    if !(byte_is(b, 4u64, 45u8) && byte_is(b, 7u64, 45u8) && byte_is(b, 10u64, 84u8) && byte_is(b, 13u64, 58u8) && byte_is(b, 16u64, 58u8)) {
+        return Option.None
+    }
+    let year = digits_at(b, 0u64, 4u64) ?? 10000u64
+    let month = digits_at(b, 5u64, 2u64) ?? 0u64
+    let day = digits_at(b, 8u64, 2u64) ?? 0u64
+    let hour = digits_at(b, 11u64, 2u64) ?? 24u64
+    let minute = digits_at(b, 14u64, 2u64) ?? 60u64
+    let second = digits_at(b, 17u64, 2u64) ?? 60u64
+    if year > 9999u64 || month < 1u64 || month > 12u64 || day < 1u64 || hour > 23u64 || minute > 59u64 || second > 59u64 {
+        return Option.None
+    }
+    let m = std.time.Month.check(month.to_u8()) ?? return Option.None
+    let d = std.time.Day.check(day.to_u8()) ?? return Option.None
+    // Refuses a day the month does not have, such as 29 February outside a leap year.
+    let date = try std.time.date(year.to_i64().to_i32(), m, d)
+    let days: i64 = match date {
+        .Ok(x) => std.time.days_from_civil(x),
+        .Err(_) => { return Option.None }
+    }
+
+    let at: u64 = 19u64
+    let millis: u64 = 0u64
+    if byte_is(b, at, 46u8) {
+        at = at + 1u64
+        let scale: u64 = 100u64
+        let count: u64 = 0u64
+        while at < b.len() && b[at] >= 48u8 && b[at] <= 57u8 {
+            millis = millis + (b[at] - 48u8).to_u64() * scale
+            scale = scale / 10u64
+            count = count + 1u64
+            at = at + 1u64
+        }
+        if count == 0u64 { return Option.None }
+    }
+
+    let offset: i64 = 0i64
+    if byte_is(b, at, 90u8) {
+        at = at + 1u64
+    } else if byte_is(b, at, 43u8) || byte_is(b, at, 45u8) {
+        let oh = digits_at(b, at + 1u64, 2u64) ?? 24u64
+        if !byte_is(b, at + 3u64, 58u8) { return Option.None }
+        let om = digits_at(b, at + 4u64, 2u64) ?? 60u64
+        if oh > 23u64 || om > 59u64 { return Option.None }
+        offset = ((oh * 60u64 + om) * 60u64).to_i64()
+        if b[at] == 45u8 { offset = -offset }
+        at = at + 6u64
+    } else {
+        return Option.None
+    }
+    if at != b.len() { return Option.None }
+    let seconds = days * 86400i64 + (hour * 3600u64 + minute * 60u64 + second).to_i64() - offset
+    Option.Some(seconds * 1000i64 + millis.to_i64())
+}

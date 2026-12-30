@@ -1,0 +1,207 @@
+/// Decimal128 text: the string form of the BSON Decimal128 specification, over the BID encoding.
+///
+/// Parsing is exact. Text with more than 34 significant digits, or an exponent out of range, is
+/// accepted only when it can be rewritten without changing the value.
+namespace mongo.bson
+
+/// Why a text is not a Decimal128.
+@derive(Copy, Eq, Show)
+pub enum DecimalError {
+    /// Not a decimal number, `Infinity` or `NaN`.
+    Syntax,
+    /// A number that would need rounding or an exponent out of range.
+    Inexact,
+}
+
+priv const DEC_BIAS: i64 = 6176i64;
+priv const DEC_MIN_EXP: i64 = -6176i64;
+priv const DEC_MAX_EXP: i64 = 6111i64;
+priv const DEC_DIGITS: u64 = 34u64;
+
+/// Multiplies a 128-bit number, held as four 32-bit limbs from low to high, by ten and adds `d`.
+priv fn times_ten_plus(mut limbs: [u64; 4], d: u64) {
+    let carry: u64 = d
+    for i in 0..4u64 {
+        let v = limbs[i] * 10u64 + carry
+        limbs[i] = v & 0xffff_ffffu64
+        carry = v >> 32u64
+    }
+}
+
+/// Divides by ten in place and returns the remainder.
+priv fn divide_by_ten(mut limbs: [u64; 4]) -> u64 {
+    let rem: u64 = 0u64
+    for k in 0..4u64 {
+        let i = 3u64 - k
+        let v = (rem << 32u64) | limbs[i]
+        limbs[i] = v / 10u64
+        rem = v % 10u64
+    }
+    rem
+}
+
+/// The coefficient's decimal digits, most significant first; `[0]` for zero.
+priv fn coefficient_digits(high: u64, low: u64) -> Vec<u8> {
+    let limbs: [u64; 4] = [low & 0xffff_ffffu64, low >> 32u64, high & 0xffff_ffffu64, high >> 32u64]
+    let reversed: Vec<u8> = []
+    loop () {
+        reversed.push(divide_by_ten(mut limbs).to_u8())
+        if limbs[0] == 0u64 && limbs[1] == 0u64 && limbs[2] == 0u64 && limbs[3] == 0u64 { break }
+        continue()
+    }
+    let out: Vec<u8> = []
+    let n = reversed.len()
+    for i in 0..n { out.push(reversed[n - 1u64 - i]) }
+    out
+}
+
+priv fn push_digits(mut out: str, digits: [u8], from: u64, to: u64) {
+    for i in from..to {
+        let d = digits[i]
+        out.push("$d")
+    }
+}
+
+/// The canonical string, such as `-1.23E-5`, `Infinity` or `NaN`.
+pub fn Decimal128.to_text(x: Decimal128) -> str {
+    let low = std.bytes.load_u64_le(x.bytes, 0u64)
+    let high = std.bytes.load_u64_le(x.bytes, 8u64)
+    let negative = (high >> 63u64) == 1u64
+    let combination = (high >> 58u64) & 0x1fu64
+    if combination == 0x1fu64 { return "NaN" }
+    let out: str = ""
+    if negative { out.push("-") }
+    if combination == 0x1eu64 {
+        out.push("Infinity")
+        return out
+    }
+    let exponent: i64 = 0i64
+    let coef_high: u64 = 0u64
+    let coef_low: u64 = 0u64
+    if ((high >> 61u64) & 3u64) == 3u64 {
+        // This form only encodes coefficients above the 34-digit limit, which read as zero.
+        exponent = ((high >> 47u64) & 0x3fffu64).to_i64() - DEC_BIAS
+    } else {
+        exponent = ((high >> 49u64) & 0x3fffu64).to_i64() - DEC_BIAS
+        coef_high = high & 0x1_ffff_ffff_ffffu64
+        coef_low = low
+    }
+    let digits = coefficient_digits(coef_high, coef_low)
+    // A coefficient of more than 34 digits is not canonical and reads as zero.
+    if digits.len() > DEC_DIGITS { digits = [0u8] }
+    let n = digits.len()
+    let adjusted = exponent + n.to_i64() - 1i64
+    if exponent > 0i64 || adjusted < -6i64 {
+        push_digits(mut out, digits, 0u64, 1u64)
+        if n > 1u64 {
+            out.push(".")
+            push_digits(mut out, digits, 1u64, n)
+        }
+        out.push("E")
+        if adjusted >= 0i64 { out.push("+") }
+        out.push("$adjusted")
+    } else if exponent == 0i64 {
+        push_digits(mut out, digits, 0u64, n)
+    } else {
+        let fraction = (-exponent).to_u64()
+        if n > fraction {
+            push_digits(mut out, digits, 0u64, n - fraction)
+            out.push(".")
+            push_digits(mut out, digits, n - fraction, n)
+        } else {
+            out.push("0.")
+            for _ in 0..(fraction - n) { out.push("0") }
+            push_digits(mut out, digits, 0u64, n)
+        }
+    }
+    out
+}
+
+priv fn from_parts(high: u64, low: u64) -> Decimal128 {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        out[i] = (low >> (i * 8u64)).to_u8()
+        out[8u64 + i] = (high >> (i * 8u64)).to_u8()
+    }
+    Decimal128 { bytes: out }
+}
+
+priv fn is_digit_byte(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// Parses `[+-]digits[.digits][(e|E)[+-]digits]`, `Inf`, `Infinity` or `NaN` (any case).
+pub fn Decimal128.parse(s: str) -> Decimal128 fails { DecimalError } {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let at: u64 = 0u64
+    let sign: u64 = 0u64
+    if n > 0u64 && (b[0] == 43u8 || b[0] == 45u8) {
+        if b[0] == 45u8 { sign = 1u64 << 63u64 }
+        at = 1u64
+    }
+    let rest: str = std.text.ascii_lower_str(s[at..n].clone()).clone()
+    if rest == "inf" || rest == "infinity" { return from_parts(sign | (0x1eu64 << 58u64), 0u64) }
+    if rest == "nan" { return from_parts(0x1fu64 << 58u64, 0u64) }
+
+    let digits: Vec<u8> = []
+    let seen: u64 = 0u64
+    let fraction: i64 = 0i64
+    let dot = false
+    while at < n {
+        let c = b[at]
+        if is_digit_byte(c) {
+            seen = seen + 1u64
+            if dot { fraction = fraction + 1i64 }
+            // Leading zeros carry no value.
+            if digits.len() > 0u64 || c != 48u8 { digits.push(c - 48u8) }
+        } else if c == 46u8 && !dot {
+            dot = true
+        } else { break }
+        at = at + 1u64
+    }
+    if seen == 0u64 { fail DecimalError.Syntax }
+
+    let written: i64 = 0i64
+    if at < n {
+        if b[at] != 101u8 && b[at] != 69u8 { fail DecimalError.Syntax }
+        at = at + 1u64
+        let minus = false
+        if at < n && (b[at] == 43u8 || b[at] == 45u8) {
+            minus = b[at] == 45u8
+            at = at + 1u64
+        }
+        if at >= n { fail DecimalError.Syntax }
+        while at < n {
+            if !is_digit_byte(b[at]) { fail DecimalError.Syntax }
+            // Far past the range either way; stop growing so it cannot overflow.
+            if written < 100_000_000i64 { written = written * 10i64 + (b[at] - 48u8).to_i64() }
+            at = at + 1u64
+        }
+        if minus { written = -written }
+    }
+
+    let exponent = written - fraction
+    let length = digits.len()
+    // Drop trailing zeros while there are too many digits or the exponent is too small.
+    while length > 0u64 && (length > DEC_DIGITS || exponent < DEC_MIN_EXP) {
+        if digits[length - 1u64] != 0u8 { fail DecimalError.Inexact }
+        length = length - 1u64
+        exponent = exponent + 1i64
+    }
+    digits.truncate(length)
+    if length == 0u64 {
+        if exponent < DEC_MIN_EXP { exponent = DEC_MIN_EXP }
+        if exponent > DEC_MAX_EXP { exponent = DEC_MAX_EXP }
+    }
+    // Add zeros while the exponent is too large and there is room for them.
+    while exponent > DEC_MAX_EXP {
+        if digits.len() >= DEC_DIGITS { fail DecimalError.Inexact }
+        digits.push(0u8)
+        exponent = exponent - 1i64
+    }
+
+    let limbs: [u64; 4] = [0u64; 4]
+    for d in digits { times_ten_plus(mut limbs, d.to_u64()) }
+    let low = limbs[0] | (limbs[1] << 32u64)
+    let high = limbs[2] | (limbs[3] << 32u64)
+    from_parts(sign | ((exponent + DEC_BIAS).to_u64() << 49u64) | high, low)
+}

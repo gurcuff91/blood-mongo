@@ -67,3 +67,157 @@ test "corpus: official BSON corpus" {
         assert "$valid/$errors" == "731/75"
     }
 }
+
+/// The decimal string inside `{"d": {"$numberDecimal": "..."}}`.
+priv fn decimal_text(extjson: str) -> str {
+    let v = try std.json.decode_value_bytes(std.bytes.of_str(extjson), 16u64)
+    if v is .Ok(root) {
+        let d = try root.get("d")
+        if d is .Ok(inner) { return text(inner, "$$numberDecimal") ?? "" }
+    }
+    ""
+}
+
+/// The Decimal128 stored in the single element `d` of a corpus document.
+priv fn decimal_of(hex: str) -> Option<Decimal128> {
+    let bytes = try std.enc.hex_decode_vec(hex)
+    if bytes is .Ok(b) {
+        let doc = try Document.from_bytes(b)
+        if doc is .Ok(d) {
+            if d.get_view("d") is .Some(v) {
+                match v.to_owned() {
+                    .Decimal128(x) => { return Option.Some(x) }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+test "corpus: decimal128 strings" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0u64
+        let refused_count: u64 = 0u64
+        let failed: str = ""
+        for n in 1..=7u64 {
+            let name = "decimal128-$n.json"
+            let file = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text("bson/corpus/${name}")?), 256u64)?
+            for c in cases(file, "valid") {
+                let want = decimal_text(text(c, "canonical_extjson") ?? "")
+                let value = decimal_of(text(c, "canonical_bson") ?? "")
+                checked = checked + 1u64
+                if value is .Some(x) {
+                    let got = x.to_text()
+                    if got != want { failed.push("write ${got} want ${want}; ") }
+                    let back = try Decimal128.parse(want)
+                    if !(back is .Ok(y) && y.to_text() == want) { failed.push("reparse ${want}; ") }
+                    // Only a canonical encoding must come back bit for bit.
+                    if !is_lossy(c) {
+                        if back is .Ok(y) && y != x { failed.push("bits ${want}; ") }
+                    }
+                } else { failed.push("no value ${want}; ") }
+                if text(c, "degenerate_extjson") is .Some(deg) {
+                    let parsed = try Decimal128.parse(decimal_text(deg))
+                    if !(parsed is .Ok(y) && y.to_text() == want) { failed.push("degenerate ${decimal_text(deg)} -> ${want}; ") }
+                }
+            }
+            for c in cases(file, "parseErrors") {
+                refused_count = refused_count + 1u64
+                let s = text(c, "string") ?? ""
+                let parsed = try Decimal128.parse(s)
+                if parsed is .Ok(_) { failed.push("accepted ${s}; ") }
+            }
+        }
+        assert failed == ""
+        assert "$checked/$refused_count" == "605/131"
+    }
+}
+
+priv fn is_lossy(c: std.json.Value) -> bool {
+    let found = try c.get("lossy")
+    found is .Ok(_)
+}
+
+/// Whether two JSON texts are the same value, ignoring spacing and how strings are escaped.
+/// Numbers compare by their exact text, so `1` and `1.0` differ.
+priv fn same_json(a: str, b: str) -> bool {
+    let x = try std.json.decode_value_bytes(std.bytes.of_str(a), 256u64)
+    let y = try std.json.decode_value_bytes(std.bytes.of_str(b), 256u64)
+    if x is .Ok(p) {
+        if y is .Ok(q) { return p == q }
+    }
+    false
+}
+
+priv fn document_of(hex: str) -> Option<Document> {
+    let bytes = try std.enc.hex_decode_vec(hex)
+    if bytes is .Ok(b) {
+        let doc = try Document.from_bytes(b)
+        if doc is .Ok(d) { return Option.Some(d.clone()) }
+    }
+    Option.None
+}
+
+/// The BSON hex that Extended JSON text parses to, or `""` if it is refused.
+priv fn hex_of_json(extjson: str) -> str {
+    let doc = try Document.from_json(extjson)
+    if doc is .Ok(d) {
+        let bytes = try d.to_bytes()
+        if bytes is .Ok(b) { return std.enc.hex_str(b) }
+    }
+    ""
+}
+
+test "corpus: extended json, both directions" {
+    provide { std.sys.Host } {
+        let canonical: u64 = 0u64
+        let relaxed: u64 = 0u64
+        let errors: u64 = 0u64
+        let failed: str = ""
+        for entry in std.sys.Fs.list("bson/corpus")? {
+            if !entry.name.ends_with(".json") { continue }
+            let file = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text("bson/corpus/${entry.name}")?), 256u64)?
+            for c in cases(file, "valid") {
+                let title = text(c, "description") ?? ""
+                let bson = std.text.ascii_lower_str(text(c, "canonical_bson") ?? "")
+                let cej = text(c, "canonical_extjson") ?? ""
+                canonical = canonical + 1u64
+                if document_of(bson) is .Some(d) {
+                    if !same_json(d.to_canonical_json(), cej) { failed.push("write ${entry.name}/${title}: ${d.to_canonical_json()}; ") }
+                    if text(c, "relaxed_extjson") is .Some(rej) {
+                        relaxed = relaxed + 1u64
+                        if !same_json(d.to_relaxed_json(), rej) { failed.push("relaxed ${entry.name}/${title}: ${d.to_relaxed_json()}; ") }
+                        if !same_json(rej, document_json(rej)) { failed.push("reread relaxed ${entry.name}/${title}: ${document_json(rej)}; ") }
+                    }
+                } else { failed.push("decode ${entry.name}/${title}; ") }
+                // Lossy cases, such as a NaN payload, cannot come back to the same bytes.
+                if !is_lossy(c) && hex_of_json(cej) != bson { failed.push("parse ${entry.name}/${title}; ") }
+                if text(c, "degenerate_extjson") is .Some(deg) {
+                    if !is_lossy(c) && hex_of_json(deg) != bson { failed.push("parse degenerate ${entry.name}/${title}; ") }
+                }
+            }
+            // Decimal128 string errors have their own test; these are JSON documents.
+            if !entry.name.starts_with("decimal128") {
+                for c in cases(file, "parseErrors") {
+                    errors = errors + 1u64
+                    let s = text(c, "string") ?? ""
+                    let parsed = try Document.from_json(s)
+                    if parsed is .Ok(_) {
+                        // NUL in a key or regex is refused when parsing, not only when writing.
+                        failed.push("accepted ${entry.name}: ${s}; ")
+                    }
+                }
+            }
+        }
+        assert failed == ""
+        assert "$canonical/$relaxed/$errors" == "731/27/49"
+    }
+}
+
+/// Parses relaxed text and writes it back relaxed.
+priv fn document_json(extjson: str) -> str {
+    let doc = try Document.from_json(extjson)
+    if doc is .Ok(d) { return d.to_relaxed_json() }
+    "{}"
+}

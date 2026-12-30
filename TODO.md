@@ -12,16 +12,9 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       than eight, map keys other than `str`, `u64` and `i64`, and `Vec<u8>` as `Binary` (the impls
       overlap: `ambiguous_impl`). Fixed-size arrays `[T; N]` can only be implemented one written
       length at a time: Blood has no generic length.
-- [ ] **Extended JSON (canonical and relaxed), lives in `bson/`.** NOT part of the BSON standard
-      (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
-      (`EJSON`) all ship it inside their BSON package. Low priority. Oracle behaviour for both
-      modes was captured from `pymongo.json_util`.
 - [ ] **Borrowed reader** (`view`) for partial reads, such as `ok` and `cursor` in a server
       reply. Measured: walking the bytes is about 8x cheaper than a full decode (28 ns vs 237 ns).
       Decide when the driver shows it matters.
-- [ ] **Corpus `parseErrors` and Extended JSON cases** run only the binary `valid` and
-      `decodeErrors` sections; the string-parsing sections wait for Extended JSON and Decimal128 text.
-
 ## Driver (`mongo`)
 
 - [ ] Phase 2: `OP_MSG` framing.

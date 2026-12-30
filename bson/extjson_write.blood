@@ -1,0 +1,190 @@
+/// Writing Extended JSON (the MongoDB `extended-json` specification).
+///
+/// Canonical keeps every BSON type. Relaxed writes numbers and recent dates as plain JSON, for
+/// reading by people; some types are lost when read back.
+namespace mongo.bson
+
+/// The relaxed form writes dates from 1970 through 9999 as RFC 3339 text.
+priv const EXT_MAX_DATE_MS: i64 = 253_402_300_799_999i64;
+
+/// The canonical Extended JSON of a document.
+pub fn Document.to_canonical_json(d: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    ext_document(mut out, d, false)
+    out.to_str() ?? ""
+}
+
+/// The relaxed Extended JSON of a document.
+pub fn Document.to_relaxed_json(d: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    ext_document(mut out, d, true)
+    out.to_str() ?? ""
+}
+
+priv fn ext_document(mut out: std.bytes.Bytes, d: Document, relaxed: bool) {
+    out.push_str("{")
+    let first = true
+    for f in d.fields {
+        if !first { out.push_str(",") }
+        first = false
+        std.json.push_str(mut out, f.0)
+        out.push_str(":")
+        ext_value(mut out, f.1, relaxed)
+    }
+    out.push_str("}")
+}
+
+/// `{"$$name":"text"}`
+priv fn ext_wrapped(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str("{\"$$")
+    out.push_str(name)
+    out.push_str("\":")
+    std.json.push_str(mut out, value)
+    out.push_str("}")
+}
+
+/// The shortest text that reads back as the same double, spelled as the specification does.
+priv fn double_text(x: f64) -> str {
+    if x != x { return "NaN" }
+    let bits = x.to_bits()
+    if bits == 0x7ff0000000000000u64 { return "Infinity" }
+    if bits == 0xfff0000000000000u64 { return "-Infinity" }
+    let text = "${x}"
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let has_dot = false
+    let has_exponent = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 46u8 { has_dot = true }
+        if c == 101u8 {
+            has_exponent = true
+            if !has_dot {
+                out.push(46u8)
+                out.push(48u8)
+            }
+            out.push(69u8)
+            if i + 1u64 < b.len() && b[i + 1u64] != 45u8 && b[i + 1u64] != 43u8 { out.push(43u8) }
+            continue
+        }
+        out.push(c)
+    }
+    if !has_dot && !has_exponent {
+        out.push(46u8)
+        out.push(48u8)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn ext_date(mut out: std.bytes.Bytes, ms: i64, relaxed: bool) {
+    out.push_str("{\"$$date\":")
+    if relaxed && ms >= 0i64 && ms <= EXT_MAX_DATE_MS {
+        out.push_str("\"")
+        out.push_str(rfc3339(ms))
+        out.push_str("\"")
+    } else {
+        ext_wrapped(mut out, "numberLong", "$ms")
+    }
+    out.push_str("}")
+}
+
+priv fn pad(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.mmm]Z` for a non-negative millisecond count within year 9999. Computed
+/// here because `std.time.Timestamp` ends in year 2262.
+priv fn rfc3339(ms: i64) -> str {
+    let total = ms.to_u64()
+    let millis = total % 1000u64
+    let seconds = total / 1000u64
+    let date = std.time.civil_from_days((seconds / 86400u64).to_i64())
+    let of_day = seconds % 86400u64
+    let y = date.year.to_u64()
+    let m = date.month.to_u64()
+    let d = date.day.to_u64()
+    let head = "${pad(y, 4u64)}-${pad(m, 2u64)}-${pad(d, 2u64)}T${pad(of_day / 3600u64, 2u64)}:${pad((of_day / 60u64) % 60u64, 2u64)}:${pad(of_day % 60u64, 2u64)}"
+    if millis == 0u64 { "${head}Z" } else { "${head}.${pad(millis, 3u64)}Z" }
+}
+
+priv fn ext_value(mut out: std.bytes.Bytes, v: Value, relaxed: bool) {
+    match v {
+        .Double(x) => {
+            let finite = x == x && x - x == 0.0
+            if relaxed && finite { out.push_str(double_text(x)) }
+            else { ext_wrapped(mut out, "numberDouble", double_text(x)) }
+        }
+        .String(s) => { std.json.push_str(mut out, s) }
+        .Document(d) => { ext_document(mut out, d, relaxed) }
+        .Array(items) => {
+            out.push_str("[")
+            let first = true
+            for item in items {
+                if !first { out.push_str(",") }
+                first = false
+                ext_value(mut out, item, relaxed)
+            }
+            out.push_str("]")
+        }
+        .Binary(bin) => {
+            out.push_str("{\"$$binary\":{\"base64\":")
+            std.json.push_str(mut out, std.enc.base64_str(bin.data.view_of(), .Standard))
+            out.push_str(",\"subType\":\"")
+            let sub: Vec<u8> = [bin.subtype]
+            out.push_str(std.enc.hex_str(sub.view_of()))
+            out.push_str("\"}}")
+        }
+        .ObjectId(id) => { ext_wrapped(mut out, "oid", id.to_hex()) }
+        .Bool(b) => { out.push_str(if b { "true" } else { "false" }) }
+        .DateTime(ms) => { ext_date(mut out, ms, relaxed) }
+        .Null => { out.push_str("null") }
+        .Int32(n) => {
+            if relaxed { out.push_str("$n") } else { ext_wrapped(mut out, "numberInt", "$n") }
+        }
+        .Timestamp(t) => {
+            let seconds = t >> 32u64
+            let increment = t & 0xffff_ffffu64
+            out.push_str("{\"$$timestamp\":{\"t\":$seconds,\"i\":$increment}}")
+        }
+        .Int64(n) => {
+            if relaxed { out.push_str("$n") } else { ext_wrapped(mut out, "numberLong", "$n") }
+        }
+        .Decimal128(d) => { ext_wrapped(mut out, "numberDecimal", d.to_text()) }
+        .Regex(r) => {
+            out.push_str("{\"$$regularExpression\":{\"pattern\":")
+            std.json.push_str(mut out, r.pattern)
+            out.push_str(",\"options\":")
+            std.json.push_str(mut out, sorted_text(r.options))
+            out.push_str("}}")
+        }
+        .JavaScript(code) => { ext_wrapped(mut out, "code", code) }
+        .JavaScriptWithScope(cs) => {
+            out.push_str("{\"$$code\":")
+            std.json.push_str(mut out, cs.code)
+            out.push_str(",\"$$scope\":")
+            ext_document(mut out, cs.scope, relaxed)
+            out.push_str("}")
+        }
+        .Symbol(s) => { ext_wrapped(mut out, "symbol", s) }
+        .Undefined => { out.push_str("{\"$$undefined\":true}") }
+        .DbPointer(p) => {
+            out.push_str("{\"$$dbPointer\":{\"$$ref\":")
+            std.json.push_str(mut out, p.collection)
+            out.push_str(",\"$$id\":")
+            ext_wrapped(mut out, "oid", p.id.to_hex())
+            out.push_str("}}")
+        }
+        .MinKey => { out.push_str("{\"$$minKey\":1}") }
+        .MaxKey => { out.push_str("{\"$$maxKey\":1}") }
+    }
+}
+
+priv fn sorted_text(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    raw.sort()
+    std.text.from_utf8(raw) ?? ""
+}

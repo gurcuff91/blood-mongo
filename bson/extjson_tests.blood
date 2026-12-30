@@ -1,0 +1,132 @@
+/// Extended JSON and Decimal128 text beyond what the corpus covers. Date texts match pymongo.
+namespace mongo.bson
+
+priv fn relaxed_date(ms: i64) -> str {
+    Document.new().with("d", Value.DateTime(ms)).to_relaxed_json()
+}
+
+priv fn date_of(text: str) -> i64 fails { ExtJsonError } {
+    let d = Document.from_json("{\"d\":{\"$$date\":\"${text}\"}}")?
+    if d.get_view("d") is .Some(v) {
+        match v.to_owned() {
+            .DateTime(ms) => { return ms }
+            _ => {}
+        }
+    }
+    fail ExtJsonError.Syntax
+}
+
+priv fn date_refused(text: str) {
+    let r = try date_of(text)
+    assert r is .Err(_)
+}
+
+priv fn json_fails(text: str, want: ExtJsonError) {
+    let r = try Document.from_json(text)
+    assert r is .Err(e) && e == want
+}
+
+test "extjson: relaxed dates are RFC 3339 from 1970 to 9999, else a number" {
+    assert relaxed_date(0) == "{\"d\":{\"$$date\":\"1970-01-01T00:00:00Z\"}}"
+    assert relaxed_date(951782400000) == "{\"d\":{\"$$date\":\"2000-02-29T00:00:00Z\"}}"
+    assert relaxed_date(4107542400000) == "{\"d\":{\"$$date\":\"2100-03-01T00:00:00Z\"}}"
+    // Past the year 2262, where std.time.Timestamp ends.
+    assert relaxed_date(16725225599999) == "{\"d\":{\"$$date\":\"2499-12-31T23:59:59.999Z\"}}"
+    assert relaxed_date(253402300799999) == "{\"d\":{\"$$date\":\"9999-12-31T23:59:59.999Z\"}}"
+    assert relaxed_date(253402300800000) == "{\"d\":{\"$$date\":{\"$$numberLong\":\"253402300800000\"}}}"
+    assert relaxed_date(-1) == "{\"d\":{\"$$date\":{\"$$numberLong\":\"-1\"}}}"
+}
+
+test "extjson: date text with offsets and fractions" {
+    assert date_of("1970-01-01T00:00:00Z")? == 0i64
+    assert date_of("2000-02-29T12:00:00.5+02:30")? == 951816600500i64
+    assert date_of("1969-12-31T23:59:59.999Z")? == -1i64
+    assert date_of("2012-12-24T12:15:30.501999Z")? == 1356351330501i64
+    assert date_of("9999-12-31T23:59:59.999Z")? == 253402300799999i64
+    assert date_of("1970-01-01T00:00:00-01:00")? == 3600000i64
+}
+
+test "extjson: malformed date text is refused" {
+    for text in ["2023-02-29T00:00:00Z", "2023-13-01T00:00:00Z", "2023-01-00T00:00:00Z", "2023-01-01T24:00:00Z", "2023-01-01T00:60:00Z", "2023-01-01T00:00:00", "2023-01-01T00:00:00.Z", "2023-01-01 00:00:00Z", "2023-01-01T00:00:00Zx", "2023-01-01T00:00:00+0100", "23-01-01T00:00:00Z", ""] {
+        date_refused(text)
+    }
+}
+
+test "extjson: plain numbers pick the narrowest type" {
+    let d = Document.from_json("{\"a\":1,\"b\":-2147483648,\"c\":2147483648,\"d\":1.0,\"e\":1e2,\"f\":18446744073709551616}")?
+    assert d == Document.new()
+        .with("a", Value.Int32(1))
+        .with("b", Value.Int32(-2147483648))
+        .with("c", Value.Int64(2147483648))
+        .with("d", Value.Double(1.0))
+        .with("e", Value.Double(100.0))
+        .with("f", Value.Double(18446744073709551616.0))
+}
+
+test "extjson: query operators and DBRef keys are ordinary fields" {
+    let d = Document.from_json("{\"age\":{\"$$gt\":21},\"ref\":{\"$$ref\":\"c\",\"$$id\":1}}")?
+    let gt = Value.Document(Document.new().with("$$gt", Value.Int32(21)))
+    assert d.get_view("age") is .Some(v) && v.to_owned() == gt
+    assert d.to_relaxed_json() == "{\"age\":{\"$$gt\":21},\"ref\":{\"$$ref\":\"c\",\"$$id\":1}}"
+}
+
+test "extjson: errors" {
+    json_fails("{", ExtJsonError.Syntax)
+    json_fails("[1]", ExtJsonError.NotADocument)
+    json_fails("1", ExtJsonError.NotADocument)
+    json_fails("{\"$$oid\":\"507f1f77bcf86cd799439011\"}", ExtJsonError.NotADocument)
+    json_fails("{\"a\":{\"$$numberInt\":\"2147483648\"}}", ExtJsonError.BadWrapper { key: "$$numberInt" })
+    json_fails("{\"a\":{\"$$timestamp\":{\"t\":4294967296,\"i\":0}}}", ExtJsonError.BadWrapper { key: "$$timestamp" })
+    json_fails("{\"a\":{\"$$binary\":{\"base64\":\"!!\",\"subType\":\"00\"}}}", ExtJsonError.BadWrapper { key: "$$binary" })
+}
+
+priv fn nested(levels: u64) -> str {
+    let out: str = ""
+    for _ in 0..levels { out.push("{\"a\":") }
+    out.push("1")
+    for _ in 0..levels { out.push("}") }
+    out
+}
+
+test "extjson: nesting is capped" {
+    let ok = try Document.from_json(nested(100u64))
+    assert ok is .Ok(_)
+    json_fails(nested(101u64), ExtJsonError.TooDeep)
+}
+
+priv fn dec(text: str) -> str fails { DecimalError } {
+    Decimal128.parse(text)?.to_text()
+}
+
+priv fn dec_fails(text: str, want: DecimalError) {
+    let r = try Decimal128.parse(text)
+    assert r is .Err(e) && e == want
+}
+
+test "decimal128: exactness limits" {
+    assert dec("1234567890123456789012345678901234")? == "1234567890123456789012345678901234"
+    assert dec("12345678901234567890123456789012340")? == "1.234567890123456789012345678901234E+34"
+    dec_fails("12345678901234567890123456789012345", DecimalError.Inexact)
+    dec_fails("1E6145", DecimalError.Inexact)
+    dec_fails("1E-6177", DecimalError.Inexact)
+    dec_fails("1E999999999999999999999", DecimalError.Inexact)
+    assert dec("10E-6177")? == "1E-6176"
+    assert dec("0E999999999999999999999")? == "0E+6111"
+    dec_fails("", DecimalError.Syntax)
+    dec_fails("1.2.3", DecimalError.Syntax)
+    dec_fails("e5", DecimalError.Syntax)
+}
+
+test "decimal128: property, any finite text survives a parse" (seed: u64, mut t: std.Tape) {
+    let digits: str = "1"
+    let n = t.pick(34u64)
+    for _ in 0..n {
+        let d = t.pick(10u64)
+        digits.push("$d")
+    }
+    let exp = t.int_span(-6000i64, 6000i64)
+    let text = if t.pick(2u64) == 0u64 { "${digits}E${exp}" } else { "-${digits}E${exp}" }
+    let first = dec(text)?
+    assert dec(first)? == first
+    assert Decimal128.parse(first)? == Decimal128.parse(text)?
+}

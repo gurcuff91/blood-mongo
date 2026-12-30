@@ -74,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serde.
 - `Bson` for `std.time.Timestamp` (a `DateTime`, rounded down to the millisecond),
   `std.time.Duration` (nanoseconds as `Int64`) and tuples of five to eight elements.
+- Extended JSON: `Document.to_canonical_json`, `to_relaxed_json` and `from_json` (`ExtJsonError`).
+- `Decimal128.to_text` and `Decimal128.parse` (`DecimalError`), exact: it never rounds.
+- The official corpus now runs in full: binary, Extended JSON and Decimal128 string cases.
 
 ### Fixed
 - A missing field inside an enum variant now takes the value declared in the variant.
