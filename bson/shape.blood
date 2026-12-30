@@ -103,3 +103,82 @@ pub fn from_internal(v: Value, tag: str, spec: str, deny: bool) -> Value fails {
     if n == 1u64 { return variant_wrap(name, items[0].clone()) }
     variant_wrap(name, Value.Array(items))
 }
+
+/// A tuple variant's payload must be an array of exactly `n` values. `at` names it when it is too
+/// long; `prefix` is the adjacent form's content key, or empty.
+pub fn check_tuple(v: Value, n: u64, at: str, prefix: str) fails { ConvertError } {
+    match v {
+        .Array(items) => {
+            if items.len() > n { fail ConvertError.new(ConvertKind.TypeMismatch).at(at) }
+            if items.len() < n {
+                let short = ConvertError.new(ConvertKind.MissingField).at_index(items.len())
+                if prefix == "" { fail short }
+                fail short.at(prefix)
+            }
+        }
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch).at(at),
+    }
+}
+
+/// Turns the externally tagged form into the adjacently tagged one:
+/// `"Name"` or `{ "Name": payload }` becomes `{ tag: "Name", content: payload }`.
+pub fn to_adjacent(v: Value, tag: str, content: str, spec: str) -> Value fails { ConvertError } {
+    let parsed = variant_tag(v)?
+    let out: Vec<(str, Value)> = []
+    out.push((tag.clone(), Value.String(parsed.name.clone())))
+    if (variant_shape(spec, parsed.name) ?? "u") != "u" {
+        let payload = variant_payload(parsed)?
+        out.push((content.clone(), payload))
+    }
+    Value.Document(Document { fields: out })
+}
+
+/// The reverse of `to_adjacent`. Both keys may sit anywhere and appear at most once. Other keys are
+/// ignored unless `deny`.
+pub fn from_adjacent(v: Value, tag: str, content: str, spec: str, deny: bool) -> Value fails { ConvertError } {
+    let d: Document = match v {
+        .Document(doc) => doc.clone(),
+        _ => fail ConvertError.new(ConvertKind.TypeMismatch),
+    }
+    let name: str = ""
+    let named = false
+    let data: Option<Value> = .None
+    for f in d.fields {
+        if f.0 == tag {
+            if named { fail ConvertError.new(ConvertKind.TypeMismatch).at(tag) }
+            named = true
+            match f.1 {
+                .String(s) => { name = s.clone() }
+                _ => fail ConvertError.new(ConvertKind.TypeMismatch).at(tag),
+            }
+        } else if f.0 == content {
+            if data is .Some(_) { fail ConvertError.new(ConvertKind.TypeMismatch).at(content) }
+            data = .Some(f.1.clone())
+        } else if deny {
+            fail ConvertError.new(ConvertKind.TypeMismatch).at(f.0)
+        }
+    }
+    if !named { fail ConvertError.new(ConvertKind.MissingField).at(tag) }
+    let shape: str = match variant_shape(spec, name) {
+        .Some(s) => s.clone(),
+        .None => fail ConvertError.new(ConvertKind.TypeMismatch).at(tag),
+    }
+    if shape == "u" {
+        if data is .Some(x) {
+            if x != Value.Null { fail ConvertError.new(ConvertKind.TypeMismatch).at(content) }
+        }
+        return Value.String(name)
+    }
+    let payload: Value = match data {
+        .Some(x) => x.clone(),
+        .None => {
+            if shape != "1o" { fail ConvertError.new(ConvertKind.MissingField).at(content) }
+            Value.Null
+        }
+    }
+    if shape == "n" {
+        if !(payload is .Document(_)) { fail ConvertError.new(ConvertKind.TypeMismatch).at(content) }
+    }
+    variant_wrap(name, payload)
+}
+

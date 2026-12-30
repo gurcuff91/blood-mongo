@@ -4,8 +4,10 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 ## BSON (`mongo.bson`)
 
-- [ ] **Typed encoding: other enum representations.** The default is externally tagged, like the
-      official Rust driver. Internally tagged is done (`tag`). Missing: adjacently tagged and untagged forms, and for storing a unit-only enum as an integer.
+- [ ] **Typed encoding: untagged enums** (no variant name in the document; try each variant in
+      order). Rare: ambiguous variants can be picked silently and errors cannot say why nothing
+      matched. A `Value` field covers mixed-type data meanwhile. Also: storing a unit-only enum as
+      an integer.
 - [ ] **Typed encoding: remaining field types.** `std.Duration`, `std.time.Timestamp`,
       `Rc`/`Shared`, `std.Redacted<T>`, tuples longer than four, map keys other than `str`, `u64`
       and `i64`, and `Vec<u8>` as `Binary` (the impls overlap: `ambiguous_impl`). Fixed-size arrays

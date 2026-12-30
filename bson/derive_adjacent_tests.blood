@@ -1,0 +1,112 @@
+/// `tag` with `content`, the adjacently tagged form. Expected documents and accept/refuse decisions
+/// were checked against serde 1.x with `#[serde(tag = "t", content = "c")]`.
+namespace mongo.bson
+
+@derive(mongo.bson.Bson, Eq, Show)
+@mongo.bson.Bson(tag: "t", content: "c")
+pub enum Adj { Unit, Named { a: i32 }, One(i32), Two(i32, str), Maybe(Option<i32>) }
+
+priv fn doc_t(name: str) -> Document { Document.new().with("t", Value.String(name.clone())) }
+priv fn inner(k: str, move v: Value) -> Value { Value.Document(Document.new().with(k, v)) }
+
+priv fn adj(move d: Document) -> Adj fails { ConvertError } { Bson.from_bson(Value.Document(d))? }
+
+priv fn adj_fails(move d: Document, kind: ConvertKind, path: str) {
+    let r: Result<Adj, ConvertError> = try Bson.from_bson(Value.Document(d))
+    assert r is .Err(e) && e.kind == kind && e.path == path
+}
+
+test "adjacent: each variant shape, as serde writes it" {
+    assert Bson.to_bson(Adj.Unit)? == Value.Document(doc_t("Unit"))
+    assert Bson.to_bson(Adj.Named { a: 1 })? == Value.Document(doc_t("Named").with("c", inner("a", Value.Int32(1))))
+    assert Bson.to_bson(Adj.One(5))? == Value.Document(doc_t("One").with("c", Value.Int32(5)))
+    assert Bson.to_bson(Adj.Two(5, "y"))? == Value.Document(doc_t("Two").with("c", Value.Array([Value.Int32(5), Value.String("y")])))
+    assert Bson.to_bson(Adj.Maybe(.None))? == Value.Document(doc_t("Maybe").with("c", Value.Null))
+}
+
+test "adjacent: every variant round trips through bytes" {
+    for x in [Adj.Unit, Adj.Named { a: 1 }, Adj.One(5), Adj.Two(5, "y"), Adj.Maybe(.Some(2)), Adj.Maybe(.None)] {
+        let v = Bson.to_bson(x)?
+        if v is .Document(d) {
+            let back: Adj = Bson.from_bson(Value.Document(Document.from_bytes(d.to_bytes()?)?))?
+            assert Bson.to_bson(back)? == v
+        } else { assert false }
+    }
+}
+
+test "adjacent: content may come first, a unit may carry Null, a lone Option may be left out" {
+    assert adj(Document.new().with("c", inner("a", Value.Int32(1))).with("t", Value.String("Named")))? == Adj.Named { a: 1 }
+    assert adj(doc_t("Unit").with("c", Value.Null))? == Adj.Unit
+    assert adj(doc_t("Maybe"))? == Adj.Maybe(.None)
+}
+
+test "adjacent: extra keys are ignored by default" {
+    assert adj(doc_t("One").with("c", Value.Int32(1)).with("x", Value.Int32(2)))? == Adj.One(1)
+}
+
+test "adjacent: refused documents name the key at fault" {
+    adj_fails(doc_t("Unit").with("c", Value.Int32(1)), ConvertKind.TypeMismatch, "c")
+    adj_fails(doc_t("Named"), ConvertKind.MissingField, "c")
+    adj_fails(Document.new().with("c", Value.Int32(1)), ConvertKind.MissingField, "t")
+    adj_fails(doc_t("Nope"), ConvertKind.TypeMismatch, "t")
+    adj_fails(doc_t("One").with("c", Value.Int32(1)).with("c", Value.Int32(2)), ConvertKind.TypeMismatch, "c")
+    adj_fails(doc_t("Unit").with("t", Value.String("Unit")), ConvertKind.TypeMismatch, "t")
+    adj_fails(Document.new().with("t", Value.Int32(1)), ConvertKind.TypeMismatch, "t")
+    let r: Result<Adj, ConvertError> = try Bson.from_bson(Value.String("Unit"))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch
+}
+
+test "adjacent: errors inside the data give the full path" {
+    adj_fails(doc_t("Named").with("c", inner("a", Value.String("x"))), ConvertKind.TypeMismatch, "c.a")
+    adj_fails(doc_t("Named").with("c", Value.Document(Document.new())), ConvertKind.MissingField, "c.a")
+    adj_fails(doc_t("Named").with("c", Value.Int32(1)), ConvertKind.TypeMismatch, "c")
+    adj_fails(doc_t("One").with("c", Value.String("x")), ConvertKind.TypeMismatch, "c")
+    adj_fails(doc_t("Two").with("c", Value.Array([Value.Int32(1), Value.Int32(2)])), ConvertKind.TypeMismatch, "c[1]")
+    adj_fails(doc_t("Two").with("c", Value.Array([Value.Int32(1)])), ConvertKind.MissingField, "c[1]")
+    adj_fails(doc_t("Two").with("c", Value.Array([Value.Int32(1), Value.String("y"), Value.Null])), ConvertKind.TypeMismatch, "c")
+}
+
+test "adjacent: a write error gives the same path" {
+    let r: Result<Value, ConvertError> = try Bson.to_bson(AdjBig.Pair(1, 9223372036854775808u64))
+    assert r is .Err(e) && e.path == "data[1]"
+    let r2: Result<Value, ConvertError> = try Bson.to_bson(AdjBig.Rec { n: 9223372036854775808u64 })
+    assert r2 is .Err(e) && e.path == "data.n"
+}
+
+@derive(mongo.bson.Bson, Copy, Eq, Show)
+@mongo.bson.Bson(tag: "kind", content: "data")
+pub enum AdjBig { Pair(u64, u64), Rec { n: u64 } }
+
+@derive(mongo.bson.Bson, Copy, Eq, Show)
+@mongo.bson.Bson(tag: "t", content: "c", deny_unknown_fields, rename_all: "snake_case")
+pub enum AdjStrict { PageView, Named { a: i32 } }
+
+test "adjacent: deny_unknown_fields covers the envelope and the data" {
+    let ok: AdjStrict = Bson.from_bson(Value.Document(doc_t("page_view")))?
+    assert ok == AdjStrict.PageView
+    let r: Result<AdjStrict, ConvertError> = try Bson.from_bson(Value.Document(doc_t("page_view").with("x", Value.Int32(1))))
+    assert r is .Err(e) && e.path == "x"
+    let data = Value.Document(Document.new().with("a", Value.Int32(1)).with("z", Value.Int32(2)))
+    let r2: Result<AdjStrict, ConvertError> = try Bson.from_bson(Value.Document(doc_t("named").with("c", data)))
+    assert r2 is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "z"
+}
+
+/// A field may use the tag's name, since the data has its own document.
+@derive(mongo.bson.Bson, Copy, Eq, Show)
+@mongo.bson.Bson(tag: "t", content: "c")
+pub enum AdjSame { V { t: i32 } }
+
+test "adjacent: a field named like the tag does not collide" {
+    let back: AdjSame = Bson.from_bson(Bson.to_bson(AdjSame.V { t: 3 })?)?
+    assert back == AdjSame.V { t: 3 }
+}
+
+// ---- tuple variants with too many values, in the other forms ----
+
+test "enum: a tuple variant refuses extra values in every form" {
+    let items = Value.Array([Value.Int32(1), Value.String("x"), Value.Bool(true), Value.Int32(9)])
+    let r: Result<Kind, ConvertError> = try Bson.from_bson(inner("Tri", items))
+    assert r is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "Tri"
+    let not_array: Result<Kind, ConvertError> = try Bson.from_bson(inner("Tri", Value.Int32(1)))
+    assert not_array is .Err(e) && e.kind == ConvertKind.TypeMismatch && e.path == "Tri"
+}

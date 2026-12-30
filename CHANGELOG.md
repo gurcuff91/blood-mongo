@@ -70,9 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Benchmarks (`blood bench bson`) and `bson/PERFORMANCE.md`.
 - Encoding no longer copies each key and string: up to 2.1x faster. `from_bson` of large batches
   is about 28% faster.
+- `content`, with `tag`, for adjacently tagged enums: `{ tag: "Name", content: data }`, matching
+  serde.
 
 ### Fixed
 - A missing field inside an enum variant now takes the value declared in the variant.
 - Binary subtype `0x02` (old generic) now checks and strips its inner length, and writes it back.
 - The reader reports `Truncated` for incomplete input and `MissingNul` for a wrong terminator,
   instead of `BadLength`.
+- A tuple enum variant now refuses an array with extra values instead of ignoring them.
+

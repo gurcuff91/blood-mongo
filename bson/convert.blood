@@ -89,9 +89,12 @@ pub struct BsonAttrs {
     pub transparent: bool = false,
     /// Header-only, on an enum: the key that names the variant, `{ tag: "Name", ...fields }`.
     pub tag: str = "",
+    /// Header-only, with `tag`: the variant's data goes under this key instead of beside the tag,
+    /// `{ tag: "Name", content: data }`.
+    pub content: str = "",
 }
 
-@deriver(mongo.bson.derive_bson, attrs: mongo.bson.BsonAttrs, uses: [mongo.bson.doc_start, mongo.bson.doc_put, mongo.bson.doc_finish, mongo.bson.doc_field, mongo.bson.field_or_absent, mongo.bson.encode_field, mongo.bson.variant_tag, mongo.bson.variant_wrap, mongo.bson.variant_payload, mongo.bson.variant_unknown, mongo.bson.variant_is, mongo.bson.tuple_item, mongo.bson.tuple_start, mongo.bson.tuple_put, mongo.bson.tuple_finish, mongo.bson.string_value, mongo.bson.decode_field, mongo.bson.VariantTag, mongo.bson.doc_field_alias, mongo.bson.read_field, mongo.bson.deny_unknown, mongo.bson.has_field, mongo.bson.omit_if_empty, mongo.bson.doc_merge, mongo.bson.to_internal, mongo.bson.from_internal, mongo.bson.Value, std.Option, std.Default])
+@deriver(mongo.bson.derive_bson, attrs: mongo.bson.BsonAttrs, uses: [mongo.bson.doc_start, mongo.bson.doc_put, mongo.bson.doc_finish, mongo.bson.doc_field, mongo.bson.field_or_absent, mongo.bson.encode_field, mongo.bson.variant_tag, mongo.bson.variant_wrap, mongo.bson.variant_payload, mongo.bson.variant_unknown, mongo.bson.variant_is, mongo.bson.tuple_item, mongo.bson.tuple_start, mongo.bson.tuple_put, mongo.bson.tuple_finish, mongo.bson.string_value, mongo.bson.decode_field, mongo.bson.VariantTag, mongo.bson.doc_field_alias, mongo.bson.read_field, mongo.bson.deny_unknown, mongo.bson.has_field, mongo.bson.omit_if_empty, mongo.bson.doc_merge, mongo.bson.to_internal, mongo.bson.from_internal, mongo.bson.to_adjacent, mongo.bson.from_adjacent, mongo.bson.check_tuple, mongo.bson.Value, std.Option, std.Default])
 pub trait Bson {
     /// The BSON form of `x`.
     fn to_bson(x: Self) -> Value fails { ConvertError };
@@ -482,6 +485,9 @@ priv fn derive_struct(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     if std.meta.has_attr(hdr, "tag")? {
         fail std.meta.Refused { field: "", reason: "`tag` goes on an enum, not on a struct" }
     }
+    if std.meta.has_attr(hdr, "content")? {
+        fail std.meta.Refused { field: "", reason: "`content` goes on an enum, not on a struct" }
+    }
     if std.meta.attr_bool(hdr, "transparent")? { return derive_transparent(s)? }
     let case = header_case(s, "rename_all")?
     if std.meta.attr_str(hdr, "rename_all_fields", "")? != "" {
@@ -748,7 +754,7 @@ priv fn derive_transparent(s: std.meta.Schema) -> std.meta.DerivePlan fails { st
     if fields.len() != 1u64 {
         fail std.meta.Refused { field: name.clone(), reason: "`transparent` requires a struct with exactly one field" }
     }
-    for key in ["rename_all", "rename_all_fields", "tag", "deny_unknown_fields"] {
+    for key in ["rename_all", "rename_all_fields", "tag", "content", "deny_unknown_fields"] {
         if std.meta.has_attr(hdr, key)? {
             fail std.meta.Refused { field: name.clone(), reason: "`transparent` cannot be combined with `${key}`" }
         }
@@ -844,8 +850,8 @@ priv fn field_policy(f: std.meta.Field, case: NameCase) -> FieldPolicy fails { s
 
 /// Refuses attributes that only make sense on the header when they sit on a field, and the reverse.
 priv fn check_field_attrs(f: std.meta.Field) fails { std.meta.Refused } {
-    if std.meta.has_attr(f.attrs, "transparent")? || std.meta.has_attr(f.attrs, "tag")? {
-        fail std.meta.Refused { field: f.name.clone(), reason: "`transparent` and `tag` go on the type, not on a field" }
+    if std.meta.has_attr(f.attrs, "transparent")? || std.meta.has_attr(f.attrs, "tag")? || std.meta.has_attr(f.attrs, "content")? {
+        fail std.meta.Refused { field: f.name.clone(), reason: "`transparent`, `tag` and `content` go on the type, not on a field" }
     }
     if std.meta.has_attr(f.attrs, "deny_unknown_fields")? {
         fail std.meta.Refused { field: f.name.clone(), reason: "`deny_unknown_fields` goes on the type, not on a field" }
@@ -876,9 +882,15 @@ priv fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     if std.meta.has_attr(hdr, "tag")? && tag == "" {
         fail std.meta.Refused { field: name.clone(), reason: "`tag` needs a non-empty key name" }
     }
+    let content: str = std.meta.attr_str(hdr, "content", "")?
+    if std.meta.has_attr(hdr, "content")? {
+        if content == "" { fail std.meta.Refused { field: name.clone(), reason: "`content` needs a non-empty key name" } }
+        if tag == "" { fail std.meta.Refused { field: name.clone(), reason: "`content` requires `tag`" } }
+        if content == tag { fail std.meta.Refused { field: name.clone(), reason: "`tag` and `content` must be different keys" } }
+    }
     let spec_parts: Vec<str> = []
     for v in s.variants() {
-        for key in ["rename_all_fields", "tag", "transparent", "flatten"] {
+        for key in ["rename_all_fields", "tag", "content", "transparent", "flatten"] {
             if std.meta.has_attr(v.attrs, key)? {
                 fail std.meta.Refused { field: v.name.clone(), reason: "`${key}` is not supported on a variant" }
             }
@@ -888,13 +900,15 @@ priv fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
             spec_parts.push("u")
         } else if v.positional {
             for f in v.fields { check_field_attrs(f)? }
-            spec_parts.push("${v.fields.len()}")
+            // Adjacent form: a lone `Option` may be left out, so mark it.
+            let optional = content != "" && v.fields.len() == 1u64 && std.meta.instance_item(s, v.fields[0].ty, "std.Option") is .Some(_)
+            spec_parts.push(if optional { "1o" } else { "${v.fields.len()}" })
         } else {
             spec_parts.push("n")
             let seen: Vec<u64> = []
             let keys: Vec<str> = []
             collect_keys(s, v.fields, fields_case, mut seen, mut keys)?
-            if tag != "" && keys.contains(tag) {
+            if tag != "" && content == "" && keys.contains(tag) {
                 fail std.meta.Refused { field: v.name.clone(), reason: "a field uses the `tag` key `${tag}`" }
             }
             if deny && has_flatten(v.fields)? {
@@ -905,12 +919,14 @@ priv fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     let spec: str = join_keys(spec_parts)
     let tagged: bool = tag != ""
 
-    let matched = enum_to_body(s, mut b, variant_case, fields_case, tagged)?
-    let to_body: std.meta.Expr = if tagged {
+    let matched = enum_to_body(s, mut b, variant_case, fields_case, tagged, content)?
+    let to_body: std.meta.Expr = if content != "" {
+        let convert_fn = std.meta.declared_use(s, "mongo.bson.to_adjacent")?
+        let call = quote { $convert_fn($matched, $tag, $content, $spec) }
+        std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
+    } else if tagged {
         let convert_fn = std.meta.declared_use(s, "mongo.bson.to_internal")?
-        let tag_key: str = tag.clone()
-        let spec_text: str = spec.clone()
-        let call = quote { $convert_fn($matched, $tag_key, $spec_text) }
+        let call = quote { $convert_fn($matched, $tag, $spec) }
         std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
     } else { matched }
     let to_fn = std.meta.ImplFn { name: "to_bson", overflow: std.meta.OverflowMode.Default, body: to_body }
@@ -918,15 +934,18 @@ priv fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     // With a tag, first rewrite the document into the externally tagged form, then read that.
     let param = std.meta.param(mut b, 0u32)
     let source: std.meta.Expr = if tagged { std.meta.local(mut b, "bson_ext") } else { param }
-    let reading = enum_from_body(s, mut b, source, variant_case, fields_case, deny, tagged)?
+    let reading = enum_from_body(s, mut b, source, variant_case, fields_case, deny, tagged, content)?
     let from_body: std.meta.Expr = if tagged {
-        let convert_fn = std.meta.declared_use(s, "mongo.bson.from_internal")?
         let value_def = std.meta.declared_use(s, "mongo.bson.Value")?
         let value_ty = std.meta.named_ty(mut b, value_def)
         let v = std.meta.param(mut b, 0u32)
-        let tag_key: str = tag.clone()
-        let spec_text: str = spec.clone()
-        let call = quote { $convert_fn($v, $tag_key, $spec_text, $deny) }
+        let call: std.meta.Expr = if content != "" {
+            let convert_fn = std.meta.declared_use(s, "mongo.bson.from_adjacent")?
+            quote { $convert_fn($v, $tag, $content, $spec, $deny) }
+        } else {
+            let convert_fn = std.meta.declared_use(s, "mongo.bson.from_internal")?
+            quote { $convert_fn($v, $tag, $spec, $deny) }
+        }
         let prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
         std.meta.seq(mut b, [std.meta.Step.Let { name: "bson_ext", ty: value_ty, value: prop }], reading)
     } else { reading }
@@ -935,7 +954,22 @@ priv fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     std.meta.emit(b, fns)
 }
 
-priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case: NameCase, fields_case: NameCase, tagged: bool) -> std.meta.Expr fails { std.meta.Refused } {
+/// Where an error in a variant's only unnamed field is reported.
+priv fn single_label(tagged: bool, content: str, key: str) -> str {
+    if content != "" { content.clone() } else if tagged { "0" } else { key.clone() }
+}
+
+/// Where an error in unnamed field `i` of a variant is reported.
+priv fn item_label(tagged: bool, content: str, key: str, i: u64) -> str {
+    if content != "" { "${content}[$i]" } else if tagged { "$i" } else { "${key}.$i" }
+}
+
+/// Where an error in a named field of a variant is reported.
+priv fn field_label(content: str, key: str) -> str {
+    if content != "" { "${content}.${key}" } else { key.clone() }
+}
+
+priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case: NameCase, fields_case: NameCase, tagged: bool, content: str) -> std.meta.Expr fails { std.meta.Refused } {
     let scrut = std.meta.param(mut b, 0u32)
     let wrap_fn = std.meta.declared_use(s, "mongo.bson.variant_wrap")?
     let str_fn = std.meta.declared_use(s, "mongo.bson.string_value")?
@@ -965,7 +999,7 @@ priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case: 
                 type_args: [v.fields[0].ty],
                 has_member: false,
                 member: "",
-                args: [std.meta.read_arg(local), std.meta.read_arg(std.meta.str_lit(mut b, if tagged { "0" } else { key.clone() }))],
+                args: [std.meta.read_arg(local), std.meta.read_arg(std.meta.str_lit(mut b, single_label(tagged, content, key)))],
             })
             let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
             arms.push(std.meta.arm(mut b, pat, quote { $wrap_fn($key, $enc_prop) }))
@@ -976,7 +1010,7 @@ priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case: 
             let acc: std.meta.Expr = quote { $tstart_fn() }
             for i in 0..v.fields.len() {
                 let local = std.meta.local(mut b, std.meta.numbered("l_", i))
-                let label: str = if tagged { "$i" } else { "${v.name}.$i" }
+                let label: str = item_label(tagged, content, key, i)
                 let enc = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
                     callee: enc_fn,
                     type_args: [v.fields[i].ty],
@@ -1010,7 +1044,7 @@ priv fn enum_to_body(s: std.meta.Schema, mut b: std.meta.Builder, variant_case: 
                 type_args: [f.ty],
                 has_member: false,
                 member: "",
-                args: [std.meta.read_arg(local), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
+                args: [std.meta.read_arg(local), std.meta.read_arg(std.meta.str_lit(mut b, field_label(content, fkey)))],
             })
             let enc_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: enc })
             let local2 = std.meta.local(mut b, "l_".concat(f.name))
@@ -1054,7 +1088,7 @@ priv fn tuple_field_value(
     std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec })
 }
 
-priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder, v: std.meta.Expr, variant_case: NameCase, fields_case: NameCase, deny: bool, tagged: bool) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder, v: std.meta.Expr, variant_case: NameCase, fields_case: NameCase, deny: bool, tagged: bool, content: str) -> std.meta.Expr fails { std.meta.Refused } {
     let tag_fn = std.meta.declared_use(s, "mongo.bson.variant_tag")?
     let is_fn = std.meta.declared_use(s, "mongo.bson.variant_is")?
     let payload_fn = std.meta.declared_use(s, "mongo.bson.variant_payload")?
@@ -1109,13 +1143,18 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder, v: std.meta.
                     type_args: [var.fields[0].ty],
                     has_member: false,
                     member: "",
-                    args: [std.meta.read_arg(payload), std.meta.read_arg(std.meta.str_lit(mut b, if tagged { "0" } else { key }))],
+                    args: [std.meta.read_arg(payload), std.meta.read_arg(std.meta.str_lit(mut b, single_label(tagged, content, key)))],
                 })
                 let dec_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec })
                 inits.push(std.meta.FieldInit { name: var.fields[0].name.clone(), value: dec_prop })
             } else if var.positional {
+                let check_fn = std.meta.declared_use(s, "mongo.bson.check_tuple")?
+                let count: u64 = var.fields.len()
+                let at: str = single_label(false, content, key)
+                let check = quote { $check_fn($payload, $count, $at, $content) }
+                guards.push(std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: check }))
                 for i in 0..var.fields.len() {
-                    let label: str = if tagged { "$i" } else { "${key}.$i" }
+                    let label: str = item_label(tagged, content, key, i)
                     let val = tuple_field_value(mut b, item_fn, dec_fn, payload, i, var.fields[i].ty, label)
                     inits.push(std.meta.FieldInit { name: var.fields[i].name.clone(), value: val })
                 }
@@ -1167,7 +1206,7 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder, v: std.meta.
                                 type_args: [f.ty],
                                 has_member: false,
                                 member: "",
-                                args: [std.meta.read_arg(found_prop), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
+                                args: [std.meta.read_arg(found_prop), std.meta.read_arg(std.meta.str_lit(mut b, field_label(content, fkey)))],
                             })
                             let read_prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
                             let dflt: std.meta.Expr = if declared_value is .Some(lit) {
@@ -1182,7 +1221,7 @@ priv fn enum_from_body(s: std.meta.Schema, mut b: std.meta.Builder, v: std.meta.
                                 type_args: [f.ty],
                                 has_member: false,
                                 member: "",
-                                args: [std.meta.read_arg(found_prop), std.meta.read_arg(std.meta.str_lit(mut b, fkey))],
+                                args: [std.meta.read_arg(found_prop), std.meta.read_arg(std.meta.str_lit(mut b, field_label(content, fkey)))],
                             })
                             std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
                         }
