@@ -14,9 +14,9 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       (separate `extended-json` specification), but Go (`extjson_*`), Rust (`extjson`) and JS
       (`EJSON`) all ship it inside their BSON package. Low priority. Oracle behaviour for both
       modes was captured from `pymongo.json_util`.
-- [ ] **Benchmarks** with `blood bench`; the writer copies each string once.
-
-- [ ] **Reader allocates each key and string.** A borrowed (`view`) decoder would avoid copies.
+- [ ] **Borrowed reader** (`view`) for partial reads, such as `ok` and `cursor` in a server
+      reply. Measured: walking the bytes is about 8x cheaper than a full decode (28 ns vs 237 ns).
+      Decide when the driver shows it matters.
 - [ ] **Corpus `parseErrors` and Extended JSON cases** run only the binary `valid` and
       `decodeErrors` sections; the string-parsing sections wait for Extended JSON and Decimal128 text.
 
