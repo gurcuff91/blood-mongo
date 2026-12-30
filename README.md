@@ -104,7 +104,7 @@ blood check && blood test && blood lint
 blood bench bson
 ```
 
-Performance figures are in [bson/PERFORMANCE.md](bson/PERFORMANCE.md), pending work in
+Performance figures are in [PERFORMANCE.md](PERFORMANCE.md), pending work in
 [TODO.md](TODO.md).
 
 ## License

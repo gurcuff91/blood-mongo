@@ -78,7 +78,7 @@ First release: the `mongo.bson` package. The `mongo` driver is not implemented y
   `BsonError.DuplicateKey` and `BadArrayKey`.
 - The official MongoDB BSON corpus (`bson/corpus`) runs with `blood test`; all its binary `valid`
   and `decodeErrors` cases pass.
-- Benchmarks (`blood bench bson`) and `bson/PERFORMANCE.md`.
+- Benchmarks (`blood bench bson`) and `PERFORMANCE.md`.
 - Encoding no longer copies each key and string: up to 2.1x faster. `from_bson` of large batches
   is about 28% faster.
 - `content`, with `tag`, for adjacently tagged enums: `{ tag: "Name", content: data }`, matching
