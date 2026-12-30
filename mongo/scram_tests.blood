@@ -1,0 +1,136 @@
+/// The expected messages are the example of RFC 7677, section 3.
+namespace mongo
+
+priv const NONCE: str = "rOprNGfwEbeRWgbNEkqO";
+priv const SERVER_FIRST: str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+priv const CLIENT_FINAL: str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+priv const SERVER_FINAL: str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+priv fn exchange_with(server_first: str) -> ScramExchange {
+    ScramExchange { first_bare: scram_first_bare("user", NONCE), nonce: NONCE.clone(), server_first: server_first.clone() }
+}
+
+priv fn scram_refused(password: str, server_first: str, want: ScramError) {
+    let r = try scram_final(password, exchange_with(server_first))
+    assert r is .Err(e) && e == want
+}
+
+test "scram: the RFC 7677 exchange" {
+    let first = scram_first_bare("user", NONCE)
+    assert first == "n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let proof = scram_final("pencil", exchange_with(SERVER_FIRST))?
+    assert proof.message == CLIENT_FINAL
+    proof.verify(SERVER_FINAL)?
+}
+
+test "scram: commas and equals signs in a user name are escaped" {
+    assert scram_first_bare("a,b=c", "n") == "n=a=2Cb=3Dc,r=n"
+    assert scram_first_bare("=,", "n") == "n==3D=2C,r=n"
+}
+
+test "scram: a wrong or missing server signature is refused" {
+    let proof = scram_final("pencil", exchange_with(SERVER_FIRST))?
+    for reply in ["v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G8=", "v=", "v=AAAA", "v=!!!"] {
+        let r = try proof.verify(reply)
+        assert r is .Err(e) && e == ScramError.BadServerSignature
+    }
+    let other = try proof.verify("e=other-error")
+    assert other is .Err(e) && e == ScramError.BadMessage
+}
+
+test "scram: a hostile first message is refused" {
+    let salt = "s=W22ZaJ0SNY7soEsUEjb6gQ=="
+    scram_refused("pencil", "r=${NONCE}x,${salt}", ScramError.BadMessage)
+    scram_refused("pencil", "x=1,${salt},i=4096", ScramError.BadMessage)
+    scram_refused("pencil", "r=other,${salt},i=4096", ScramError.BadNonce)
+    // The server must add to the nonce, not just echo it.
+    scram_refused("pencil", "r=${NONCE},${salt},i=4096", ScramError.BadNonce)
+    scram_refused("pencil", "r=${NONCE}x,s=!!,i=4096", ScramError.BadMessage)
+    scram_refused("pencil", "r=${NONCE}x,s=,i=4096", ScramError.BadMessage)
+    for count in ["4095", "1000001", "0", "-1", "abc", ""] {
+        scram_refused("pencil", "r=${NONCE}x,${salt},i=${count}", ScramError.BadIterations)
+    }
+}
+
+test "scram: a control character in the password is refused" {
+    scram_refused("pen\ncil", SERVER_FIRST, ScramError.BadPassword)
+    scram_refused("pen\0cil", SERVER_FIRST, ScramError.BadPassword)
+}
+
+test "scram: printing a credential hides the password" {
+    let c = Credential { username: "ana", password: "hunter2secret" }
+    let shown = "$c"
+    assert !shown.contains("hunter2secret") && shown.contains("ana")
+}
+
+// ---- The conversation, against a scripted server ----
+
+priv fn step(text: str, done: bool) -> str {
+    let data = std.enc.base64_str(std.bytes.of_str(text), .Standard)
+    "{\"ok\":1,\"conversationId\":1,\"done\":${done},\"payload\":{\"$$binary\":{\"base64\":\"${data}\",\"subType\":\"00\"}}}"
+}
+
+/// Authenticates with the RFC's nonce against a server giving `replies`, and returns the outcome
+/// and how many requests followed `hello`.
+priv fn conversation(move replies: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    scope {
+        let server = fork { record(listener, replies) }
+        let opened: Result<Connection, Error> = try connect(port)
+        match move opened {
+            .Ok(c) => {
+                let done: Result<(), Error> = try authenticate(mut c, Credential { username: "user", password: "pencil" }, NONCE)
+                match done {
+                    .Ok(_) => report.push("in")
+                    .Err(e) => report.push("$e")
+                }
+                c.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        let seen = server.join_ok()
+        let steps = if seen.len() == 0u64 { 0u64 } else { seen.len() - 1u64 }
+        report.push(" after $steps")
+    }
+    report
+}
+
+priv const HELLO: str = "{\"ok\":1,\"maxWireVersion\":21}";
+
+test "scram: two steps when the server skips the empty exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = conversation([HELLO, step(SERVER_FIRST, false), step(SERVER_FINAL, true)])?
+        assert got == "in after 2"
+    }
+}
+
+test "scram: a third, empty step for an older server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = conversation([HELLO, step(SERVER_FIRST, false), step(SERVER_FINAL, false), step("", true)])?
+        assert got == "in after 3"
+    }
+}
+
+test "scram: an impostor that cannot sign is not trusted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = conversation([HELLO, step(SERVER_FIRST, false), step("v=AAAA", true)])?
+        assert got == "Error.Auth { error: ScramError.BadServerSignature } after 2"
+        // Claiming success straight away proves nothing either.
+        let early = conversation([HELLO, step(SERVER_FIRST, true)])?
+        assert early == "Error.Auth { error: ScramError.BadServerSignature } after 1"
+    }
+}
+
+test "scram: a rejected password is the server's command error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let no = "{\"ok\":0,\"code\":18,\"codeName\":\"AuthenticationFailed\",\"errmsg\":\"Authentication failed.\"}"
+        let got = conversation([HELLO, step(SERVER_FIRST, false), no])?
+        assert got == "Error.Command { code: 18, name: AuthenticationFailed, message: Authentication failed. } after 2"
+    }
+}

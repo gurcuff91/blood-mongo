@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mongo`: `insert_one`, `insert_many` (split by the server's limits), `find`, `find_one`,
   `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`,
   `aggregate` and `Cursor`, with `Error.Write`, `WriteConcern` and `InvalidArgument`.
+- `mongo`: `SCRAM-SHA-256` authentication (`Options.credential`, `Credential`, `Error.Auth`). The
+  server must prove it knows the password too. `Connection.open` now needs `std.sys.Random`.
+- `examples/auth.blood`, for a server with authentication on.
 - `examples/ping.blood` and `examples/crud.blood`, to run against a real server.
 
 ### Removed

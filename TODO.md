@@ -25,7 +25,8 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       `aggregate`, `explain`. `command` covers them meanwhile.
 - [ ] Logical sessions (`lsid`): needed for transactions and retryable writes.
 - [ ] A typed cursor, so each document decodes into a struct as it is read.
-- [ ] Phase 6: SCRAM-SHA-256 authentication.
+- [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
+      mechanism negotiation, X.509, AWS and OIDC.
 - [ ] Phase 7: TLS, connection pool, `mongodb://` and `mongodb+srv://` URIs, `Mongo.Stub` layer
       for tests without a server.
 - [ ] Wire compression (snappy, zstd) and OP_COMPRESSED.

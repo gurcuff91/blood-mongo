@@ -1,0 +1,130 @@
+/// The client side of `SCRAM-SHA-256` (RFC 5802 and RFC 7677, as MongoDB's `auth` specification
+/// uses it). Pure: no sockets and no randomness.
+///
+/// `std` has no SASLprep, so a password is used as its UTF-8 bytes. That is what SASLprep gives for
+/// printable ASCII; a password with other characters works only if it is already in normal form.
+namespace mongo
+
+/// Refused below this, so a hostile server cannot ask for a cheap, crackable proof.
+priv const MIN_ITERATIONS: u64 = 4_096u64;
+/// Refused above this, so a hostile server cannot keep the client busy.
+priv const MAX_ITERATIONS: u64 = 1_000_000u64;
+
+/// Why the exchange was stopped by this side. It never carries the password.
+@derive(Copy, Eq, Show)
+pub enum ScramError {
+    /// The password holds an ASCII control character, which SASLprep forbids.
+    BadPassword,
+    /// A server message is not well formed.
+    BadMessage,
+    /// The server's nonce does not extend the one sent.
+    BadNonce,
+    BadIterations,
+    /// The server did not prove that it knows the password.
+    BadServerSignature,
+}
+
+/// What has been said before the server's first message is answered.
+pub struct ScramExchange {
+    pub first_bare: str,
+    pub nonce: str,
+    pub server_first: str,
+}
+
+/// The client's last message, and the signature the server must answer with.
+pub struct ScramProof {
+    pub message: str,
+    priv server_signature: [u8; 32],
+}
+
+/// `n=user,r=nonce`. The first message on the wire is this after `n,,`.
+pub fn scram_first_bare(username: str, nonce: str) -> str {
+    let name: str = ""
+    let at: u64 = 0u64
+    let b = std.bytes.of_str(username)
+    for i in 0..b.len() {
+        if b[i] == 44u8 || b[i] == 61u8 {
+            name.push(username[at..i])
+            name.push(if b[i] == 44u8 { "=2C" } else { "=3D" })
+            at = i + 1u64
+        }
+    }
+    name.push(username[at..b.len()])
+    "n=${name},r=${nonce}"
+}
+
+/// The comma-separated parts of a message.
+priv fn attributes(message: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(message)
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 44u8 {
+            out.push(message[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(message[start..b.len()].clone())
+    out
+}
+
+/// The value of `name=value`, or `BadMessage` if the part names something else.
+priv fn value_of(part: str, name: str) -> str fails { ScramError } {
+    if !part.starts_with(name) { fail ScramError.BadMessage }
+    part[name.len()..part.len()].clone()
+}
+
+/// Answers the server's first message (`r=…,s=…,i=…`).
+pub fn scram_final(password: str, exchange: ScramExchange) -> ScramProof fails { ScramError } {
+    let first_bare: str = exchange.first_bare.clone()
+    let nonce: str = exchange.nonce.clone()
+    let server_first: str = exchange.server_first.clone()
+    for c in std.bytes.of_str(password) {
+        if c < 32u8 || c == 127u8 { fail ScramError.BadPassword }
+    }
+    let parts = attributes(server_first)
+    if parts.len() < 3u64 { fail ScramError.BadMessage }
+    let full_nonce = value_of(parts[0], "r=")?
+    if !full_nonce.starts_with(nonce) || full_nonce.len() <= nonce.len() { fail ScramError.BadNonce }
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(value_of(parts[1], "s=")?), .Standard)
+    let salt: Vec<u8> = match decoded {
+        .Ok(s) => s.clone(),
+        .Err(_) => fail ScramError.BadMessage,
+    }
+    if salt.len() == 0u64 { fail ScramError.BadMessage }
+    let count: Option<u64> = try std.num.parse_u64(value_of(parts[2], "i=")?)
+    let iterations = count ?? fail ScramError.BadIterations
+    if iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS { fail ScramError.BadIterations }
+
+    let salted: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut salted)
+    let derived = try std.crypto.pbkdf2_hmac_sha256_into(std.bytes.of_str(password), salt.view_of(), iterations.to_u32(), mut salted)
+    if derived is .Err(_) { fail ScramError.BadIterations }
+
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Client Key")
+    defer std.mem.volatile_zero(mut client_key)
+    let stored_key: [u8; 32] = std.crypto.sha256(client_key)
+    // `biws` is base64 of `n,,`: no channel binding.
+    let without_proof = "c=biws,r=${full_nonce}"
+    let auth_message = "${first_bare},${server_first},${without_proof}"
+    let proof: [u8; 32] = std.crypto.hmac_sha256(stored_key, auth_message)
+    for i in 0..32u64 { proof[i] = proof[i] ^ client_key[i] }
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Server Key")
+    defer std.mem.volatile_zero(mut server_key)
+    ScramProof {
+        message: "${without_proof},p=${std.enc.base64_str(proof, .Standard)}",
+        server_signature: std.crypto.hmac_sha256(server_key, auth_message),
+    }
+}
+
+/// Checks the server's last message (`v=…`) in constant time.
+pub fn ScramProof.verify(p: ScramProof, server_final: str) fails { ScramError } {
+    let parts = attributes(server_final)
+    let encoded = value_of(parts[0], "v=")?
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)
+    let signature: Vec<u8> = match decoded {
+        .Ok(s) => s.clone(),
+        .Err(_) => fail ScramError.BadServerSignature,
+    }
+    if !std.crypto.ct_eq(signature.view_of(), p.server_signature) { fail ScramError.BadServerSignature }
+}

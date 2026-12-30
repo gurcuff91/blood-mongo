@@ -5,7 +5,7 @@ MongoDB for the [Blood](https://github.com/anomalyco/blood) programming language
 | Package | What it is | Status |
 |---|---|---|
 | `mongo.bson` (`bson/`) | BSON codec, typed mapping, Extended JSON, ObjectId, UUID, Decimal128 | usable |
-| `mongo` (`mongo/`) | the MongoDB driver | **early**: connects and runs commands; no authentication or TLS yet |
+| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation and `SCRAM-SHA-256`; no TLS yet |
 
 Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed with Blood 0.0.25.
 
@@ -63,8 +63,8 @@ let query = mongo.bson.Document.from_json("{\"age\":{\"$$gt\":21}}")?   // `$$` 
 
 ## Driver (unreleased)
 
-The driver connects to a server without authentication or TLS. It has CRUD, aggregation, cursors
-and `command` for anything else:
+The driver has CRUD, aggregation, cursors, `SCRAM-SHA-256` authentication and `command` for
+anything else. It has **no TLS yet**, so use it only on a network you trust:
 
 ```blood
 provide { std.sys.Host } {
@@ -75,6 +75,16 @@ provide { std.sys.Host } {
 ```
 
 To try it against a local server:
+
+To sign in, pass a credential. `source` is the database where the user was created:
+
+```blood
+let credential = mongo.Credential { username: "app", password: secret, source: "admin" }
+let c = mongo.Connection.open(mongo.Options { credential: .Some(credential) })?
+```
+
+Only `SCRAM-SHA-256` is supported (MongoDB 4.0 or later). Passwords are used as UTF-8 without
+SASLprep, because `std` does not have it.
 
 | On a `Connection` | |
 |---|---|

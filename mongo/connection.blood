@@ -1,4 +1,4 @@
-/// One connection without authentication: `hello`, then commands one at a time.
+/// One connection: `hello`, authentication if asked, then commands one at a time.
 namespace mongo
 
 /// Why an operation failed.
@@ -18,6 +18,9 @@ pub enum Error {
     WriteConcern { code: i32, message: str },
     /// The request was refused before being sent.
     InvalidArgument { reason: str },
+    /// Authentication was abandoned by this side. A server that rejects the password answers
+    /// `Command` with code 18 instead.
+    Auth { error: ScramError },
 }
 
 /// What the server said about itself in its `hello` reply.
@@ -40,6 +43,8 @@ pub struct Options {
     pub timeout_ms: u64 = 30_000,
     /// Reported to the server, shown in its logs.
     pub app_name: str = "",
+    /// `None` connects without authenticating. Sent without TLS: use only on a trusted network.
+    pub credential: Option<Credential> = .None,
 }
 
 pub linear struct Connection {
@@ -183,7 +188,7 @@ priv fn server_info(reply: mongo.bson.Document) -> ServerInfo {
 ///
 /// `OP_MSG` needs wire version 6 (MongoDB 3.6); an older server fails `Unexpected`.
 pub fn Connection.open(options: Options) -> Connection
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let deadline = deadline_after(options.connect_timeout_ms)
@@ -209,13 +214,104 @@ pub fn Connection.open(options: Options) -> Connection
                 max_message_bytes: info.max_message_size_bytes,
                 max_document_bytes: info.max_bson_object_size + 16_384u64,
             }
-            Connection { transport, next_id: 2u32, limits: negotiated, server: info, timeout_ms: options.timeout_ms, broken: false }
+            let c = Connection { transport, next_id: 2u32, limits: negotiated, server: info, timeout_ms: options.timeout_ms, broken: false }
+            if options.credential is .Some(credential) {
+                let signed: Result<(), Error> = try {
+                    if credential.username == "" { fail Error.InvalidArgument { reason: "the username is empty" } }
+                    let nonce = client_nonce()?
+                    authenticate(mut c, credential, nonce)?
+                }
+                if signed is .Err(error) {
+                    c.close()
+                    fail error.clone()
+                }
+            }
+            c
         }
         .Err(error) => {
             transport.close()
             fail error
         }
     }
+}
+
+/// Sends one step of the SASL conversation and reads the reply.
+priv fn sasl_step(mut c: Connection, source: str, command: mongo.bson.Document) -> mongo.bson.Document
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    run_command(mut c, source, command, [])?
+}
+
+priv fn payload_of(reply: mongo.bson.Document) -> str fails { Error } {
+    let found = reply.get_view("payload") ?? fail Error.Auth { error: ScramError.BadMessage }
+    match found.to_owned() {
+        .Binary(b) => {
+            let decoded: Option<str> = try std.bytes.to_str(b.data.view_of())
+            decoded ?? fail Error.Auth { error: ScramError.BadMessage }
+        }
+        _ => fail Error.Auth { error: ScramError.BadMessage },
+    }
+}
+
+priv fn payload(text: str) -> mongo.bson.Value {
+    mongo.bson.Value.Binary(mongo.bson.Binary { subtype: 0u8, data: std.bytes.of_str(text) })
+}
+
+priv fn done(reply: mongo.bson.Document) -> bool {
+    (number(reply, "done") ?? 0i64) == 1i64
+}
+
+priv fn client_nonce() -> str needs { std.sys.Random } fails { Error } {
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(24u64)
+    match drawn {
+        .Ok(bytes) => std.enc.base64_str(bytes.view_of(), .Standard),
+        .Err(_) => fail Error.Unexpected { reason: "the system has no random bytes to give" },
+    }
+}
+
+/// The `SCRAM-SHA-256` conversation. The server is only trusted once it proves it knows the
+/// password too.
+priv fn authenticate(mut c: Connection, credential: Credential, nonce: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let first_bare = scram_first_bare(credential.username, nonce)
+    let options = mongo.bson.Document.new().with("skipEmptyExchange", mongo.bson.Value.Bool(true))
+    let start = mongo.bson.Document.new()
+        .with("saslStart", mongo.bson.Value.Int32(1))
+        .with("mechanism", mongo.bson.Value.String("SCRAM-SHA-256"))
+        .with("payload", payload("n,,${first_bare}"))
+        .with("options", mongo.bson.Value.Document(options))
+    let challenge = sasl_step(mut c, credential.source, start)?
+    if done(challenge) { fail Error.Auth { error: ScramError.BadServerSignature } }
+    let conversation: mongo.bson.Value = match challenge.get_view("conversationId") {
+        .Some(v) => v.to_owned(),
+        .None => fail Error.Auth { error: ScramError.BadMessage },
+    }
+    let server_first = payload_of(challenge)?
+    let computed = try scram_final(credential.password, ScramExchange { first_bare: first_bare.clone(), nonce: nonce.clone(), server_first })
+    let proof: ScramProof = match move computed {
+        .Ok(p) => p,
+        .Err(error) => fail Error.Auth { error },
+    }
+
+    let next = mongo.bson.Document.new()
+        .with("saslContinue", mongo.bson.Value.Int32(1))
+        .with("conversationId", conversation.clone())
+        .with("payload", payload(proof.message))
+    let answer = sasl_step(mut c, credential.source, next)?
+    let checked_signature = try proof.verify(payload_of(answer)?)
+    if checked_signature is .Err(error) { fail Error.Auth { error } }
+    if done(answer) { return }
+
+    // A server that ignores `skipEmptyExchange` wants one more, empty, round.
+    let last = mongo.bson.Document.new()
+        .with("saslContinue", mongo.bson.Value.Int32(1))
+        .with("conversationId", conversation)
+        .with("payload", payload(""))
+    let closing = sasl_step(mut c, credential.source, last)?
+    if !done(closing) { fail Error.Auth { error: ScramError.BadMessage } }
 }
 
 /// What the server reported in `hello`.

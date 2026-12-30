@@ -1,7 +1,7 @@
 /// Programs that use a real MongoDB server, so they are not tests. See the README.
 Package {
     name: "examples"
-    caps: [.Net, .Clock, .Random, .Scheduler, .Stdio]
+    caps: [.Net, .Clock, .Random, .Scheduler, .Stdio, .Env]
     deps: [
         Dep { name: "mongo", caps: [.Net, .Clock, .Random, .Scheduler] }
         Dep { name: "mongo.bson", caps: [.Clock, .Random] }
