@@ -31,8 +31,6 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 ## Project
 
-- [ ] README with installation (`blood pkg add ... --path mongo --name mongo --caps ...`) and examples.
-- [ ] First real tag `v0.1.0` once BSON is complete. Tags `v0.0.6` is a throwaway: delete it then.
 - [ ] CI (GitHub Actions) running `blood check` and `blood test`.
 - [ ] Decide the Blood version policy: `.Blood` deps follow the compiler tag; pin `toolchain`.
 - [ ] Document the cap cost (accepted: generators and UUID helpers stay in `mongo.bson`, as in the

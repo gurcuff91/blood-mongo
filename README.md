@@ -1,0 +1,113 @@
+# blood-mongo
+
+MongoDB for the [Blood](https://github.com/anomalyco/blood) programming language.
+
+| Package | What it is | Status |
+|---|---|---|
+| `mongo.bson` (`bson/`) | BSON codec, typed mapping, Extended JSON, ObjectId, UUID, Decimal128 | usable |
+| `mongo` (`mongo/`) | the MongoDB driver | **not implemented yet** |
+
+Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed with Blood 0.0.25.
+
+## Install
+
+```sh
+blood pkg add github:gurcuff91/blood-mongo@v0.1.0 --path bson --name mongo.bson --caps Clock,Random
+```
+
+`Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
+
+## Example
+
+<!-- example -->
+```blood
+namespace app
+
+@derive(mongo.bson.Bson)
+@mongo.bson.Bson(rename_all: "camelCase")
+pub struct User {
+    @mongo.bson.Bson(rename: "_id")
+    id: mongo.bson.ObjectId,
+    first_name: str,
+    login_count: i32 = 0,
+    @mongo.bson.Bson(omit_empty)
+    tags: Vec<str>,
+}
+
+pub fn main() needs { std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, mongo.bson.BsonError, mongo.bson.ConvertError }
+{
+    provide { std.sys.Host, mongo.bson.ObjectIds.Live } {
+        let user = User { id: mongo.bson.ObjectIds.next(), first_name: "Ada", tags: ["admin"] }
+
+        // struct -> document -> bytes, and back
+        let value = mongo.bson.Bson.to_bson(user)?
+        if value is .Document(doc) {
+            let bytes = doc.to_bytes()?
+            let read = mongo.bson.Document.from_bytes(bytes)?
+            std.sys.Stdio.write_out("${read.to_relaxed_json()}\n")?
+
+            let back: User = mongo.bson.Bson.from_bson(mongo.bson.Value.Document(read))?
+            std.sys.Stdio.write_out("${back.first_name}\n")?
+        }
+    }
+}
+```
+
+Documents can also be built by hand or read from Extended JSON:
+
+```blood
+let filter = mongo.bson.Document.new().with("age", mongo.bson.Value.Int32(36))
+let query = mongo.bson.Document.from_json("{\"age\":{\"$$gt\":21}}")?   // `$$` is a literal `$`
+```
+
+## Typed mapping
+
+`@derive(mongo.bson.Bson)` works on structs and enums, generic ones included.
+
+**Field types**
+
+| Blood | BSON |
+|---|---|
+| `bool`, `str`, `std.text.Char` | Boolean, String |
+| `i8` `i16` `i32` `u8` `u16` | Int32 |
+| `i64` `u32` `u64` | Int64 (`u64` above `i64::MAX` is refused) |
+| `f32` `f64` | Double |
+| `Vec<T>`, `Set<T>`, tuples of 2 to 8 | Array |
+| `Map<str \| u64 \| i64, T>`, `std.OrderedMap<str, T>` | Document |
+| `Option<T>` | omitted when `None` |
+| `Box<T>` | its content |
+| `ObjectId`, `DateTime`, `Timestamp`, `Decimal128`, `Regex`, `Binary`, `Bytes`, `Document`, `Value` | the matching BSON type |
+| `std.time.Timestamp` | DateTime (milliseconds) |
+| `std.time.Duration` | Int64 (nanoseconds) |
+
+A `Vec<u8>` is an array of integers; use `Bytes` for binary data.
+
+**Attributes** follow `std.Json`: `rename`, `alias`, `rename_all`, `rename_all_fields`, `skip`,
+`default`, `omit_empty`, `deny_unknown_fields`, `flatten`, `transparent`, `tag`, plus `content`.
+
+**Enums** are externally tagged by default (`{ "Name": data }`), internally tagged with `tag`
+(`{ "type": "Name", ... }`) and adjacently tagged with `tag` and `content`. Untagged enums are not
+supported.
+
+Conversion errors say where they happened, such as `type mismatch at lines[1].qty`.
+
+## Reading untrusted data
+
+`Document.from_bytes` checks every length and limits size (16 MiB) and depth (100).
+`Document.decode(bytes, Limits.strict())` also refuses duplicate keys and bad array keys.
+
+## Development
+
+```sh
+blood check && blood test && blood lint
+blood bench bson
+```
+
+Performance figures are in [bson/PERFORMANCE.md](bson/PERFORMANCE.md), pending work in
+[TODO.md](TODO.md).
+
+## License
+
+MIT. The test data in `bson/corpus/` is MongoDB's BSON corpus, under CC BY-NC-SA 3.0; see its
+[NOTICE](bson/corpus/NOTICE).

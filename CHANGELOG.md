@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
+First release: the `mongo.bson` package. The `mongo` driver is not implemented yet.
+
 ### Added
 - Initial Blood library scaffold (`blood new --lib`).
 - MIT license.
