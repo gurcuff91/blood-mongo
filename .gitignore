@@ -6,4 +6,3 @@
 *.exp
 *.o
 *.obj
-bson/corpus_tests.blood

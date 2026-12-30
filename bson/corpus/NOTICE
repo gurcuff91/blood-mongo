@@ -1,0 +1,11 @@
+The JSON files in this directory are the BSON corpus from the MongoDB Driver Specifications:
+https://github.com/mongodb/specifications/tree/master/source/bson-corpus/tests
+Copied unmodified at commit 49d9ac24315a5d4b3d0ab367bdc42b4374dd5e6d.
+
+Copyright MongoDB, Inc. Licensed under the Creative Commons Attribution-NonCommercial-ShareAlike
+3.0 United States License: https://creativecommons.org/licenses/by-nc-sa/3.0/us/
+
+They are test data only. The MIT license of this repository does not apply to them.
+
+To update, replace the JSON files with the current ones, then adjust the case counts in
+bson/corpus_tests.blood.

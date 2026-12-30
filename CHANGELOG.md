@@ -65,8 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generic structs and enums (`Page<T>`) work with `@derive(mongo.bson.Bson)`, now covered by tests.
 - `Limits.reject_duplicate_keys`, `Limits.strict_array_keys` and `Limits.strict()`, with the errors
   `BsonError.DuplicateKey` and `BadArrayKey`.
-- `tools/bson_corpus.py` generates tests from the official MongoDB BSON corpus; all its binary
-  `valid` and `decodeErrors` cases pass.
+- The official MongoDB BSON corpus (`bson/corpus`) runs with `blood test`; all its binary `valid`
+  and `decodeErrors` cases pass.
 
 ### Fixed
 - A missing field inside an enum variant now takes the value declared in the variant.

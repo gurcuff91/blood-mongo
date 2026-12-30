@@ -1,0 +1,69 @@
+/// The official MongoDB BSON corpus (`bson/corpus`, see its NOTICE). Every `valid` case must decode
+/// and re-encode to its canonical bytes, and every `decodeErrors` case must be refused.
+namespace mongo.bson
+
+priv fn text(v: std.json.Value, key: str) -> Option<str> {
+    let found = try v.get(key)
+    if found is .Ok(f) {
+        if f is .Str { value } { return Option.Some(value.clone()) }
+    }
+    Option.None
+}
+
+priv fn cases(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = try v.get(key)
+    if found is .Ok(f) {
+        if f is .List { items } {
+            for i in 0..std.buf.len(items) { out.push(std.buf.get(items, i).clone()) }
+        }
+    }
+    out
+}
+
+priv fn reencodes(hex: str, want: str) -> bool {
+    let bytes = try std.enc.hex_decode_vec(hex)
+    if bytes is .Ok(b) {
+        let doc = try Document.from_bytes(b)
+        if doc is .Ok(d) {
+            let enc = try d.to_bytes()
+            if enc is .Ok(out) { return std.enc.hex_str(out) == std.text.ascii_lower_str(want) }
+        }
+    }
+    false
+}
+
+priv fn refused(hex: str) -> bool {
+    let bytes = try std.enc.hex_decode_vec(hex)
+    if bytes is .Ok(b) {
+        let doc = try Document.from_bytes(b)
+        return doc is .Err(_)
+    }
+    false
+}
+
+test "corpus: official BSON corpus" {
+    provide { std.sys.Host } {
+        let valid: u64 = 0u64
+        let errors: u64 = 0u64
+        let failed: str = ""
+        for entry in std.sys.Fs.list("bson/corpus")? {
+            if !entry.name.ends_with(".json") { continue }
+            let file = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text("bson/corpus/${entry.name}")?), 256u64)?
+            for c in cases(file, "valid") {
+                let want = text(c, "canonical_bson") ?? ""
+                valid = valid + 1u64
+                if !reencodes(want, want) { failed.push("${entry.name} valid; ") }
+                if text(c, "degenerate_bson") is .Some(deg) {
+                    if !reencodes(deg, want) { failed.push("${entry.name} degenerate; ") }
+                }
+            }
+            for c in cases(file, "decodeErrors") {
+                errors = errors + 1u64
+                if !refused(text(c, "bson") ?? "") { failed.push("${entry.name} error accepted; ") }
+            }
+        }
+        assert failed == ""
+        assert "$valid/$errors" == "731/75"
+    }
+}
