@@ -1,0 +1,185 @@
+/// A TCP connection that sends and receives `OP_MSG` messages, each call bounded by a deadline.
+namespace mongo
+
+priv const READ_CHUNK: u64 = 65_536;
+priv const POLL_SLICE_NS: u64 = 100_000_000;
+
+/// Why the network failed. After any of these the connection must be closed.
+@derive(Eq, Show)
+pub enum NetError {
+    /// The address is not an IP address and did not resolve.
+    Resolve { host: str },
+    Connect { reason: str },
+    Read { reason: str },
+    Write { reason: str },
+    /// The server closed the connection before a whole message arrived.
+    Closed,
+    TimedOut,
+}
+
+/// An open socket in non-blocking mode. `linear`: it must be closed.
+pub linear struct Transport {
+    priv fd: std.os.Fd,
+}
+
+/// The monotonic time `timeout_ms` from now; `0` means no limit.
+pub fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ms == 0u64 { return std.u64.MAX }
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+}
+
+priv fn connect_timeout(deadline: u64) -> Option<std.os.Timespec> needs { std.sys.Clock } fails { NetError } {
+    if deadline == std.u64.MAX { return .None }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail NetError.TimedOut }
+    let ms = (deadline - now - 1u64) / 1_000_000u64 + 1u64
+    .Some(std.os.Timespec { sec: (ms / 1000u64).to_i64(), nsec: ((ms % 1000u64) * 1_000_000u64).to_i64() })
+}
+
+/// The addresses to try for `host`: itself if it is an IP, else what it resolves to.
+priv fn addresses(host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { NetError } {
+    let out: Vec<std.sys.IpAddr> = []
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    if literal is .Some(ip) {
+        out.push(ip)
+        return out
+    }
+    let resolved = try std.sys.Dns.resolve(host)
+    match resolved {
+        .Ok(names) => {
+            for name in names {
+                let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(name)
+                if ip is .Some(address) { out.push(address) }
+            }
+        }
+        .Err(_) => fail NetError.Resolve { host: host.clone() },
+    }
+    if out.len() == 0u64 { fail NetError.Resolve { host: host.clone() } }
+    out
+}
+
+/// Connects to `host:port`, trying each resolved address until one answers.
+pub fn Transport.connect(host: str, port: u16, deadline: u64) -> Transport
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { NetError }
+{
+    let candidates = addresses(host)?
+    let reason: str = ""
+    for i in 0..candidates.len() {
+        let ip = candidates[i]
+        let timeout = connect_timeout(deadline)?
+        let dialed: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout)
+        match move dialed {
+            .Ok(fd) => {
+                let ready = try std.sys.Net.set_nonblocking(fd, true)
+                if ready is .Err(e) {
+                    std.sys.Net.close(move fd) ?? ()
+                    fail NetError.Connect { reason: "${e}" }
+                }
+                return Transport { fd }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut { fail NetError.TimedOut }
+                reason = "${e}"
+            }
+        }
+    }
+    fail NetError.Connect { reason }
+}
+
+/// Closes the socket. A failure to close is ignored: the connection is being discarded.
+pub fn Transport.close(move t: Transport) needs { std.sys.Net } {
+    let Transport { fd } = move t
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    if e.kind is .WouldBlock { return true }
+    if e.kind is .Other { code } { return code == std.os.EAGAIN }
+    false
+}
+
+/// Sleeps until the socket is ready for `want`, the deadline passes or the task is cancelled.
+priv fn wait_ready(t: Transport, want: std.sys.Interest, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poll: std.sys.Poller = match move opened {
+        .Ok(p) => p,
+        .Err(e) => fail NetError.Read { reason: "${e}" },
+    }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let added = try std.sys.Poll.register_fd(mut poll, t.fd.borrow(), std.sys.Token { raw: 1 }, want)
+    if added is .Err(e) { fail NetError.Read { reason: "${e}" } }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        if std.tasks.scope_cancelled() { fail NetError.Read { reason: "cancelled" } }
+        let slice: Option<u64> = if deadline == std.u64.MAX {
+            .Some(POLL_SLICE_NS)
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail NetError.TimedOut }
+            .Some(std.num.min<u64>(deadline - now, POLL_SLICE_NS))
+        }
+        events.clear()
+        let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut events, slice)
+        match waited {
+            .Ok(n) => { if n > 0u64 { return } }
+            .Err(e) => { if !e.is_interrupted() { fail NetError.Read { reason: "${e}" } } }
+        }
+    }
+}
+
+/// Writes all of `bytes`.
+pub fn Transport.send(t: Transport, bytes: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let empty: [u8; 0] = []
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(t.fd, bytes[at..], empty)
+        match sent {
+            .Ok(n) => {
+                if n == 0u64 { fail NetError.Write { reason: "no progress" } }
+                at = at + n
+            }
+            .Err(e) => {
+                if would_block(e) { wait_ready(t, std.sys.Interest.of(.Writable), deadline)? }
+                else if !e.is_interrupted() { fail NetError.Write { reason: "${e}" } }
+            }
+        }
+    }
+}
+
+/// Appends to `into` until it holds `wanted` bytes.
+priv fn fill(t: Transport, mut into: std.bytes.Bytes, wanted: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    while into.len() < wanted {
+        // Room is taken as data arrives, so a declared length alone reserves nothing.
+        let step = std.num.min<u64>(wanted - into.len(), READ_CHUNK)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(t.fd, mut into, step)
+        match got {
+            .Ok(n) => { if n == 0u64 { fail NetError.Closed } }
+            .Err(e) => {
+                if would_block(e) { wait_ready(t, std.sys.Interest.of(.Readable), deadline)? }
+                else if !e.is_interrupted() { fail NetError.Read { reason: "${e}" } }
+            }
+        }
+    }
+}
+
+/// Reads one whole message. The header is checked before the rest is read.
+pub fn Transport.receive(t: Transport, limits: WireLimits, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError, WireError }
+{
+    let buffer = std.bytes.Bytes.new()
+    fill(t, mut buffer, HEADER_BYTES, deadline)?
+    let header = Header.decode(buffer.view_of(), limits)?
+    fill(t, mut buffer, header.length.to_u64(), deadline)?
+    std.bytes.Bytes.into_vec(move buffer)
+}

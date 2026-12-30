@@ -5,7 +5,7 @@ MongoDB for the [Blood](https://github.com/anomalyco/blood) programming language
 | Package | What it is | Status |
 |---|---|---|
 | `mongo.bson` (`bson/`) | BSON codec, typed mapping, Extended JSON, ObjectId, UUID, Decimal128 | usable |
-| `mongo` (`mongo/`) | the MongoDB driver | **not implemented yet** |
+| `mongo` (`mongo/`) | the MongoDB driver | **early**: connects and runs commands; no authentication or TLS yet |
 
 Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed with Blood 0.0.25.
 
@@ -59,6 +59,25 @@ Documents can also be built by hand or read from Extended JSON:
 ```blood
 let filter = mongo.bson.Document.new().with("age", mongo.bson.Value.Int32(36))
 let query = mongo.bson.Document.from_json("{\"age\":{\"$$gt\":21}}")?   // `$$` is a literal `$`
+```
+
+## Driver (unreleased)
+
+The driver can connect to a server without authentication or TLS and run any command:
+
+```blood
+provide { std.sys.Host } {
+    let c = mongo.Connection.open(mongo.Options { host: "127.0.0.1" })?
+    defer c.close()
+    let reply = c.command("admin", mongo.bson.Document.new().with("ping", mongo.bson.Value.Int32(1)))?
+}
+```
+
+To try it against a local server:
+
+```sh
+docker run -d --name blood-mongo-dev -p 127.0.0.1:27017:27017 mongo:8
+blood run examples.ping.main
 ```
 
 ## Typed mapping

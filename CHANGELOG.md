@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `mongo`: the `OP_MSG` wire format (`Message.encode`, `Received.decode`, `Header.decode`) with
   document sequences, CRC-32C and size limits.
+- `mongo`: `Connection.open` (TCP and `hello`), `command`, `ping`, `server` and `close`, with a
+  deadline per operation. No authentication or TLS yet.
+- `examples/ping.blood`, to run against a real server.
 
 ### Removed
 - The `mongo.double_tag` placeholder.

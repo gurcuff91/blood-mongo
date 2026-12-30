@@ -1,0 +1,23 @@
+/// `blood run examples.ping.main`, against `mongodb://127.0.0.1:27017`.
+namespace examples.ping
+
+pub fn main() fails { mongo.Error } {
+    provide { std.sys.Host } {
+        let c = mongo.Connection.open(mongo.Options { app_name: "ping-example" })?
+        defer c.close()
+        let server = c.server()
+        std.sys.Stdio.eprintln("wire version ${server.max_wire_version}, max document ${server.max_bson_object_size}")
+        c.ping()?
+        std.sys.Stdio.eprintln("ping ok")
+
+        let reply = c.command("admin", mongo.bson.Document.new().with("buildInfo", mongo.bson.Value.Int32(1)))?
+        if reply.get_view("version") is .Some(v) {
+            std.sys.Stdio.eprintln("server ${mongo.bson.Document.new().with("version", v.to_owned()).to_relaxed_json()}")
+        }
+
+        let bogus = try c.command("admin", mongo.bson.Document.new().with("noSuchCommand", mongo.bson.Value.Int32(1)))
+        if bogus is .Err(e) { std.sys.Stdio.eprintln("$e") }
+        c.ping()?
+        std.sys.Stdio.eprintln("still usable after a command error")
+    }
+}

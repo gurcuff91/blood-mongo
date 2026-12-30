@@ -17,9 +17,8 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       Decide when the driver shows it matters.
 ## Driver (`mongo`)
 
-- [ ] Phase 3: TCP transport over `std.sys.Net`, with deadlines. Read the 16-byte header and call
-      `Header.decode` before allocating; check that `response_to` matches the request.
-- [ ] Phase 4: `hello` handshake and `ping`.
+- [ ] Connection follow-ups: integration tests against a real server in CI, automatic reconnect,
+      and reusing one poller per connection instead of opening one per wait.
 - [ ] Phase 5: CRUD (`insert`, `find`, `update`, `delete`), cursors and `getMore`.
 - [ ] Phase 6: SCRAM-SHA-256 authentication.
 - [ ] Phase 7: TLS, connection pool, `mongodb://` and `mongodb+srv://` URIs, `Mongo.Stub` layer

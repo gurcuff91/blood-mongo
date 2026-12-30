@@ -1,0 +1,256 @@
+/// One connection without authentication: `hello`, then commands one at a time.
+namespace mongo
+
+/// Why an operation failed.
+@derive(Eq, Show)
+pub enum Error {
+    Net { error: NetError },
+    Wire { error: WireError },
+    /// A reply did not answer the request just sent.
+    Unexpected { reason: str },
+    /// The server answered with `ok: 0`.
+    Command { code: i32, name: str, message: str },
+    /// An earlier failure left the connection unusable.
+    Broken,
+}
+
+/// What the server said about itself in its `hello` reply.
+@derive(Copy, Eq, Show)
+pub struct ServerInfo {
+    pub max_wire_version: i32,
+    pub max_bson_object_size: u64,
+    pub max_message_size_bytes: u64,
+    pub max_write_batch_size: u64,
+    pub writable_primary: bool,
+}
+
+/// Where and how to connect.
+@derive(Eq, Show)
+pub struct Options {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 27017,
+    pub connect_timeout_ms: u64 = 10_000,
+    /// The limit for one command, from the first byte sent to the last received. `0` is no limit.
+    pub timeout_ms: u64 = 30_000,
+    /// Reported to the server, shown in its logs.
+    pub app_name: str = "",
+}
+
+pub linear struct Connection {
+    priv transport: Transport,
+    priv next_id: u32,
+    priv limits: WireLimits,
+    priv server: ServerInfo,
+    priv timeout_ms: u64,
+    priv broken: bool,
+}
+
+/// The number under `key`, whatever numeric type the server used.
+priv fn number(d: mongo.bson.Document, key: str) -> Option<i64> {
+    let value = d.get_view(key) ?? return Option.None
+    match value.to_owned() {
+        .Int32(n) => Option.Some(n.to_i64()),
+        .Int64(n) => Option.Some(n),
+        .Double(x) => Option.Some(x.to_i64()),
+        .Bool(b) => Option.Some(if b { 1i64 } else { 0i64 }),
+        _ => Option.None,
+    }
+}
+
+priv fn text(d: mongo.bson.Document, key: str) -> str {
+    let value = d.get_view(key) ?? return ""
+    match value.to_owned() {
+        .String(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn size(d: mongo.bson.Document, key: str, fallback: u64) -> u64 {
+    let n = number(d, key) ?? fallback.to_i64()
+    if n <= 0i64 { fallback } else { n.to_u64() }
+}
+
+/// The reply itself if the command succeeded, else `Error.Command`.
+priv fn checked(move reply: mongo.bson.Document) -> mongo.bson.Document fails { Error } {
+    if (number(reply, "ok") ?? 0i64) == 1i64 { return reply }
+    let code = number(reply, "code") ?? 0i64
+    fail Error.Command { code: code.to_i32(), name: text(reply, "codeName"), message: text(reply, "errmsg") }
+}
+
+priv fn receive_message(t: Transport, limits: WireLimits, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    try {
+        t.receive(limits, deadline)?
+    } catch {
+        NetError.Resolve { host } => fail Error.Net { error: NetError.Resolve { host: host.clone() } },
+        NetError.Connect { reason } => fail Error.Net { error: NetError.Connect { reason: reason.clone() } },
+        NetError.Read { reason } => fail Error.Net { error: NetError.Read { reason: reason.clone() } },
+        NetError.Write { reason } => fail Error.Net { error: NetError.Write { reason: reason.clone() } },
+        NetError.Closed => fail Error.Net { error: NetError.Closed },
+        NetError.TimedOut => fail Error.Net { error: NetError.TimedOut },
+        other => fail wire_failure(other),
+    }
+}
+
+priv fn wire_failure(e: WireError) -> Error {
+    Error.Wire { error: e }
+}
+
+/// The bytes of a request. Failing here leaves the socket untouched.
+priv fn request_bytes(command: Message, request_id: u32, limits: WireLimits) -> Vec<u8> fails { Error } {
+    let encoded = try command.encode(request_id, 0u32, limits)
+    match encoded {
+        .Ok(b) => b.clone(),
+        .Err(error) => fail Error.Wire { error },
+    }
+}
+
+/// Sends a request and reads its reply, without judging the reply's `ok`. Any failure here means
+/// the connection can no longer be used.
+priv fn exchange(
+    t: Transport,
+    request: [u8],
+    request_id: u32,
+    limits: WireLimits,
+    deadline: u64,
+) -> mongo.bson.Document
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let sent = try t.send(request, deadline)
+    if sent is .Err(error) { fail Error.Net { error } }
+    let raw: Vec<u8> = receive_message(t, limits, deadline)?
+    let decoded = try Received.decode(raw.view_of(), limits)
+    match decoded {
+        .Ok(reply) => {
+            if reply.header.response_to != request_id {
+                fail Error.Unexpected { reason: "the reply is for request ${reply.header.response_to}, not ${request_id}" }
+            }
+            if (reply.message.flags & FLAG_MORE_TO_COME) != 0u32 {
+                fail Error.Unexpected { reason: "the server started a stream that was not asked for" }
+            }
+            reply.message.body.clone()
+        }
+        .Err(error) => fail Error.Wire { error },
+    }
+}
+
+priv fn hello_command(app_name: str) -> mongo.bson.Document {
+    let driver = mongo.bson.Document.new()
+        .with("name", mongo.bson.Value.String("blood-mongo"))
+        .with("version", mongo.bson.Value.String("0.1.0"))
+    let os = mongo.bson.Document.new().with("type", mongo.bson.Value.String(os_name()))
+    let client = mongo.bson.Document.new()
+    if app_name != "" {
+        let app = mongo.bson.Document.new().with("name", mongo.bson.Value.String(app_name.clone()))
+        client = client.with("application", mongo.bson.Value.Document(app))
+    }
+    client = client.with("driver", mongo.bson.Value.Document(driver)).with("os", mongo.bson.Value.Document(os))
+    mongo.bson.Document.new()
+        .with("hello", mongo.bson.Value.Int32(1))
+        .with("client", mongo.bson.Value.Document(client))
+        .with("$$db", mongo.bson.Value.String("admin"))
+}
+
+priv fn os_name() -> str {
+    match std.os.target() {
+        .Linux => "Linux",
+        .MacOs => "Darwin",
+        .Windows => "Windows",
+        _ => "unknown",
+    }
+}
+
+priv fn server_info(reply: mongo.bson.Document) -> ServerInfo {
+    ServerInfo {
+        max_wire_version: (number(reply, "maxWireVersion") ?? 0i64).to_i32(),
+        max_bson_object_size: size(reply, "maxBsonObjectSize", 16_777_216u64),
+        max_message_size_bytes: size(reply, "maxMessageSizeBytes", 48_000_000u64),
+        max_write_batch_size: size(reply, "maxWriteBatchSize", 100_000u64),
+        writable_primary: (number(reply, "isWritablePrimary") ?? 0i64) == 1i64,
+    }
+}
+
+/// Opens a connection and performs the `hello` handshake.
+///
+/// `OP_MSG` needs wire version 6 (MongoDB 3.6); an older server fails `Unexpected`.
+pub fn Connection.open(options: Options) -> Connection
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline = deadline_after(options.connect_timeout_ms)
+    let dialed: Result<Transport, NetError> = try Transport.connect(options.host, options.port, deadline)
+    let transport: Transport = match move dialed {
+        .Ok(t) => t,
+        .Err(error) => fail Error.Net { error },
+    }
+    let limits = WireLimits.standard()
+    let greeted: Result<mongo.bson.Document, Error> = try {
+        let request = request_bytes(Message { body: hello_command(options.app_name) }, 1u32, limits)?
+        let reply = exchange(transport, request.view_of(), 1u32, limits, deadline)?
+        checked(reply)?
+    }
+    match greeted {
+        .Ok(reply) => {
+            let info = server_info(reply)
+            if info.max_wire_version < 6i32 {
+                transport.close()
+                fail Error.Unexpected { reason: "the server is older than MongoDB 3.6" }
+            }
+            let negotiated = WireLimits {
+                max_message_bytes: info.max_message_size_bytes,
+                max_document_bytes: info.max_bson_object_size + 16_384u64,
+            }
+            Connection { transport, next_id: 2u32, limits: negotiated, server: info, timeout_ms: options.timeout_ms, broken: false }
+        }
+        .Err(error) => {
+            transport.close()
+            fail error
+        }
+    }
+}
+
+/// What the server reported in `hello`.
+pub fn Connection.server(c: Connection) -> ServerInfo {
+    c.server
+}
+
+/// Runs one command against `database` and returns the reply of a successful one.
+///
+/// A network or protocol failure leaves the connection broken; a command the server rejects
+/// (`Error.Command`) does not.
+pub fn Connection.command(mut c: Connection, database: str, command: mongo.bson.Document) -> mongo.bson.Document
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.broken { fail Error.Broken }
+    let body = command.clone().with("$$db", mongo.bson.Value.String(database.clone()))
+    let id = c.next_id
+    c.next_id = if id == 0x7fff_ffffu32 { 1u32 } else { id + 1u32 }
+    let request = request_bytes(Message { body }, id, c.limits)?
+    let deadline = deadline_after(c.timeout_ms)
+    let answered: Result<mongo.bson.Document, Error> = try exchange(c.transport, request.view_of(), id, c.limits, deadline)
+    match answered {
+        .Ok(reply) => checked(reply.clone())?,
+        .Err(error) => {
+            c.broken = true
+            fail error.clone()
+        }
+    }
+}
+
+/// `ping`, the cheapest way to check that the server answers.
+pub fn Connection.ping(mut c: Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = c.command("admin", mongo.bson.Document.new().with("ping", mongo.bson.Value.Int32(1)))?
+}
+
+/// Closes the connection.
+pub fn Connection.close(move c: Connection) needs { std.sys.Net } {
+    let Connection { transport, next_id, limits, server, timeout_ms, broken } = move c
+    transport.close()
+}

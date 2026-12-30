@@ -1,1 +1,1 @@
-Workspace { members: ["mongo", "bson"] }
+Workspace { members: ["mongo", "bson", "examples"] }

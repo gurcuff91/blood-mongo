@@ -3,5 +3,6 @@ Package {
     name: "mongo"
     version: "0.1.0"
     caps: [.Net, .Clock, .Random]
+    test_caps: [.Net, .Clock, .Random, .Scheduler]
     deps: [Dep { name: "mongo.bson", caps: [.Clock, .Random] }]
 }

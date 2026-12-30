@@ -1,0 +1,230 @@
+/// A scripted server on the loopback interface, so these need no MongoDB.
+namespace mongo
+
+/// What the scripted server does with one request.
+@derive(Copy, Eq)
+priv enum Act {
+    /// Answer `ok: 1`.
+    Ok,
+    /// Answer `ok: 0` with a code and message.
+    CommandError,
+    /// Answer an old `maxWireVersion`.
+    Old,
+    /// Answer a message declaring 1 GB.
+    Huge,
+    /// Answer with the wrong `responseTo`.
+    WrongId,
+    /// Read the request and never answer.
+    Silent,
+    /// Close the connection.
+    Hang,
+    /// Answer `ok: 1` one byte at a time.
+    Trickle,
+}
+
+priv fn reply_bytes(response_to: u32, act: Act) -> Vec<u8> {
+    let body = mongo.bson.Document.new()
+    if act == Act.CommandError {
+        body = body.with("ok", mongo.bson.Value.Double(0.0))
+            .with("code", mongo.bson.Value.Int32(13))
+            .with("codeName", mongo.bson.Value.String("Unauthorized"))
+            .with("errmsg", mongo.bson.Value.String("not allowed"))
+    } else {
+        body = body.with("ok", mongo.bson.Value.Double(1.0))
+            .with("maxWireVersion", mongo.bson.Value.Int32(if act == Act.Old { 5i32 } else { 21i32 }))
+            .with("maxBsonObjectSize", mongo.bson.Value.Int32(16_777_216))
+    }
+    let to = if act == Act.WrongId { response_to + 1u32 } else { response_to }
+    let m = Message { body }
+    m.encode(900u32, to, WireLimits.standard()) ?? []
+}
+
+/// Accepts one connection and plays `script`, one act per request.
+priv fn serve(listener: std.os.Fd, script: Vec<Act>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Net.accept(listener)?
+    let ready = try std.sys.Net.set_nonblocking(fd, true)
+    if ready is .Err(e) {
+        std.sys.Net.close(move fd) ?? ()
+        fail e.clone()
+    }
+    let t = Transport { fd }
+    defer t.close()
+    for act in script {
+        let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(5_000u64))
+        let request: Vec<u8> = got ?? return
+        let id = std.bytes.load_u32_le(request.view_of(), 4u64)
+        if act == Act.Hang { return }
+        if act == Act.Silent { continue }
+        let out: Vec<u8> = if act == Act.Huge {
+            [0u8, 0u8, 0u8, 64u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 221u8, 7u8, 0u8, 0u8]
+        } else { reply_bytes(id, act) }
+        if act == Act.Trickle {
+            for i in 0..out.len() {
+                let _ = try t.send(out[i..(i + 1u64)], deadline_after(5_000u64))
+            }
+        } else {
+            let _ = try t.send(out.view_of(), deadline_after(5_000u64))
+        }
+    }
+    // Keep the socket open until the client leaves.
+    let _: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(5_000u64))
+}
+
+priv fn listen_loopback() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let ip = std.sys.IpAddr.parse("127.0.0.1")?
+    std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, 0u16), std.sys.ListenOptions {})?
+}
+
+priv fn show<T>(r: Result<T, Error>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => "$e",
+    }
+}
+
+/// Connects to a server playing `script` and runs `pings` pings, reporting every outcome.
+priv fn session(move script: Vec<Act>, pings: u64, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let report: str = ""
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { let done = try serve(listener, script)
+                            done is .Ok(_) }
+        let opened: Result<Connection, Error> = try Connection.open(Options { port, timeout_ms, connect_timeout_ms: timeout_ms })
+        match move opened {
+            .Ok(c) => {
+                report.push("open")
+                for _ in 0..pings {
+                    let r = try c.ping()
+                    report.push("; ")
+                    report.push(show(r))
+                }
+                c.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        let _ = server.join_ok()
+    }
+    report
+}
+
+test "connection: handshake, then commands on the same socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert session([Act.Ok, Act.Ok, Act.Ok], 2u64, 2_000u64)? == "open; ok; ok"
+    }
+}
+
+test "connection: a reply that arrives byte by byte is assembled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert session([Act.Trickle, Act.Trickle], 1u64, 5_000u64)? == "open; ok"
+    }
+}
+
+test "connection: a rejected command leaves the connection usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = session([Act.Ok, Act.CommandError, Act.Ok], 2u64, 2_000u64)?
+        assert got == "open; Error.Command { code: 13, name: Unauthorized, message: not allowed }; ok"
+    }
+}
+
+test "connection: a silent server times out and the connection is broken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = session([Act.Ok, Act.Silent], 2u64, 300u64)?
+        assert got == "open; Error.Net { error: NetError.TimedOut }; Error.Broken"
+    }
+}
+
+test "connection: a server that hangs up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = session([Act.Ok, Act.Hang], 2u64, 2_000u64)?
+        assert got == "open; Error.Net { error: NetError.Closed }; Error.Broken"
+    }
+}
+
+test "connection: an oversized reply breaks the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = session([Act.Ok, Act.Huge], 2u64, 2_000u64)?
+        assert got == "open; Error.Wire { error: WireError.TooLarge }; Error.Broken"
+    }
+}
+
+test "connection: a reply for another request is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = session([Act.Ok, Act.WrongId], 2u64, 2_000u64)?
+        assert got == "open; Error.Unexpected { reason: the reply is for request 3, not 2 }; Error.Broken"
+    }
+}
+
+test "connection: every request gets a new id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = session([Act.Ok, Act.Ok, Act.WrongId], 2u64, 2_000u64)?
+        assert got == "open; ok; Error.Unexpected { reason: the reply is for request 4, not 3 }"
+    }
+}
+
+test "connection: an old server is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert session([Act.Old], 0u64, 2_000u64)? == "Error.Unexpected { reason: the server is older than MongoDB 3.6 }"
+    }
+}
+
+test "connection: a failed handshake is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert session([Act.CommandError], 0u64, 2_000u64)? == "Error.Command { code: 13, name: Unauthorized, message: not allowed }"
+    }
+}
+
+test "connection: nothing listening" {
+    provide { std.sys.Host } {
+        let listener = listen_loopback()?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+        std.sys.Net.close(move listener)?
+        let opened: Result<Connection, Error> = try Connection.open(Options { port })
+        match move opened {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => { assert e is .Net { error: .Connect { .. } } }
+        }
+    }
+}
+
+test "connection: a command too large to send does not break the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { let done = try serve(listener, [Act.Ok, Act.Ok])
+                                done is .Ok(_) }
+            let huge: str = ""
+            for _ in 0..1_100u64 { huge.push("0123456789012345678901234567890123456789012345678901234567890123") }
+            for _ in 0..8u64 { let copy = huge.clone()
+                               huge.push(copy) }
+            let report: str = ""
+            let opened: Result<Connection, Error> = try Connection.open(Options { port })
+            match move opened {
+                .Ok(c) => {
+                    let big = mongo.bson.Document.new().with("x", mongo.bson.Value.String(huge))
+                    let r = try c.command("db", big)
+                    report.push(show(r))
+                    report.push("; ")
+                    let p = try c.ping()
+                    report.push(show(p))
+                    c.close()
+                }
+                .Err(e) => { report.push("$e") }
+            }
+            assert report == "Error.Wire { error: WireError.BadDocument { error: BsonError.TooLarge } }; ok"
+            let _ = server.join_ok()
+        }
+    }
+}
