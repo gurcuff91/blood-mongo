@@ -12,7 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document sequences, CRC-32C and size limits.
 - `mongo`: `Connection.open` (TCP and `hello`), `command`, `ping`, `server` and `close`, with a
   deadline per operation. No authentication or TLS yet.
-- `examples/ping.blood`, to run against a real server.
+- `mongo`: `insert_one`, `insert_many` (split by the server's limits), `find`, `find_one`,
+  `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`,
+  `aggregate` and `Cursor`, with `Error.Write`, `WriteConcern` and `InvalidArgument`.
+- `examples/ping.blood` and `examples/crud.blood`, to run against a real server.
 
 ### Removed
 - The `mongo.double_tag` placeholder.

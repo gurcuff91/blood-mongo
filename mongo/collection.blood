@@ -1,0 +1,55 @@
+/// The names, options and results the CRUD operations use.
+namespace mongo
+
+/// A collection in a database. It is only a name: nothing is opened or created.
+@derive(Eq, Show)
+pub struct Collection {
+    pub database: str,
+    pub name: str,
+}
+
+/// `Collection.of("shop", "orders")`.
+pub fn Collection.of(database: str, name: str) -> Collection {
+    Collection { database: database.clone(), name: name.clone() }
+}
+
+/// Options of `find`. A zero means "not set".
+pub struct FindOptions {
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+    pub skip: u64 = 0,
+    pub limit: u64 = 0,
+    /// Documents per round trip.
+    pub batch_size: u64 = 0,
+}
+
+/// Options of `aggregate`.
+@derive(Copy)
+pub struct AggregateOptions {
+    pub batch_size: u64 = 0,
+    /// Let large sorts and groups spill to disk.
+    pub allow_disk_use: bool = false,
+}
+
+/// One rejected write. `index` counts from the start of the call, across batches.
+@derive(Eq, Show)
+pub struct WriteError {
+    pub index: u64,
+    pub code: i32,
+    pub message: str,
+}
+
+/// What a write changed.
+@derive(Eq, Show)
+pub struct WriteResult {
+    pub inserted: u64 = 0,
+    /// The `_id` of every document given to an insert, generated ones included. After a failed
+    /// insert, `WriteError.index` says which were rejected.
+    pub inserted_ids: Vec<mongo.bson.Value> = [],
+    /// Documents that matched an update or were deleted.
+    pub matched: u64 = 0,
+    pub modified: u64 = 0,
+    pub deleted: u64 = 0,
+    /// The `_id` created by an upsert.
+    pub upserted_id: Option<mongo.bson.Value> = .None,
+}

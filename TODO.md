@@ -19,7 +19,12 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 
 - [ ] Connection follow-ups: integration tests against a real server in CI, automatic reconnect,
       and reusing one poller per connection instead of opening one per wait.
-- [ ] Phase 5: CRUD (`insert`, `find`, `update`, `delete`), cursors and `getMore`.
+- [ ] CRUD options still missing: collation, hint, `let`, comment, array filters, bypass of
+      validation, a write concern and read preference per call, `maxTimeMS`, and `findOneAndUpdate`
+      / `Replace` / `Delete`, `distinct`, `estimatedDocumentCount`, `bulkWrite`, database-level
+      `aggregate`, `explain`. `command` covers them meanwhile.
+- [ ] Logical sessions (`lsid`): needed for transactions and retryable writes.
+- [ ] A typed cursor, so each document decodes into a struct as it is read.
 - [ ] Phase 6: SCRAM-SHA-256 authentication.
 - [ ] Phase 7: TLS, connection pool, `mongodb://` and `mongodb+srv://` URIs, `Mongo.Stub` layer
       for tests without a server.

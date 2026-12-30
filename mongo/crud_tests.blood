@@ -1,0 +1,264 @@
+/// CRUD against a scripted server that records what it was asked.
+namespace mongo
+
+priv fn parse(json: str) -> mongo.bson.Document {
+    let d = try mongo.bson.Document.from_json(json)
+    if d is .Ok(x) { return x.clone() }
+    mongo.bson.Document.new()
+}
+
+/// Answers each request with the next reply and returns what it received: the body as relaxed
+/// JSON, followed by `+n` for a document sequence of `n`.
+priv fn record(listener: std.os.Fd, replies: Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let seen: Vec<str> = []
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    match move accepted {
+        .Some(fd) => {
+            let ready = try std.sys.Net.set_nonblocking(fd, true)
+            let t = Transport { fd }
+            defer t.close()
+            if ready is .Ok(_) {
+                for reply in replies {
+                    let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(2_000u64))
+                    let raw: Vec<u8> = got ?? break
+                    let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+                    let request = decoded ?? break
+                    let line = request.message.body.to_relaxed_json()
+                    for s in request.message.sequences {
+                        let n = s.documents.len()
+                        line.push("+$n")
+                    }
+                    seen.push(line)
+                    let m = Message { body: parse(reply) }
+                    let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+                    let _ = try t.send(out.view_of(), deadline_after(2_000u64))
+                }
+            }
+        }
+        .None => {}
+    }
+    seen
+}
+
+priv fn hello(batch: u64, message: u64) -> str {
+    "{\"ok\":1,\"maxWireVersion\":21,\"maxWriteBatchSize\":${batch},\"maxMessageSizeBytes\":${message}}"
+}
+
+priv fn connect(port: u16) -> Connection
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    Connection.open(Options { port, timeout_ms: 2_000u64 })?
+}
+
+priv fn docs(n: u64) -> Vec<mongo.bson.Document> {
+    let out: Vec<mongo.bson.Document> = []
+    for i in 0..n { out.push(parse("{\"_id\":$i}")) }
+    out
+}
+
+priv fn inserted(c_result: Result<WriteResult, Error>) -> str {
+    match c_result {
+        .Ok(r) => {
+            let n = r.inserted
+            "inserted $n"
+        }
+        .Err(e) => {
+            if e is .Write { errors, result } {
+                let at: str = ""
+                for x in errors {
+                    let i = x.index
+                    at.push(" $i")
+                }
+                let n = result.inserted
+                return "inserted $n, rejected$at"
+            }
+            "$e"
+        }
+    }
+}
+
+/// Runs one insert of `n` documents and returns the outcome and the requests after `hello`.
+priv fn insert_session(n: u64, ordered: bool, move replies: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    scope {
+        let server = fork { record(listener, replies) }
+        let opened: Result<Connection, Error> = try connect(port)
+        match move opened {
+            .Ok(c) => {
+                provide { mongo.bson.ObjectIds.Sequential } {
+                    let r = try c.insert_many(Collection.of("db", "c"), docs(n), ordered)
+                    report.push(inserted(r))
+                }
+                c.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        let seen = server.join_ok()
+        for i in 1..seen.len() {
+            report.push(" | ")
+            report.push(seen[i])
+        }
+    }
+    report
+}
+
+priv fn request(ordered: bool, n: u64) -> str {
+    "{\"insert\":\"c\",\"ordered\":${ordered},\"$$db\":\"db\"}+$n"
+}
+
+test "crud: insert_many splits by the server's batch size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = insert_session(5u64, true, [hello(2u64, 48_000_000u64), "{\"ok\":1,\"n\":2}", "{\"ok\":1,\"n\":2}", "{\"ok\":1,\"n\":1}"])?
+        assert got == "inserted 5 | ${request(true, 2u64)} | ${request(true, 2u64)} | ${request(true, 1u64)}"
+    }
+}
+
+test "crud: insert_many splits by message size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Each document is 14 bytes; 16384 are reserved for the command, leaving room for two.
+        let got = insert_session(3u64, true, [hello(1000u64, 16_412u64), "{\"ok\":1,\"n\":2}", "{\"ok\":1,\"n\":1}"])?
+        assert got == "inserted 3 | ${request(true, 2u64)} | ${request(true, 1u64)}"
+    }
+}
+
+test "crud: an ordered insert stops at the first rejected batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = insert_session(5u64, true, [hello(2u64, 48_000_000u64), "{\"ok\":1,\"n\":2}", "{\"ok\":1,\"n\":1,\"writeErrors\":[{\"index\":1,\"code\":11000,\"errmsg\":\"dup\"}]}", "{\"ok\":1,\"n\":1}"])?
+        assert got == "inserted 3, rejected 3 | ${request(true, 2u64)} | ${request(true, 2u64)}"
+    }
+}
+
+test "crud: an unordered insert tries every batch and numbers errors across them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad = "{\"ok\":1,\"n\":1,\"writeErrors\":[{\"index\":0,\"code\":11000,\"errmsg\":\"dup\"}]}"
+        let got = insert_session(5u64, false, [hello(2u64, 48_000_000u64), bad.clone(), bad, "{\"ok\":1,\"n\":1}"])?
+        assert got == "inserted 3, rejected 0 2 | ${request(false, 2u64)} | ${request(false, 2u64)} | ${request(false, 1u64)}"
+    }
+}
+
+test "crud: a write concern error is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = insert_session(1u64, true, [hello(10u64, 48_000_000u64), "{\"ok\":1,\"n\":1,\"writeConcernError\":{\"code\":64,\"errmsg\":\"waiting\"}}"])?
+        assert got == "Error.WriteConcern { code: 64, message: waiting } | ${request(true, 1u64)}"
+    }
+}
+
+priv fn cursor_reply(id: u64, key: str, items: str) -> str {
+    "{\"ok\":1,\"cursor\":{\"id\":${id},\"ns\":\"db.c\",\"${key}\":[${items}]}}"
+}
+
+/// Opens a find, reads `take` documents, closes, and returns everything after `hello`.
+priv fn find_session(take: u64, move replies: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    scope {
+        let server = fork { record(listener, replies) }
+        let opened: Result<Connection, Error> = try connect(port)
+        match move opened {
+            .Ok(c) => {
+                let found: Result<Cursor, Error> = try c.find(Collection.of("db", "c"), parse("{}"), FindOptions { batch_size: 2u64 })
+                match move found {
+                    .Ok(cur) => {
+                        for _ in 0..take {
+                            let next: Result<Option<mongo.bson.Document>, Error> = try cur.next(mut c)
+                            match next {
+                                .Ok(d) => { if d is .Some(x) { report.push(x.to_relaxed_json()) } else { report.push("end") } }
+                                .Err(e) => { report.push("$e") }
+                            }
+                        }
+                        cur.close(mut c)
+                    }
+                    .Err(e) => { report.push("$e") }
+                }
+                c.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        let seen = server.join_ok()
+        for i in 1..seen.len() {
+            report.push(" | ")
+            report.push(seen[i])
+        }
+    }
+    report
+}
+
+priv const FIND: str = "{\"find\":\"c\",\"filter\":{},\"batchSize\":2,\"$$db\":\"db\"}";
+
+priv fn get_more(id: u64) -> str {
+    "{\"getMore\":${id},\"collection\":\"c\",\"batchSize\":2,\"$$db\":\"db\"}"
+}
+
+test "crud: a cursor asks for more, passes empty batches and stops at id 0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = find_session(3u64, [hello(10u64, 48_000_000u64), cursor_reply(7u64, "firstBatch", "{\"a\":1}"), cursor_reply(7u64, "nextBatch", ""), cursor_reply(0u64, "nextBatch", "{\"a\":2}")])?
+        // Big ids must go back as they came: Int64.
+        assert got == "{\"a\":1}{\"a\":2}end | ${FIND} | ${get_more(7u64)} | ${get_more(7u64)}"
+    }
+}
+
+test "crud: closing an open cursor kills it on the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = find_session(1u64, [hello(10u64, 48_000_000u64), cursor_reply(9u64, "firstBatch", "{\"a\":1},{\"a\":2}"), "{\"ok\":1}"])?
+        assert got == "{\"a\":1} | ${FIND} | {\"killCursors\":\"c\",\"cursors\":[9],\"$$db\":\"db\"}"
+    }
+}
+
+test "crud: a reply without a cursor is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = find_session(0u64, [hello(10u64, 48_000_000u64), "{\"ok\":1}"])?
+        assert got == "Error.Unexpected { reason: the reply has no cursor } | ${FIND}"
+    }
+}
+
+test "crud: invalid writes are refused before anything is sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mongo.bson.ObjectIds.Sequential } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { record(listener, [hello(1u64, 48_000_000u64), "{\"ok\":1}"]) }
+            let report: str = ""
+            let opened: Result<Connection, Error> = try connect(port)
+            match move opened {
+                .Ok(c) => {
+                    let coll = Collection.of("db", "c")
+                    let a = try c.insert_many(coll, [], true)
+                    let b = try c.update_one(coll, parse("{}"), parse("{\"name\":1}"), false)
+                    let d = try c.update_one(coll, parse("{}"), parse("{}"), false)
+                    let e = try c.replace_one(coll, parse("{}"), parse("{\"$$set\":{}}"), false)
+                    if a is .Err(x) && x is .InvalidArgument { .. } { report.push("a") }
+                    if b is .Err(x) && x is .InvalidArgument { .. } { report.push("b") }
+                    if d is .Err(x) && x is .InvalidArgument { .. } { report.push("d") }
+                    if e is .Err(x) && x is .InvalidArgument { .. } { report.push("e") }
+                    // The second document is over the limit: the first must not be sent either.
+                    let huge: str = "x"
+                    for _ in 0..25u64 { let copy = huge.clone()
+                                        huge.push(copy) }
+                    let big = mongo.bson.Document.new().with("s", mongo.bson.Value.String(huge))
+                    let h = try c.insert_many(coll, [parse("{}"), big], true)
+                    if h is .Err(x) && x is .Wire { .. } { report.push("h") }
+                    c.close()
+                }
+                .Err(e) => { report.push("$e") }
+            }
+            let seen = server.join_ok()
+            assert seen.len() == 1u64
+            assert report == "abdeh"
+        }
+    }
+}

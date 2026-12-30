@@ -1,0 +1,127 @@
+/// `blood run examples.crud.main`, against `mongodb://127.0.0.1:27017`. It drops and recreates the
+/// `blood_examples.users` collection, and checks every result.
+namespace examples.crud
+
+@derive(mongo.bson.Bson)
+pub struct User {
+    @mongo.bson.Bson(rename: "_id")
+    id: i32,
+    name: str,
+    age: i32,
+    city: str,
+}
+
+priv fn doc(json: str) -> mongo.bson.Document fails { mongo.bson.ExtJsonError } {
+    mongo.bson.Document.from_json(json)?
+}
+
+priv fn expect(ok: bool, what: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} ${what}")
+    assert ok
+}
+
+priv fn run(mut c: mongo.Connection, users: mongo.Collection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, mongo.bson.ObjectIds }
+    fails { mongo.Error, mongo.bson.ConvertError, mongo.bson.ExtJsonError }
+{
+    let _ = c.delete_many(users, doc("{}")?)?
+
+    // ---- insert ----
+    let documents: Vec<mongo.bson.Document> = []
+    for i in 1..=250i32 {
+        documents.push(mongo.to_document(User { id: i, name: "user$i", age: 20 + i % 30, city: if i % 2 == 0 { "Lima" } else { "Quito" } })?)
+    }
+    let inserted = c.insert_many(users, move documents, true)?
+    expect(inserted.inserted == 250u64, "insert_many inserted 250")
+    let id = c.insert_one(users, doc("{\"name\":\"no id\",\"age\":1,\"city\":\"Lima\"}")?)?
+    expect(id is .ObjectId(_), "insert_one generated an ObjectId")
+
+    // ---- read ----
+    expect(c.count_documents(users, doc("{}")?)? == 251u64, "count_documents")
+    expect(c.count_documents(users, doc("{\"age\":999}")?)? == 0u64, "count_documents with no match")
+
+    let found = c.find_one(users, doc("{\"_id\":7}")?)?
+    if found is .Some(d) {
+        let user: User = mongo.from_document(d.clone())?
+        expect(user.name == "user7" && user.age == 27i32, "find_one decodes into a struct")
+    } else { expect(false, "find_one found nothing") }
+    expect(c.find_one(users, doc("{\"_id\":-1}")?)? is .None, "find_one with no match")
+
+    // 125 results in batches of 20 need getMore.
+    let cursor = c.find(users, doc("{\"city\":\"Lima\",\"_id\":{\"$$type\":\"int\"}}")?, mongo.FindOptions { batch_size: 20, sort: .Some(doc("{\"_id\":1}")?) })?
+    defer cursor.close(mut c)
+    let all = cursor.all(mut c)?
+    expect(all.len() == 125u64, "find walks every batch")
+    let first: User = mongo.from_document(all[0].clone())?
+    let last: User = mongo.from_document(all[124].clone())?
+    expect(first.id == 2i32 && last.id == 250i32, "find keeps the sort order across batches")
+
+    let page = c.find(users, doc("{}")?, mongo.FindOptions { skip: 5, limit: 3, sort: .Some(doc("{\"_id\":1}")?), projection: .Some(doc("{\"name\":1,\"_id\":0}")?) })?
+    defer page.close(mut c)
+    let names = page.all(mut c)?
+    expect(names.len() == 3u64 && names[0] == doc("{\"name\":\"user6\"}")?, "skip, limit and projection")
+
+    // Stop early: the cursor is still open on the server and close must release it.
+    let early = c.find(users, doc("{}")?, mongo.FindOptions { batch_size: 10 })?
+    defer early.close(mut c)
+    let one = early.next(mut c)?
+    expect(one is .Some(_), "a cursor closed early")
+
+    // ---- aggregate ----
+    let pipeline: Vec<mongo.bson.Document> = [
+        doc("{\"$$match\":{\"_id\":{\"$$type\":\"int\"}}}")?,
+        doc("{\"$$group\":{\"_id\":\"$$city\",\"people\":{\"$$sum\":1},\"oldest\":{\"$$max\":\"$$age\"}}}")?,
+        doc("{\"$$sort\":{\"_id\":1}}")?,
+    ]
+    let grouped = c.aggregate(users, pipeline, mongo.AggregateOptions { batch_size: 1 })?
+    defer grouped.close(mut c)
+    let groups = grouped.all(mut c)?
+    expect(groups.len() == 2u64 && groups[0] == doc("{\"_id\":\"Lima\",\"people\":125,\"oldest\":48}")?, "aggregate groups across batches")
+
+    let out: Vec<mongo.bson.Document> = [doc("{\"$$match\":{\"city\":\"Quito\"}}")?, doc("{\"$$out\":\"quito\"}")?]
+    let written = c.aggregate(users, out, mongo.AggregateOptions { allow_disk_use: true })?
+    defer written.close(mut c)
+    expect(written.all(mut c)?.len() == 0u64, "aggregate with $$out yields nothing")
+    expect(c.count_documents(mongo.Collection.of("blood_examples", "quito"), doc("{}")?)? == 125u64, "$$out wrote the collection")
+
+    // ---- update ----
+    let one_updated = c.update_one(users, doc("{\"_id\":1}")?, doc("{\"$$set\":{\"age\":99}}")?, false)?
+    expect(one_updated.matched == 1u64 && one_updated.modified == 1u64, "update_one")
+    let many = c.update_many(users, doc("{\"city\":\"Lima\"}")?, doc("{\"$$inc\":{\"age\":1}}")?, false)?
+    expect(many.matched == 126u64 && many.modified == 126u64, "update_many")
+    let upsert = c.update_one(users, doc("{\"_id\":1000}")?, doc("{\"$$set\":{\"name\":\"new\"}}")?, true)?
+    expect(upsert.matched == 0u64 && upsert.upserted_id is .Some(v) && v == mongo.bson.Value.Int32(1000), "upsert")
+    let replaced = c.replace_one(users, doc("{\"_id\":1000}")?, doc("{\"name\":\"replaced\"}")?, false)?
+    expect(replaced.modified == 1u64, "replace_one")
+    expect(c.find_one(users, doc("{\"_id\":1000}")?)? is .Some(d) && d == doc("{\"_id\":1000,\"name\":\"replaced\"}")?, "replace_one kept _id")
+
+    // ---- delete ----
+    expect(c.delete_one(users, doc("{\"city\":\"Quito\"}")?)?.deleted == 1u64, "delete_one")
+    expect(c.delete_many(users, doc("{\"city\":\"Quito\"}")?)?.deleted == 124u64, "delete_many")
+
+    // ---- errors ----
+    let dup: Vec<mongo.bson.Document> = [doc("{\"_id\":2}")?, doc("{\"_id\":5000}")?, doc("{\"_id\":4}")?]
+    let rejected = try c.insert_many(users, move dup, false)
+    if rejected is .Err(e) {
+        std.sys.Stdio.eprintln("     $e")
+        expect(e is .Write { errors, result } && errors.len() == 2u64 && errors[0].index == 0u64 && errors[1].index == 2u64 && errors[0].code == 11000i32 && result.inserted == 1u64, "unordered insert reports each duplicate")
+    } else { expect(false, "duplicates were accepted") }
+    let bad_update = try c.update_one(users, doc("{}")?, doc("{\"name\":\"x\"}")?, false)
+    expect(bad_update is .Err(e) && e is .InvalidArgument { .. }, "an update without operators is refused")
+    let bad_query = try c.find(users, doc("{\"$$nope\":1}")?, mongo.FindOptions {})
+    match move bad_query {
+        .Ok(cur) => { cur.close(mut c)
+                      expect(false, "a bad query was accepted") }
+        .Err(e) => { expect(e is .Command { .. }, "a bad query is a command error") }
+    }
+    c.ping()?
+    expect(true, "the connection is still usable")
+}
+
+pub fn main() fails { mongo.Error, mongo.bson.ConvertError, mongo.bson.ExtJsonError, std.os.Errno } {
+    provide { std.sys.Host, mongo.bson.ObjectIds.Live } {
+        let c = mongo.Connection.open(mongo.Options { app_name: "crud-example" })?
+        defer c.close()
+        run(mut c, mongo.Collection.of("blood_examples", "users"))?
+    }
+}

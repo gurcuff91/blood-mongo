@@ -12,6 +12,12 @@ pub enum Error {
     Command { code: i32, name: str, message: str },
     /// An earlier failure left the connection unusable.
     Broken,
+    /// The server accepted the command but rejected some of its writes.
+    Write { errors: Vec<WriteError>, result: WriteResult },
+    /// The writes happened but the requested durability was not reached.
+    WriteConcern { code: i32, message: str },
+    /// The request was refused before being sent.
+    InvalidArgument { reason: str },
 }
 
 /// What the server said about itself in its `hello` reply.
@@ -217,11 +223,8 @@ pub fn Connection.server(c: Connection) -> ServerInfo {
     c.server
 }
 
-/// Runs one command against `database` and returns the reply of a successful one.
-///
-/// A network or protocol failure leaves the connection broken; a command the server rejects
-/// (`Error.Command`) does not.
-pub fn Connection.command(mut c: Connection, database: str, command: mongo.bson.Document) -> mongo.bson.Document
+/// Sends one command, with its document sequences, and returns the reply of a successful one.
+priv fn run_command(mut c: Connection, database: str, command: mongo.bson.Document, move sequences: Vec<Sequence>) -> mongo.bson.Document
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -229,7 +232,7 @@ pub fn Connection.command(mut c: Connection, database: str, command: mongo.bson.
     let body = command.clone().with("$$db", mongo.bson.Value.String(database.clone()))
     let id = c.next_id
     c.next_id = if id == 0x7fff_ffffu32 { 1u32 } else { id + 1u32 }
-    let request = request_bytes(Message { body }, id, c.limits)?
+    let request = request_bytes(Message { body, sequences }, id, c.limits)?
     let deadline = deadline_after(c.timeout_ms)
     let answered: Result<mongo.bson.Document, Error> = try exchange(c.transport, request.view_of(), id, c.limits, deadline)
     match answered {
@@ -239,6 +242,17 @@ pub fn Connection.command(mut c: Connection, database: str, command: mongo.bson.
             fail error.clone()
         }
     }
+}
+
+/// Runs one command against `database` and returns the reply of a successful one.
+///
+/// A network or protocol failure leaves the connection broken; a command the server rejects
+/// (`Error.Command`) does not.
+pub fn Connection.command(mut c: Connection, database: str, command: mongo.bson.Document) -> mongo.bson.Document
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    run_command(mut c, database, command, [])?
 }
 
 /// `ping`, the cheapest way to check that the server answers.

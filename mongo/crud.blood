@@ -1,0 +1,316 @@
+/// Reads, writes and aggregations on a `Collection`.
+namespace mongo
+
+/// Room left in a message for the command itself, beside its document sequence.
+priv const COMMAND_OVERHEAD: u64 = 16_384u64;
+
+priv fn command_for(verb: str, coll: Collection) -> mongo.bson.Document {
+    mongo.bson.Document.new().with(verb, mongo.bson.Value.String(coll.name.clone()))
+}
+
+priv fn whole(n: u64) -> mongo.bson.Value { mongo.bson.Value.Int64(n.to_i64()) }
+
+priv fn array_of_documents(documents: Vec<mongo.bson.Document>) -> mongo.bson.Value {
+    let out: Vec<mongo.bson.Value> = []
+    for d in documents { out.push(mongo.bson.Value.Document(d.clone())) }
+    mongo.bson.Value.Array(out)
+}
+
+// ---- Reads ----
+
+/// The documents matching `filter`, as a cursor that must be closed.
+pub fn Connection.find(mut c: Connection, coll: Collection, filter: mongo.bson.Document, options: FindOptions) -> Cursor
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let command = command_for("find", coll).with("filter", mongo.bson.Value.Document(filter.clone()))
+    if options.sort is .Some(sort) { command = command.with("sort", mongo.bson.Value.Document(sort.clone())) }
+    if options.projection is .Some(p) { command = command.with("projection", mongo.bson.Value.Document(p.clone())) }
+    if options.skip > 0u64 { command = command.with("skip", whole(options.skip)) }
+    if options.limit > 0u64 { command = command.with("limit", whole(options.limit)) }
+    if options.batch_size > 0u64 { command = command.with("batchSize", whole(options.batch_size)) }
+    let reply = run_command(mut c, coll.database, command, [])?
+    open_cursor(reply, coll.database, options.batch_size)?
+}
+
+/// The first document matching `filter`, if any.
+pub fn Connection.find_one(mut c: Connection, coll: Collection, filter: mongo.bson.Document) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let command = command_for("find", coll)
+        .with("filter", mongo.bson.Value.Document(filter.clone()))
+        .with("limit", whole(1u64))
+        .with("singleBatch", mongo.bson.Value.Bool(true))
+    let reply = run_command(mut c, coll.database, command, [])?
+    let batch = read_batch(reply, "firstBatch")?
+    if batch.documents.len() == 0u64 { return Option.None }
+    Option.Some(batch.documents[0].clone())
+}
+
+/// Runs an aggregation pipeline, one document per stage, and returns a cursor that must be closed.
+/// A pipeline ending in `$$out` or `$$merge` writes on the server and yields no documents.
+pub fn Connection.aggregate(mut c: Connection, coll: Collection, pipeline: Vec<mongo.bson.Document>, options: AggregateOptions) -> Cursor
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    // A batch size of zero is left out: the server rejects it for `$$out` and `$$merge`.
+    let cursor = mongo.bson.Document.new()
+    if options.batch_size > 0u64 { cursor = cursor.with("batchSize", whole(options.batch_size)) }
+    let command = command_for("aggregate", coll)
+        .with("pipeline", array_of_documents(pipeline))
+        .with("cursor", mongo.bson.Value.Document(cursor))
+    if options.allow_disk_use { command = command.with("allowDiskUse", mongo.bson.Value.Bool(true)) }
+    let reply = run_command(mut c, coll.database, command, [])?
+    open_cursor(reply, coll.database, options.batch_size)?
+}
+
+/// How many documents match `filter`, counted by an aggregation so it is exact.
+pub fn Connection.count_documents(mut c: Connection, coll: Collection, filter: mongo.bson.Document) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let group = mongo.bson.Document.new()
+        .with("_id", mongo.bson.Value.Int32(1))
+        .with("n", mongo.bson.Value.Document(mongo.bson.Document.new().with("$$sum", mongo.bson.Value.Int32(1))))
+    let pipeline: Vec<mongo.bson.Document> = [
+        mongo.bson.Document.new().with("$$match", mongo.bson.Value.Document(filter.clone())),
+        mongo.bson.Document.new().with("$$group", mongo.bson.Value.Document(group)),
+    ]
+    let cursor = c.aggregate(coll, pipeline, AggregateOptions {})?
+    let first: Result<Option<mongo.bson.Document>, Error> = try cursor.next(mut c)
+    cursor.close(mut c)
+    match first {
+        .Ok(found) => {
+            if found is .Some(d) { (number(d, "n") ?? 0i64).to_u64() } else { 0u64 }
+        }
+        .Err(error) => fail error.clone(),
+    }
+}
+
+// ---- Writes ----
+
+/// Gives the document an `_id` in first position if it has none, and returns that id.
+priv fn ensure_id(mut d: mongo.bson.Document) -> mongo.bson.Value needs { mongo.bson.ObjectIds } {
+    if d.get_view("_id") is .Some(found) { return found.to_owned() }
+    let id = mongo.bson.Value.ObjectId(mongo.bson.ObjectIds.next())
+    let fields: Vec<(str, mongo.bson.Value)> = [("_id", id.clone())]
+    for f in d.fields { fields.push((f.0.clone(), f.1.clone())) }
+    d.fields = fields
+    id
+}
+
+/// The encoded size of every document. All are checked before the first message is sent, so one
+/// that is too large cannot leave an insert half done.
+priv fn document_sizes(c: Connection, documents: Vec<mongo.bson.Document>) -> Vec<u64> fails { Error } {
+    let sizes: Vec<u64> = []
+    for d in documents {
+        let encoded = try d.encode(mongo.bson.Limits { max_bytes: c.limits.max_document_bytes })
+        match encoded {
+            .Ok(bytes) => sizes.push(bytes.len()),
+            .Err(error) => fail Error.Wire { error: WireError.BadDocument { error } },
+        }
+    }
+    sizes
+}
+
+/// How many documents, from `start`, fit in one message.
+priv fn batch_length(c: Connection, sizes: Vec<u64>, start: u64) -> u64 {
+    let room = c.limits.max_message_bytes - COMMAND_OVERHEAD
+    let used: u64 = 0u64
+    let count: u64 = 0u64
+    while start + count < sizes.len() && count < c.server.max_write_batch_size {
+        let size = sizes[start + count]
+        if count > 0u64 && used + size > room { break }
+        used = used + size
+        count = count + 1u64
+    }
+    count
+}
+
+/// The `writeErrors` of a reply, renumbered from `offset`.
+priv fn write_errors(reply: mongo.bson.Document, offset: u64) -> Vec<WriteError> {
+    let out: Vec<WriteError> = []
+    let found = reply.get_view("writeErrors") ?? return out
+    if found.to_owned() is .Array(items) {
+        for item in items {
+            if item is .Document(d) {
+                out.push(WriteError {
+                    index: offset + (number(d, "index") ?? 0i64).to_u64(),
+                    code: (number(d, "code") ?? 0i64).to_i32(),
+                    message: text(d, "errmsg"),
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn check_write_concern(reply: mongo.bson.Document) fails { Error } {
+    let found = reply.get_view("writeConcernError") ?? return
+    if found.to_owned() is .Document(d) {
+        fail Error.WriteConcern { code: (number(d, "code") ?? 0i64).to_i32(), message: text(d, "errmsg") }
+    }
+}
+
+priv fn write_command(verb: str, coll: Collection, ordered: bool) -> mongo.bson.Document {
+    command_for(verb, coll).with("ordered", mongo.bson.Value.Bool(ordered))
+}
+
+/// Inserts documents, splitting them into as many messages as the server's limits require. With
+/// `ordered`, the first rejected document stops the insert; otherwise the rest are still tried.
+///
+/// A network or write concern failure part way through does not say what earlier messages
+/// inserted; the `_id` values in the documents let you check.
+pub fn Connection.insert_many(mut c: Connection, coll: Collection, move documents: Vec<mongo.bson.Document>, ordered: bool) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
+    fails { Error }
+{
+    if documents.len() == 0u64 { fail Error.InvalidArgument { reason: "there are no documents to insert" } }
+    let ids: Vec<mongo.bson.Value> = []
+    for d in mut documents { ids.push(ensure_id(mut d)) }
+    let sizes = document_sizes(c, documents)?
+    let inserted: u64 = 0u64
+    let errors: Vec<WriteError> = []
+    let start: u64 = 0u64
+    while start < documents.len() {
+        let count = batch_length(c, sizes, start)
+        let part: Vec<mongo.bson.Document> = []
+        for i in start..(start + count) { part.push(documents[i].clone()) }
+        let reply = run_command(mut c, coll.database, write_command("insert", coll, ordered), [Sequence { identifier: "documents", documents: part }])?
+        inserted = inserted + (number(reply, "n") ?? 0i64).to_u64()
+        for e in write_errors(reply, start) { errors.push(e.clone()) }
+        check_write_concern(reply)?
+        if ordered && errors.len() > 0u64 { break }
+        start = start + count
+    }
+    let result = WriteResult { inserted, inserted_ids: ids }
+    if errors.len() > 0u64 { fail Error.Write { errors, result } }
+    result
+}
+
+/// Inserts one document and returns its `_id`.
+pub fn Connection.insert_one(mut c: Connection, coll: Collection, move document: mongo.bson.Document) -> mongo.bson.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
+    fails { Error }
+{
+    let documents: Vec<mongo.bson.Document> = []
+    documents.push(document)
+    let result = c.insert_many(coll, move documents, true)?
+    result.inserted_ids[0].clone()
+}
+
+/// An update names operators such as `$$set`; a replacement is a plain document.
+priv fn check_update(update: mongo.bson.Document, operators: bool) fails { Error } {
+    if operators && update.fields.len() == 0u64 { fail Error.InvalidArgument { reason: "the update is empty" } }
+    for f in update.fields {
+        if f.0.starts_with("$$") != operators {
+            fail Error.InvalidArgument {
+                reason: if operators { "an update must use only operators such as $$set" } else { "a replacement must not use operators" },
+            }
+        }
+    }
+}
+
+priv fn update(mut c: Connection, coll: Collection, filter: mongo.bson.Document, change: mongo.bson.Document, multi: bool, upsert: bool) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let statement = mongo.bson.Document.new()
+        .with("q", mongo.bson.Value.Document(filter.clone()))
+        .with("u", mongo.bson.Value.Document(change.clone()))
+        .with("multi", mongo.bson.Value.Bool(multi))
+        .with("upsert", mongo.bson.Value.Bool(upsert))
+    let reply = run_command(mut c, coll.database, write_command("update", coll, true), [Sequence { identifier: "updates", documents: [statement] }])?
+    let upserted: Option<mongo.bson.Value> = .None
+    if reply.get_view("upserted") is .Some(found) {
+        if found.to_owned() is .Array(items) {
+            for item in items {
+                if item is .Document(d) {
+                    if d.get_view("_id") is .Some(id) { upserted = .Some(id.to_owned()) }
+                }
+            }
+        }
+    }
+    // `n` counts matched documents and upserted ones.
+    let n = (number(reply, "n") ?? 0i64).to_u64()
+    let matched = if upserted is .Some(_) { 0u64 } else { n }
+    let result = WriteResult { matched, modified: (number(reply, "nModified") ?? 0i64).to_u64(), upserted_id: upserted }
+    let errors = write_errors(reply, 0u64)
+    if errors.len() > 0u64 { fail Error.Write { errors, result } }
+    check_write_concern(reply)?
+    result
+}
+
+/// Applies `change` (operators such as `$$set`) to the first match.
+pub fn Connection.update_one(mut c: Connection, coll: Collection, filter: mongo.bson.Document, change: mongo.bson.Document, upsert: bool) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    check_update(change, true)?
+    update(mut c, coll, filter, change, false, upsert)?
+}
+
+/// Applies `change` to every match.
+pub fn Connection.update_many(mut c: Connection, coll: Collection, filter: mongo.bson.Document, change: mongo.bson.Document, upsert: bool) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    check_update(change, true)?
+    update(mut c, coll, filter, change, true, upsert)?
+}
+
+/// Replaces the first match with `replacement`, keeping its `_id`.
+pub fn Connection.replace_one(mut c: Connection, coll: Collection, filter: mongo.bson.Document, replacement: mongo.bson.Document, upsert: bool) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    check_update(replacement, false)?
+    update(mut c, coll, filter, replacement, false, upsert)?
+}
+
+priv fn delete(mut c: Connection, coll: Collection, filter: mongo.bson.Document, limit: i32) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let statement = mongo.bson.Document.new()
+        .with("q", mongo.bson.Value.Document(filter.clone()))
+        .with("limit", mongo.bson.Value.Int32(limit))
+    let reply = run_command(mut c, coll.database, write_command("delete", coll, true), [Sequence { identifier: "deletes", documents: [statement] }])?
+    let result = WriteResult { deleted: (number(reply, "n") ?? 0i64).to_u64() }
+    let errors = write_errors(reply, 0u64)
+    if errors.len() > 0u64 { fail Error.Write { errors, result } }
+    check_write_concern(reply)?
+    result
+}
+
+/// Deletes the first match.
+pub fn Connection.delete_one(mut c: Connection, coll: Collection, filter: mongo.bson.Document) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    delete(mut c, coll, filter, 1i32)?
+}
+
+/// Deletes every match. An empty filter empties the collection.
+pub fn Connection.delete_many(mut c: Connection, coll: Collection, filter: mongo.bson.Document) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    delete(mut c, coll, filter, 0i32)?
+}
+
+// ---- Typed documents ----
+
+/// A struct or enum with `@derive(mongo.bson.Bson)` as a document.
+pub fn to_document<T: mongo.bson.Bson>(value: T) -> mongo.bson.Document fails { mongo.bson.ConvertError } {
+    match mongo.bson.Bson.to_bson(value)? {
+        .Document(d) => d.clone(),
+        _ => fail mongo.bson.ConvertError.new(mongo.bson.ConvertKind.TypeMismatch),
+    }
+}
+
+/// A document read back into `T`.
+pub fn from_document<T: mongo.bson.Bson>(d: mongo.bson.Document) -> T fails { mongo.bson.ConvertError } {
+    mongo.bson.Bson.from_bson(mongo.bson.Value.Document(d.clone()))?
+}

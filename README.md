@@ -63,7 +63,8 @@ let query = mongo.bson.Document.from_json("{\"age\":{\"$$gt\":21}}")?   // `$$` 
 
 ## Driver (unreleased)
 
-The driver can connect to a server without authentication or TLS and run any command:
+The driver connects to a server without authentication or TLS. It has CRUD, aggregation, cursors
+and `command` for anything else:
 
 ```blood
 provide { std.sys.Host } {
@@ -75,9 +76,31 @@ provide { std.sys.Host } {
 
 To try it against a local server:
 
+| On a `Connection` | |
+|---|---|
+| Write | `insert_one`, `insert_many`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many` |
+| Read | `find`, `find_one`, `count_documents`, `aggregate` |
+
+`find` and `aggregate` return a `Cursor` (`next`, `all`, `close`). `mongo.to_document` and
+`mongo.from_document` turn your `@derive(mongo.bson.Bson)` types into documents and back. Inserting
+needs `provide { mongo.bson.ObjectIds.Live }`, which creates the missing `_id` values.
+
+```blood
+let users = mongo.Collection.of("shop", "users")
+let pipeline: Vec<mongo.bson.Document> = [
+    mongo.bson.Document.from_json("{\"$$group\":{\"_id\":\"$$city\",\"n\":{\"$$sum\":1}}}")?,
+]
+let cursor = c.aggregate(users, pipeline, mongo.AggregateOptions {})?
+defer cursor.close(mut c)
+let totals = cursor.all(mut c)?
+```
+
+To try it against a local server:
+
 ```sh
 docker run -d --name blood-mongo-dev -p 127.0.0.1:27017:27017 mongo:8
 blood run examples.ping.main
+blood run examples.crud.main   # drops and recreates the blood_examples database collections
 ```
 
 ## Typed mapping
