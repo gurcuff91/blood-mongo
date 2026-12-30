@@ -126,7 +126,9 @@ test "client: a connection idle for too long is replaced" {
             let report: str = ""
             match move connected {
                 .Ok(client) => {
-                    std.sys.Clock.sleep(std.time.millis(10))
+                    // Let it age past `max_idle_ms`.
+                    let parked = std.sys.Clock.now()
+                    while std.sys.Clock.now() - parked < 2_000_000u64 {}
                     let r: Result<Result<(), Error>, ClientError> = try client.with({ mut c => try c.ping() })
                     match r {
                         .Ok(done) => report.push(show(done)),
