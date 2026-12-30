@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `mongo`: the `OP_MSG` wire format (`Message.encode`, `Received.decode`, `Header.decode`) with
+  document sequences, CRC-32C and size limits.
+
+### Removed
+- The `mongo.double_tag` placeholder.
+
 ## [0.1.0] - 2026-12-30
 
 First release: the `mongo.bson` package. The `mongo` driver is not implemented yet.

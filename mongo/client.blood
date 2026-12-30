@@ -1,4 +1,0 @@
-/// Driver entry point (placeholder until phase 3 lands).
-namespace mongo
-
-pub fn double_tag() -> u8 { mongo.bson.TAG_DOUBLE }

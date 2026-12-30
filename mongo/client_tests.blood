@@ -1,3 +1,0 @@
-namespace mongo
-
-test "driver reaches the bson package" { assert double_tag() == 0x01u8 }

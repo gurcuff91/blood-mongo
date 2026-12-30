@@ -1,0 +1,255 @@
+/// The `OP_MSG` wire format (MongoDB `message/OP_MSG` specification). Pure: no sockets.
+///
+/// A message is a 16-byte header, `u32` flag bits, one body document, any number of document
+/// sequences and an optional CRC-32C. Decoding treats every byte as untrusted.
+namespace mongo
+
+/// The only opcode this driver speaks.
+pub const OP_MSG: u32 = 2013u32;
+
+/// The message carries a CRC-32C of everything before it.
+pub const FLAG_CHECKSUM_PRESENT: u32 = 1u32;
+/// The sender will send another message without waiting for a reply.
+pub const FLAG_MORE_TO_COME: u32 = 2u32;
+/// The client accepts several replies to this request.
+pub const FLAG_EXHAUST_ALLOWED: u32 = 0x1_0000u32;
+
+/// The header every message starts with.
+pub const HEADER_BYTES: u64 = 16u64;
+
+/// The protocol uses one sequence per message; the cap keeps a hostile one from costing quadratic
+/// time in the duplicate check.
+pub const MAX_SEQUENCES: u64 = 16u64;
+
+/// Documents passed outside the body, such as `insert`'s `documents`.
+@derive(Eq, Show)
+pub struct Sequence {
+    pub identifier: str,
+    pub documents: Vec<mongo.bson.Document>,
+}
+
+/// One message, without the header fields that belong to the connection.
+@derive(Eq, Show)
+pub struct Message {
+    pub flags: u32 = 0,
+    pub body: mongo.bson.Document,
+    pub sequences: Vec<Sequence> = [],
+}
+
+/// The fixed header.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub length: u32,
+    pub request_id: u32,
+    pub response_to: u32,
+    pub op_code: u32,
+}
+
+/// A decoded message with its header.
+@derive(Eq, Show)
+pub struct Received {
+    pub header: Header,
+    pub message: Message,
+}
+
+/// Size limits. The server's `hello` reply gives the real ones; these are its defaults.
+@derive(Copy, Eq, Show)
+pub struct WireLimits {
+    pub max_message_bytes: u64 = 48_000_000,
+    /// A stored document may be 16 MiB; a reply or command wrapping it is allowed 16 KiB more.
+    pub max_document_bytes: u64 = 16_793_600,
+}
+
+/// The default limits.
+pub fn WireLimits.standard() -> WireLimits {
+    WireLimits { max_message_bytes: 48_000_000, max_document_bytes: 16_793_600 }
+}
+
+/// Why a message could not be encoded or decoded. Every decoding error means the connection
+/// can no longer be trusted and must be closed.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    /// Fewer bytes than the header declares.
+    Truncated,
+    /// A length is impossible or disagrees with the bytes present.
+    BadLength,
+    /// The message exceeds `max_message_bytes`.
+    TooLarge,
+    UnsupportedOpCode { code: u32 },
+    /// A required flag bit (0 to 15) this driver does not know.
+    UnknownFlags { bits: u32 },
+    ChecksumMismatch,
+    UnknownSection { kind: u8 },
+    MissingBody,
+    DuplicateBody,
+    DuplicateSequence,
+    /// More than `MAX_SEQUENCES` document sequences.
+    TooManySequences,
+    /// A sequence identifier is empty, unterminated, holds NUL or is not UTF-8.
+    BadIdentifier,
+    /// A document inside the message is not valid BSON.
+    BadDocument { error: mongo.bson.BsonError },
+}
+
+priv fn document_limits(limits: WireLimits) -> mongo.bson.Limits {
+    mongo.bson.Limits { max_bytes: limits.max_document_bytes }
+}
+
+priv fn write_document(mut out: std.bytes.Bytes, d: mongo.bson.Document, limits: WireLimits) fails { WireError } {
+    let encoded = try d.encode(document_limits(limits))
+    match encoded {
+        .Ok(bytes) => out.push_bytes(bytes.view_of()),
+        .Err(error) => fail WireError.BadDocument { error },
+    }
+}
+
+priv fn write_sequence(mut out: std.bytes.Bytes, s: Sequence, limits: WireLimits) fails { WireError } {
+    let name: [u8] = s.identifier
+    if name.len() == 0u64 { fail WireError.BadIdentifier }
+    for c in name {
+        if c == 0u8 { fail WireError.BadIdentifier }
+    }
+    out.push_byte(1u8)
+    let start = out.len()
+    out.push_u32_le(0u32)
+    out.push_bytes(name)
+    out.push_byte(0u8)
+    for d in s.documents {
+        write_document(mut out, d, limits)?
+        if out.len() > limits.max_message_bytes { fail WireError.TooLarge }
+    }
+    out.put_u32_le(start, (out.len() - start).to_u32())
+}
+
+/// Encodes a whole message. A checksum is added when `FLAG_CHECKSUM_PRESENT` is set.
+pub fn Message.encode(m: Message, request_id: u32, response_to: u32, limits: WireLimits) -> Vec<u8> fails { WireError } {
+    let unknown = m.flags & 0xfffcu32
+    if unknown != 0u32 { fail WireError.UnknownFlags { bits: unknown } }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0u32)
+    out.push_u32_le(request_id)
+    out.push_u32_le(response_to)
+    out.push_u32_le(OP_MSG)
+    out.push_u32_le(m.flags)
+    out.push_byte(0u8)
+    write_document(mut out, m.body, limits)?
+    if m.sequences.len() > MAX_SEQUENCES { fail WireError.TooManySequences }
+    let seen: Vec<str> = []
+    for s in m.sequences {
+        if seen.contains(s.identifier.clone()) { fail WireError.DuplicateSequence }
+        seen.push(s.identifier.clone())
+        write_sequence(mut out, s, limits)?
+    }
+    let checked = (m.flags & FLAG_CHECKSUM_PRESENT) != 0u32
+    let total = out.len() + (if checked { 4u64 } else { 0u64 })
+    if total > limits.max_message_bytes { fail WireError.TooLarge }
+    out.put_u32_le(0u64, total.to_u32())
+    if checked {
+        let sum = std.hash.crc32c(out.view_of())
+        out.push_u32_le(sum)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads the header from the first 16 bytes and checks the declared length, so a connection can
+/// refuse a message before allocating room for it.
+pub fn Header.decode(bytes: [u8], limits: WireLimits) -> Header fails { WireError } {
+    if bytes.len() < HEADER_BYTES { fail WireError.Truncated }
+    let header = Header {
+        length: std.bytes.load_u32_le(bytes, 0u64),
+        request_id: std.bytes.load_u32_le(bytes, 4u64),
+        response_to: std.bytes.load_u32_le(bytes, 8u64),
+        op_code: std.bytes.load_u32_le(bytes, 12u64),
+    }
+    // Header, flags and the smallest body section.
+    if header.length.to_u64() < HEADER_BYTES + 10u64 { fail WireError.BadLength }
+    if header.length.to_u64() > limits.max_message_bytes { fail WireError.TooLarge }
+    if header.op_code != OP_MSG { fail WireError.UnsupportedOpCode { code: header.op_code } }
+    header
+}
+
+/// The size a section or document declares at `at`, checked to fit before `end`.
+priv fn sized(bytes: [u8], at: u64, end: u64, minimum: u64) -> u64 fails { WireError } {
+    if at + 4u64 > end { fail WireError.BadLength }
+    let size = std.bytes.load_u32_le(bytes, at).to_u64()
+    if size < minimum || size > end - at { fail WireError.BadLength }
+    size
+}
+
+priv fn read_document(bytes: [u8], at: u64, size: u64, limits: WireLimits) -> mongo.bson.Document fails { WireError } {
+    let decoded = try mongo.bson.Document.decode(bytes[at..(at + size)], document_limits(limits))
+    match decoded {
+        .Ok(d) => d.clone(),
+        .Err(error) => fail WireError.BadDocument { error },
+    }
+}
+
+/// Reads a document sequence that starts at `at` and is `size` bytes long.
+priv fn read_sequence(bytes: [u8], at: u64, size: u64, limits: WireLimits) -> Sequence fails { WireError } {
+    let end = at + size
+    let name_start = at + 4u64
+    let nul: u64 = loop (i: u64 = name_start) {
+        if i >= end { fail WireError.BadIdentifier }
+        if bytes[i] == 0u8 { break i }
+        continue(i + 1u64)
+    }
+    if nul == name_start { fail WireError.BadIdentifier }
+    let text: Option<str> = try std.bytes.to_str(bytes[name_start..nul])
+    let identifier: str = text ?? fail WireError.BadIdentifier
+    let documents: Vec<mongo.bson.Document> = []
+    let next = nul + 1u64
+    while next < end {
+        let length = sized(bytes, next, end, 5u64)?
+        documents.push(read_document(bytes, next, length, limits)?)
+        next = next + length
+    }
+    Sequence { identifier, documents }
+}
+
+/// Decodes exactly one whole message.
+pub fn Received.decode(bytes: [u8], limits: WireLimits) -> Received fails { WireError } {
+    let header = Header.decode(bytes, limits)?
+    if header.length.to_u64() > bytes.len() { fail WireError.Truncated }
+    if header.length.to_u64() != bytes.len() { fail WireError.BadLength }
+
+    let flags = std.bytes.load_u32_le(bytes, HEADER_BYTES)
+    let unknown = flags & 0xfffcu32
+    if unknown != 0u32 { fail WireError.UnknownFlags { bits: unknown } }
+
+    let end = bytes.len()
+    if (flags & FLAG_CHECKSUM_PRESENT) != 0u32 {
+        end = end - 4u64
+        if std.hash.crc32c(bytes[0u64..end]) != std.bytes.load_u32_le(bytes, end) { fail WireError.ChecksumMismatch }
+    }
+
+    let body: Option<mongo.bson.Document> = .None
+    let sequences: Vec<Sequence> = []
+    let seen: Vec<str> = []
+    let at = HEADER_BYTES + 4u64
+    while at < end {
+        let kind = bytes[at]
+        at = at + 1u64
+        if kind == 0u8 {
+            if body is .Some(_) { fail WireError.DuplicateBody }
+            let size = sized(bytes, at, end, 5u64)?
+            body = .Some(read_document(bytes, at, size, limits)?)
+            at = at + size
+        } else if kind == 1u8 {
+            if sequences.len() >= MAX_SEQUENCES { fail WireError.TooManySequences }
+            let size = sized(bytes, at, end, 6u64)?
+            let sequence = read_sequence(bytes, at, size, limits)?
+            if seen.contains(sequence.identifier.clone()) { fail WireError.DuplicateSequence }
+            seen.push(sequence.identifier.clone())
+            sequences.push(sequence)
+            at = at + size
+        } else {
+            // Kinds 2 and 3 are never sent by a server to a driver.
+            fail WireError.UnknownSection { kind }
+        }
+    }
+    let document: mongo.bson.Document = match body {
+        .Some(d) => d.clone(),
+        .None => fail WireError.MissingBody,
+    }
+    Received { header, message: Message { flags, body: document, sequences } }
+}

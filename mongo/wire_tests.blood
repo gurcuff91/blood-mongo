@@ -1,0 +1,214 @@
+/// The expected bytes are what pymongo's C encoder produces for the same messages.
+namespace mongo
+
+priv fn limits() -> WireLimits { WireLimits.standard() }
+
+priv fn doc(json: str) -> mongo.bson.Document {
+    let d = try mongo.bson.Document.from_json(json)
+    if d is .Ok(x) { return x.clone() }
+    mongo.bson.Document.new()
+}
+
+priv fn ping() -> Message { Message { body: doc("{\"ping\":1,\"$$db\":\"admin\"}") } }
+
+priv fn insert(move documents: Vec<mongo.bson.Document>) -> Message {
+    Message {
+        body: doc("{\"insert\":\"c\",\"$$db\":\"t\"}"),
+        sequences: [Sequence { identifier: "documents", documents }],
+    }
+}
+
+priv fn bytes_of(h: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(h)? }
+
+/// The whole message for `rest` (everything after `requestID`), with request id `id`.
+priv fn with_id(length: str, id: str, rest: str) -> str { "${length}${id}${rest}" }
+
+priv const PING: str = "330000000100000000000000dd07000000000000001e0000001070696e67000100000002246462000600000061646d696e0000";
+
+priv fn refused(h: str, want: WireError) fails { std.Malformed } {
+    let r = try Received.decode(bytes_of(h)?, limits())
+    assert r is .Err(e) && e == want
+}
+
+priv fn hex_of(m: Message, id: u32) -> str fails { WireError } {
+    std.enc.hex_str(m.encode(id, 0u32, limits())?)
+}
+
+test "wire: ping encodes as pymongo does" {
+    let want = with_id("33000000", "01000000", "00000000dd07000000000000001e0000001070696e67000100000002246462000600000061646d696e0000")
+    assert hex_of(ping(), 1u32)? == want
+}
+
+test "wire: a document sequence encodes as pymongo does" {
+    let want = with_id("5a000000", "02000000", "00000000dd07000000000000001e00000002696e73657274000200000063000224646200020000007400000126000000646f63756d656e7473000c00000010610001000000000c0000001061000200000000")
+    let m = insert([doc("{\"a\":1}"), doc("{\"a\":2}")])
+    assert hex_of(m, 2u32)? == want
+}
+
+test "wire: an empty sequence and moreToCome" {
+    let empty = with_id("42000000", "03000000", "00000000dd07000000000000001e00000002696e7365727400020000006300022464620002000000740000010e000000646f63756d656e747300")
+    assert hex_of(insert([]), 3u32)? == empty
+    let m = ping()
+    m.flags = FLAG_MORE_TO_COME
+    let more = with_id("33000000", "04000000", "00000000dd07000002000000001e0000001070696e67000100000002246462000600000061646d696e0000")
+    assert hex_of(m, 4u32)? == more
+}
+
+test "wire: decoding gives back the header and the message" {
+    let m = insert([doc("{\"a\":1}"), doc("{\"a\":2}")])
+    let bytes = m.encode(7u32, 5u32, limits())?
+    let r = Received.decode(bytes, limits())?
+    assert r.header == Header { length: bytes.len().to_u32(), request_id: 7, response_to: 5, op_code: OP_MSG }
+    assert r.message == m
+}
+
+test "wire: a checksum is appended, verified and excluded from the message" {
+    let m = ping()
+    m.flags = FLAG_CHECKSUM_PRESENT
+    let bytes = m.encode(1u32, 0u32, limits())?
+    let plain = ping().encode(1u32, 0u32, limits())?
+    assert bytes.len() == plain.len() + 4u64
+    let r = Received.decode(bytes, limits())?
+    assert r.message == m
+    assert std.hash.crc32c(bytes[0u64..(bytes.len() - 4u64)]) == std.bytes.load_u32_le(bytes, bytes.len() - 4u64)
+    bytes[30] = bytes[30] ^ 1u8
+    let bad = try Received.decode(bytes, limits())
+    assert bad is .Err(e) && e == WireError.ChecksumMismatch
+}
+
+test "wire: crc32c is the Castagnoli polynomial" {
+    let check = std.bytes.of_str("123456789")
+    assert std.hash.crc32c(check) == 0xe306_9283u32
+}
+
+test "wire: a section of type 1 may come before the body" {
+    // header, flags, sequence "documents" with {"a":1}, then the body {"ping":1}.
+    let body = "000f0000001070696e67000100000000"
+    let clean: str = "011a000000646f63756d656e7473000c0000001061000100000000"
+    let message = "3f0000000100000000000000dd07000000000000${clean}${body}"
+    let r = Received.decode(bytes_of(message)?, limits())?
+    assert r.message.sequences.len() == 1u64
+    assert r.message.sequences[0].documents.len() == 1u64
+    assert r.message.body == doc("{\"ping\":1}")
+}
+
+priv fn message_of(flags: str, sections: str) -> str {
+    let total = 20u64 + sections.len() / 2u64
+    let out: Vec<u8> = []
+    out.push_u32_le(total.to_u32())
+    "${std.enc.hex_str(out)}0100000000000000dd070000${flags}${sections}"
+}
+
+priv const BODY: str = "000f0000001070696e67000100000000";
+
+test "wire: framing errors" {
+    refused("", WireError.Truncated)?
+    refused("33000000010000000000", WireError.Truncated)?
+    // Declares more than is there, then less than is there.
+    refused("ff0000000100000000000000dd07000000000000000500000000", WireError.Truncated)?
+    refused("1a0000000100000000000000dd0700000000000000050000000000", WireError.BadLength)?
+    refused("100000000100000000000000dd070000", WireError.BadLength)?
+    refused("1a0000000100000000000000dc07000000000000000500000000", WireError.UnsupportedOpCode { code: 2012u32 })?
+}
+
+test "wire: flag errors, and optional bits are ignored" {
+    refused(message_of("04000000", BODY), WireError.UnknownFlags { bits: 4u32 })?
+    refused(message_of("00800000", BODY), WireError.UnknownFlags { bits: 0x8000u32 })?
+    let r = Received.decode(bytes_of(message_of("00000300", BODY))?, limits())?
+    assert r.message.flags == 0x30000u32
+}
+
+test "wire: section errors" {
+    refused(message_of("00000000", "02${BODY}"), WireError.UnknownSection { kind: 2u8 })?
+    refused(message_of("00000000", "${BODY}03${BODY}"), WireError.UnknownSection { kind: 3u8 })?
+    refused(message_of("00000000", "${BODY}${BODY}"), WireError.DuplicateBody)?
+    // A sequence whose document declares a length of zero.
+    refused(message_of("00000000", "010a000000610000000000"), WireError.BadLength)?
+    refused(message_of("00000000", "01060000006100"), WireError.MissingBody)?
+    refused(message_of("00000000", "${BODY}0106000000610001060000006100"), WireError.DuplicateSequence)?
+    // Empty identifier, no terminator, invalid UTF-8.
+    refused(message_of("00000000", "${BODY}01060000000000"), WireError.BadIdentifier)?
+    refused(message_of("00000000", "${BODY}01060000006161"), WireError.BadIdentifier)?
+    refused(message_of("00000000", "${BODY}0107000000ff0000"), WireError.BadIdentifier)?
+    // Sizes past the end, or too small to be real.
+    refused(message_of("00000000", "00ff00000000"), WireError.BadLength)?
+    refused(message_of("00000000", "${BODY}01ff0000006100"), WireError.BadLength)?
+    refused(message_of("00000000", "${BODY}01040000006100"), WireError.BadLength)?
+    // A document longer than the sequence that holds it.
+    refused(message_of("00000000", "${BODY}010a0000006100ff000000"), WireError.BadLength)?
+}
+
+/// `n` empty sequences named `s0`, `s1`, ...
+priv fn many(n: u64) -> Message {
+    let m = ping()
+    for i in 0..n { m.sequences.push(Sequence { identifier: "s$i", documents: [] }) }
+    m
+}
+
+test "wire: the number of sequences is capped both ways" {
+    let full = many(16u64).encode(1u32, 0u32, limits())?
+    assert Received.decode(full, limits())?.message.sequences.len() == 16u64
+    let r = try many(17u64).encode(1u32, 0u32, limits())
+    assert r is .Err(e) && e == WireError.TooManySequences
+    // One more sequence appended by hand, with the header length fixed up.
+    let extra: Vec<u8> = [1u8, 7u8, 0u8, 0u8, 0u8, 120u8, 0u8]
+    for b in extra { full.push(b) }
+    full.put_u32_le(0u64, full.len().to_u32())
+    let d = try Received.decode(full, limits())
+    assert d is .Err(e) && e == WireError.TooManySequences
+}
+
+test "wire: a bad document names the BSON error" {
+    refused(message_of("00000000", "000500000001"), WireError.BadDocument { error: mongo.bson.BsonError.MissingNul })?
+}
+
+test "wire: limits apply when decoding and encoding" {
+    let small = WireLimits { max_message_bytes: 40u64 }
+    let r = try Received.decode(bytes_of(PING)?, small)
+    assert r is .Err(e) && e == WireError.TooLarge
+    let w = try ping().encode(1u32, 0u32, small)
+    assert w is .Err(e) && e == WireError.TooLarge
+    // The header alone is enough to refuse a huge message before reading it.
+    let h = try Header.decode(bytes_of("0000007f0100000000000000dd070000")?, limits())
+    assert h is .Err(e) && e == WireError.TooLarge
+    let tiny = WireLimits { max_document_bytes: 8u64 }
+    let d = try ping().encode(1u32, 0u32, tiny)
+    assert d is .Err(e) && e == WireError.BadDocument { error: mongo.bson.BsonError.TooLarge }
+}
+
+test "wire: encoding refuses what the protocol forbids" {
+    let m = ping()
+    m.flags = 4u32
+    let r = try m.encode(1u32, 0u32, limits())
+    assert r is .Err(e) && e == WireError.UnknownFlags { bits: 4u32 }
+    let twice = insert([])
+    twice.sequences.push(Sequence { identifier: "documents", documents: [] })
+    let r2 = try twice.encode(1u32, 0u32, limits())
+    assert r2 is .Err(e) && e == WireError.DuplicateSequence
+    for name in ["", "a\0b"] {
+        let bad = ping()
+        bad.sequences.push(Sequence { identifier: name.clone(), documents: [] })
+        let r3 = try bad.encode(1u32, 0u32, limits())
+        assert r3 is .Err(e) && e == WireError.BadIdentifier
+    }
+}
+
+test "wire: property, no truncation or byte change gets past the decoder unnoticed" (seed: u64, mut t: std.Tape) {
+    let m = insert([doc("{\"a\":1}"), doc("{\"b\":\"x\"}")])
+    m.flags = FLAG_CHECKSUM_PRESENT
+    let bytes = m.encode(9u32, 0u32, limits())?
+    let cut = t.pick(bytes.len())
+    let short = try Received.decode(bytes[0u64..cut], limits())
+    assert short is .Err(_)
+    // Flip a byte after the request and response ids, which the protocol does not protect here.
+    let at = 12u64 + t.pick(bytes.len() - 12u64)
+    bytes[at] = bytes[at] ^ (1u8 + t.pick(255u64).to_u8())
+    let changed = try Received.decode(bytes, limits())
+    if changed is .Ok(x) { assert x.message != m }
+}
+
+test "wire: property, random bytes never crash the decoder" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(80u64)
+    let r = try Received.decode(raw, limits())
+    assert r is .Ok(_) || r is .Err(_)
+}
