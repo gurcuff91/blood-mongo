@@ -11,11 +11,22 @@ Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed
 
 ## Install
 
+The driver, which brings `mongo.bson` with it:
+
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.1.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.2.0 --path mongo --name mongo --caps Net,Clock,Random
 ```
 
-`Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
+`blood pkg` then asks you to approve `mongo.bson` too: add the `grants` line it prints to
+`package.blood` and run `blood pkg lock`.
+
+Only the codec:
+
+```sh
+blood pkg add github:gurcuff91/blood-mongo@v0.2.0 --path bson --name mongo.bson --caps Clock,Random
+```
+
+In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
 
 ## Example
 
@@ -61,7 +72,7 @@ let filter = mongo.bson.Document.new().with("age", mongo.bson.Value.Int32(36))
 let query = mongo.bson.Document.from_json("{\"age\":{\"$$gt\":21}}")?   // `$$` is a literal `$`
 ```
 
-## Driver (unreleased)
+## Driver
 
 The driver has CRUD, aggregation, cursors, `SCRAM-SHA-256` authentication and `command` for
 anything else. It has **no TLS yet**, so use it only on a network you trust:

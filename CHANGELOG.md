@@ -7,11 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+First release of the `mongo` driver. It has no TLS yet: use it only on a network you trust.
+`mongo.bson` has no API changes since 0.1.0.
+
 ### Added
 - `mongo`: the `OP_MSG` wire format (`Message.encode`, `Received.decode`, `Header.decode`) with
   document sequences, CRC-32C and size limits.
 - `mongo`: `Connection.open` (TCP and `hello`), `command`, `ping`, `server` and `close`, with a
-  deadline per operation. No authentication or TLS yet.
+  deadline per operation.
 - `mongo`: `insert_one`, `insert_many` (split by the server's limits), `find`, `find_one`,
   `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `count_documents`,
   `aggregate` and `Cursor`, with `Error.Write`, `WriteConcern` and `InvalidArgument`.
