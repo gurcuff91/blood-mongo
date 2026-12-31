@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+One `Client` for many tasks. `mongo.bson` has no API changes since 0.1.0.
+
 ### Added
 - `mongo`: one `Client` can be shared by many tasks.
 - `waitQueueTimeoutMS` and `ClientOptions.wait_queue_timeout_ms` (default 10000, `0` waits without

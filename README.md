@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.4.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.5.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.4.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.5.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
