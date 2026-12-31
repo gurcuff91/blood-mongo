@@ -30,9 +30,6 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
 - [ ] Client: a waiting task keeps a carrier thread (about 254 in flight on a 12-core Mac).
-- [ ] Client: waiting tasks are not served in arrival order. With 50 tasks claiming 1000 jobs on 10
-      connections, 36 waited over 1 s for their first one. Likely a returning task takes the permit
-      again before the waiter wakes.
 - [ ] Client: monitor the cluster (SDAM) instead of looking for the
       primary only when connecting, read preferences, retryable reads and writes, `maxPoolSize=0`.
 - [ ] DNS: TCP fallback for truncated answers, Windows (no `resolv.conf`), and Punycode names.

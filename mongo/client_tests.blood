@@ -21,7 +21,7 @@ priv const OK: str = "{\"ok\":1}";
 
 priv fn client_state(c: Client) -> str {
     let idle = c.idle.len()
-    let free = c.permits.len()
+    let free = c.turns.free()
     "$idle idle, $free free"
 }
 

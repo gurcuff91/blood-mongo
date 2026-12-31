@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.6.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.6.1", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.6.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.6.1 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
@@ -126,7 +126,7 @@ monitor the cluster, retry operations or read from secondaries by itself.
 ### Sharing a client between tasks
 
 One `Client` serves many tasks. Each `with` takes a connection, opening one if fewer than
-`maxPoolSize` (10 by default, at most 10000) exist, and waits for one when all are in use. After
+`maxPoolSize` (10 by default, at most 10000) exist, and waits for one when all are in use. Waiting tasks are served in the order they asked. After
 `waitQueueTimeoutMS` (10000 by default, `0` waits without limit) it fails with
 `ClientError.PoolExhausted`. Provide `std.tasks.PoolTasks` to run the tasks:
 

@@ -1,0 +1,124 @@
+/// The semaphore behind the pool: order of service, timeouts and cancellation.
+namespace mongo
+
+priv fn settle() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(5))
+}
+
+priv fn queue_and_record(t: Turns, order: std.sync.Channel<u64>, who: u64) {
+    if t.take(std.u64.MAX) is .Ok(_) {
+        let _ = order.send(who)
+        t.give_back()
+    }
+}
+
+priv fn drained(order: std.sync.Channel<u64>) -> str {
+    let out: str = ""
+    while true {
+        let got: Result<u64, std.sync.TryRecvError> = order.try_recv()
+        if got is .Ok(who) { out.push("$who ") } else { break }
+    }
+    out
+}
+
+test "turns: free turns are counted and taken without waiting" {
+    let t = Turns.new(2u64)
+    assert t.take(1u64) is .Ok(_)
+    assert t.take(1u64) is .Ok(_)
+    assert t.free() == 0u64
+    assert t.take(1_000_000u64) is .Err(e) && e is .TimedOut
+    t.give_back()
+    t.give_back()
+    assert t.free() == 2u64
+    t.close()
+}
+
+test "turns: waiters are served in the order they arrived" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = Turns.new(1u64)
+        let order: std.sync.Channel<u64> = std.sync.Channel.new(8u64)
+        assert t.take(1u64) is .Ok(_)
+        scope {
+            let waiting: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for who in 1u64..=6u64 {
+                waiting.push(fork { queue_and_record(t, order, who) })
+                settle()
+            }
+            t.give_back()
+            for w in move waiting { let _ = w.join_ok() }
+        }
+        assert drained(order) == "1 2 3 4 5 6 "
+        assert t.free() == 1u64
+        std.sync.Channel.release(move order)
+        t.close()
+    }
+}
+
+test "turns: a waiter that gave up is skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = Turns.new(1u64)
+        let order: std.sync.Channel<u64> = std.sync.Channel.new(8u64)
+        assert t.take(1u64) is .Ok(_)
+        scope {
+            // The first in line gives up before the turn comes back.
+            let early = fork { t.take(1_000_000u64) is .Err(e) && e is .TimedOut }
+            settle()
+            let patient = fork { queue_and_record(t, order, 2u64) }
+            settle()
+            let gave_up = early.join_ok()
+            assert gave_up
+            t.give_back()
+            let _ = patient.join_ok()
+        }
+        assert drained(order) == "2 "
+        assert t.free() == 1u64
+        std.sync.Channel.release(move order)
+        t.close()
+    }
+}
+
+test "turns: cancelling a waiter does not lose the turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = Turns.new(1u64)
+        assert t.take(1u64) is .Ok(_)
+        scope {
+            let waiter = fork {
+                let r = t.take(std.u64.MAX)
+                r is .Err(e) && e is .Cancelled
+            }
+            settle()
+            std.tasks.scope_token().cancel()
+            let cancelled = waiter.join_ok()
+            assert cancelled
+        }
+        t.give_back()
+        assert t.free() == 1u64
+        assert t.take(1u64) is .Ok(_)
+        t.give_back()
+        t.close()
+    }
+}
+
+/// A turn handed over just as the wait ends, which tasks can hit but a test cannot time.
+priv fn late_turn(error: std.sync.RecvTimeoutError) -> (bool, u64) {
+    let t = Turns.new(1u64)
+    let held = t.take(1u64)
+    let mine: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+    let queued = !t.take_or_queue(mine.sink())
+    t.give_back()
+    let outcome = t.gave_up(mine, error)
+    std.sync.Channel.release(move mine)
+    let free = t.free()
+    t.close()
+    (held is .Ok(_) && queued && outcome is .Ok(_), free)
+}
+
+test "turns: a turn arriving as the wait times out is kept" {
+    let (kept, free) = late_turn(std.sync.RecvTimeoutError.Timeout)
+    assert kept && free == 0u64
+}
+
+test "turns: a turn arriving as the wait is cancelled is given back" {
+    let (kept, free) = late_turn(std.sync.RecvTimeoutError.Closed)
+    assert !kept && free == 1u64
+}

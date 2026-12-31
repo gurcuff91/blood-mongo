@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-30
+
+### Fixed
+- `mongo`: tasks waiting for a connection are now served in the order they asked. A task that gave a
+  connection back could take it again before the waiting task woke up, so under load a few tasks kept
+  the whole pool and the others could fail with `PoolExhausted`.
+
 ## [0.6.0] - 2026-12-30
 
 Change a document and get it back. `mongo.bson` has no API changes since 0.1.0.

@@ -100,7 +100,7 @@ priv fn crowd(size: u64, tasks: u64, delay_ms: i64, query: str) -> str
                 // Not faster than the limit allows.
                 let floor = (tasks / size) * delay_ms.to_u64()
                 report.push(if ms >= floor { "queued" } else { " too fast: ${ms}" })
-                let free = client.permits.len()
+                let free = client.turns.free()
                 report.push(", $free free")
                 // Connections the crowd never needed are opened here, so the server can finish.
                 let spare: Vec<Lease> = []
@@ -163,5 +163,70 @@ test "client: maxPoolSize out of range is refused" {
                 .Err(e) => { assert e == ClientError.Uri { error: UriError.Option { name: "maxPoolSize" } } }
             }
         }
+    }
+}
+
+priv fn pause(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn take_turn(client: Client, order: std.sync.Channel<str>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let lent: Result<Lease, ClientError> = try client.check_out()
+    match move lent {
+        .Ok(l) => {
+            let _ = order.send("waiter")
+            client.check_in(l)
+        }
+        .Err(_) => { let _ = order.send("failed") }
+    }
+}
+
+test "client: a task already waiting is served before one that gives back and asks again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let report: str = ""
+        scope {
+            let server = fork { serve_parallel(listener, 1u64, 0i64) }
+            let connected: Result<Client, ClientError> = try Client.connect("mongodb://127.0.0.1:${port}/?maxPoolSize=1", ClientOptions {})
+            match move connected {
+                .Ok(client) => {
+                    let order: std.sync.Channel<str> = std.sync.Channel.new(2u64)
+                    for _ in 0..20u64 {
+                        let held: Result<Lease, ClientError> = try client.check_out()
+                        match move held {
+                            .Ok(mine) => {
+                                scope {
+                                    let other = fork { take_turn(client, order) }
+                                    pause(5u64)
+                                    client.check_in(mine)
+                                    let again: Result<Lease, ClientError> = try client.check_out()
+                                    match move again {
+                                        .Ok(l) => {
+                                            let _ = order.send("barger")
+                                            client.check_in(l)
+                                        }
+                                        .Err(_) => {}
+                                    }
+                                    let _ = other.join_ok()
+                                }
+                                let first: Result<str, std.sync.TryRecvError> = order.try_recv()
+                                let _ = order.try_recv()
+                                if first is .Ok(who) { report.push(if who == "waiter" { "w" } else { "b" }) }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    std.sync.Channel.release(move order)
+                    client.close()
+                }
+                .Err(e) => { report.push("$e") }
+            }
+            let _ = server.join_ok()
+        }
+        assert report == "wwwwwwwwwwwwwwwwwwww"
     }
 }

@@ -1,8 +1,7 @@
 /// A pool of connections to one MongoDB deployment, built from a connection string.
 ///
-/// One `Client` may be shared by many tasks. Two channels make the pool: `permits` holds one token
-/// per connection allowed, so taking one is the limit and the queue, and `idle` holds the open
-/// connections nobody is using.
+/// One `Client` may be shared by many tasks. `turns` holds one turn per connection allowed, so taking
+/// one is the limit and the queue, and `idle` holds the open connections nobody is using.
 namespace mongo
 
 /// Why a client could not be used.
@@ -35,7 +34,7 @@ pub struct ClientOptions {
 pub struct Client {
     priv hosts: Vec<Host>,
     priv template: Options,
-    priv permits: std.sync.Channel<u8>,
+    priv turns: Turns,
     priv idle: std.sync.Channel<Idle>,
     /// The index of the host that last qualified, tried first.
     priv preferred: std.sync.Atomic<u64>,
@@ -156,7 +155,7 @@ pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
     let client = Client {
         hosts: resolved.hosts.clone(),
         template: settings(resolved, ca_pem),
-        permits: std.sync.Channel.new(size),
+        turns: Turns.new(size),
         idle: std.sync.Channel.new(size),
         preferred: std.sync.Atomic.new(0u64),
         max_idle_ns: std.u64.saturating_mul(options.max_idle_ms, 1_000_000u64),
@@ -164,7 +163,6 @@ pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
         any_member: options.any_member || resolved.direct_connection,
         database: resolved.database.clone(),
     }
-    for _ in 0..size { return_permit(client) }
     let first: Result<Lease, ClientError> = try client.check_out()
     match move first {
         .Ok(lease) => {
@@ -181,11 +179,6 @@ pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
 /// The database named in the connection string, empty if none.
 pub fn Client.database(c: Client) -> str {
     c.database.clone()
-}
-
-priv fn return_permit(c: Client) {
-    // The channel has room for every permit, and is open while the client is borrowed.
-    let _ = c.permits.send(1u8)
 }
 
 /// The next idle connection that has not sat too long, closing the ones that have.
@@ -207,14 +200,15 @@ priv fn take_idle(c: Client) -> Option<Connection>
     Option.None
 }
 
-/// Lends an idle connection, or opens one if the limit allows, waiting while all are in use.
+/// Lends an idle connection, or opens one if the limit allows. While all are in use it waits, and those
+/// waiting are served in the order they asked.
 pub fn Client.check_out(c: Client) -> Lease
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    let permit: Result<u8, std.sync.RecvTimeoutError> = c.permits.recv_timeout(c.wait_ns)
-    if permit is .Err(e) {
-        fail if e is .Closed { ClientError.Closed } else { ClientError.PoolExhausted }
+    let turn: Result<(), TurnError> = c.turns.take(c.wait_ns)
+    if turn is .Err(e) {
+        fail if e is .Cancelled { ClientError.Closed } else { ClientError.PoolExhausted }
     }
     match move take_idle(c) {
         .Some(connection) => Lease { connection },
@@ -223,7 +217,7 @@ pub fn Client.check_out(c: Client) -> Lease
             match move opened {
                 .Ok(connection) => Lease { connection },
                 .Err(e) => {
-                    return_permit(c)
+                    c.turns.give_back()
                     fail e.clone()
                 }
             }
@@ -237,7 +231,7 @@ pub fn Client.check_in(c: Client, move lease: Lease) needs { std.sys.Net, std.sy
     if connection.is_broken() {
         connection.close()
     } else {
-        // Before the permit, so whoever wakes for it finds the connection.
+        // Before the turn, so whoever wakes for it finds the connection.
         match move c.idle.send(Idle { connection, since: std.sys.Clock.now() }) {
             .Ok(_) => (),
             .Err(refused) => {
@@ -248,7 +242,7 @@ pub fn Client.check_in(c: Client, move lease: Lease) needs { std.sys.Net, std.sy
             }
         }
     }
-    return_permit(c)
+    c.turns.give_back()
 }
 
 priv fn discard(move entry: Idle) needs { std.sys.Net } {
@@ -275,8 +269,8 @@ pub fn Client.with<T>(c: Client, work: (mut Connection) -> T) -> T
 /// Closes every connection. Tasks that borrow the client must have finished, which a `scope`
 /// guarantees.
 pub fn Client.close(move c: Client) needs { std.sys.Net } {
-    let Client { hosts, template, permits, idle, preferred, max_idle_ns, wait_ns, any_member, database } = move c
-    std.sync.Channel.release(move permits)
+    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database } = move c
+    turns.close()
     std.sync.Channel.close(idle)
     std.sync.Channel.close_drain(move idle) { move entry => discard(move entry) }
 }

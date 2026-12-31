@@ -1,0 +1,122 @@
+/// A counting semaphore that serves waiters in the order they arrived.
+///
+/// A channel of tokens would let the task that just gave one back take it again before the task
+/// waiting for it woke up. Here a turn given back is handed to the longest waiter directly, and is
+/// only counted as free when nobody waits.
+namespace mongo
+
+struct Turns {
+    /// Held while `free` or `queue` changes, only for a few steps.
+    priv gate: std.sync.Semaphore,
+    priv free: std.sync.Atomic<u64>,
+    /// One sink for every waiter, oldest first. A waiter that gave up has closed its channel.
+    priv queue: std.sync.Channel<std.sync.Sink<u8>>,
+}
+
+@derive(Copy)
+enum TurnError {
+    TimedOut,
+    /// The calling task's scope was cancelled while it waited.
+    Cancelled,
+}
+
+fn Turns.new(count: u64) -> Turns {
+    Turns { gate: std.sync.Semaphore.new(1u64), free: std.sync.Atomic.new(count), queue: std.sync.Channel.unbounded() }
+}
+
+priv fn Turns.lock(t: Turns) { t.gate.acquire(1u64) }
+
+priv fn Turns.unlock(t: Turns) { t.gate.release(1u64) }
+
+/// The number of turns nobody holds or waits for.
+fn Turns.free(t: Turns) -> u64 {
+    t.free.load(std.sync.Ordering.Relaxed)
+}
+
+/// Takes a free turn, or joins the queue with `sink`.
+fn Turns.take_or_queue(t: Turns, move sink: std.sync.Sink<u8>) -> bool {
+    t.lock()
+    defer t.unlock()
+    let free = t.free()
+    if free > 0u64 {
+        t.free.store(free - 1u64, std.sync.Ordering.Relaxed)
+        std.sync.Sink.release(move sink)
+        return true
+    }
+    // The queue has no bound and is open while the semaphore is borrowed.
+    match move t.queue.send(move sink) {
+        .Ok(_) => (),
+        .Err(refused) => {
+            match move refused {
+                .Full { item } => std.sync.Sink.release(move item),
+                .Closed { item } => std.sync.Sink.release(move item),
+            }
+        }
+    }
+    false
+}
+
+/// Stops waiting on `mine`, and says whether a turn had already been handed over. Turns are only
+/// handed over under the lock, so once it is held one either arrived or never will.
+priv fn Turns.withdraw(t: Turns, mine: std.sync.Channel<u8>) -> bool {
+    t.lock()
+    defer t.unlock()
+    mine.close()
+    let late: Result<u8, std.sync.TryRecvError> = mine.try_recv()
+    late is .Ok(_)
+}
+
+/// Takes a turn, waiting behind those already waiting. `wait_ns` of `u64.MAX` has no limit.
+fn Turns.take(t: Turns, wait_ns: u64) -> Result<(), TurnError> {
+    let mine: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+    let outcome: Result<(), TurnError> = if t.take_or_queue(mine.sink()) {
+        Result.Ok(())
+    } else {
+        let woken: Result<u8, std.sync.RecvTimeoutError> = mine.recv_timeout(wait_ns)
+        match woken {
+            .Ok(_) => Result.Ok(()),
+            .Err(e) => t.gave_up(mine, e),
+        }
+    }
+    std.sync.Channel.release(move mine)
+    outcome
+}
+
+/// The outcome of a wait that ended without a turn, which may have arrived in the meantime.
+fn Turns.gave_up(t: Turns, mine: std.sync.Channel<u8>, error: std.sync.RecvTimeoutError) -> Result<(), TurnError> {
+    let late = t.withdraw(mine)
+    if error is .Closed {
+        // Cancelled: the caller will not use the turn, so it goes to the next in line.
+        if late { t.give_back() }
+        Result.Err(TurnError.Cancelled)
+    } else if late {
+        Result.Ok(())
+    } else {
+        Result.Err(TurnError.TimedOut)
+    }
+}
+
+/// Hands the turn to the longest waiter, or counts it as free if none is left.
+fn Turns.give_back(t: Turns) {
+    t.lock()
+    defer t.unlock()
+    while true {
+        let next: Result<std.sync.Sink<u8>, std.sync.TryRecvError> = t.queue.try_recv()
+        match move next {
+            .Ok(sink) => {
+                let sent = sink.send(1u8)
+                std.sync.Sink.release(move sink)
+                // A waiter that gave up refuses it: try the next one.
+                if sent is .Ok(_) { return }
+            }
+            .Err(_) => break,
+        }
+    }
+    t.free.store(t.free() + 1u64, std.sync.Ordering.Relaxed)
+}
+
+fn Turns.close(move t: Turns) {
+    let Turns { gate, free, queue } = move t
+    std.sync.Channel.close(queue)
+    std.sync.Channel.close_drain(move queue) { move sink => std.sync.Sink.release(move sink) }
+}
