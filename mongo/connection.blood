@@ -207,7 +207,7 @@ priv fn exchange(
 priv fn hello_command(app_name: str) -> mongo.bson.Document {
     let driver = mongo.bson.Document.new()
         .with("name", mongo.bson.Value.String("blood-mongo"))
-        .with("version", mongo.bson.Value.String("0.9.0"))
+        .with("version", mongo.bson.Value.String("0.10.0"))
     let os = mongo.bson.Document.new().with("type", mongo.bson.Value.String(os_name()))
     let client = mongo.bson.Document.new()
     if app_name != "" {

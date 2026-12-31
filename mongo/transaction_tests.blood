@@ -135,7 +135,7 @@ priv fn tx_play(move sessions: Vec<Vec<str>>, what: str, options: TransactionOpt
         match move connected {
             .Ok(client) => {
                 provide { mongo.bson.ObjectIds.Sequential } {
-                    let done: Result<Result<u64, Refusal>, ClientError> = try client.with_transaction({ => in_task(client, what) }, options)
+                    let done: Result<Result<u64, Refusal>, ClientError> = try client.try_transaction({ => in_task(client, what) }, options)
                     report.push(verdict(done))
                 }
                 client.close()

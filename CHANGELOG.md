@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-31
+
 A collection-based API, in the style of the other drivers.
 
 ### Changed (breaking)
@@ -17,7 +19,7 @@ A collection-based API, in the style of the other drivers.
   | `mongo.Collection.of("shop", "users")` | `client.db("shop").collection("users")` or `mongo.Collection.of(client, "shop", "users")` |
   | `client.find_one(users, filter)` | `users.find_one(filter)` |
   | `client.find(users, filter)` then `cursor.close(client)` | `users.find(filter).to_list()` or `.cursor()` then `cursor.close()` |
-  | `client.with_transaction({ mut tx => ... })` | `client.with_transaction({ => ... })`, using the collections |
+  | `client.with_transaction({ mut tx => ... })` returning `Result<T, E>` | `client.try_transaction({ => ... })`, using the collections |
 
 - The names-only `Collection` used with a `Connection` is now `Namespace`.
 - Inside a transaction, the operations of the task join it by themselves.
@@ -26,6 +28,7 @@ A collection-based API, in the style of the other drivers.
 - `ClientCursor` is gone.
 
 ### Added
+- `Client.with_transaction` takes a `try` block, so `?` works inside, and returns its value.
 - `Database`, and `Collection<T>` for any `@derive(mongo.bson.Bson)` type.
 - Queries built step by step, `aggregate(...).returning()`, and `find_by_id`.
 - `list_database_names`, `list_collection_names`, `Database.command` and `drop`, and

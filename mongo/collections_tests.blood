@@ -126,17 +126,13 @@ priv fn case_transaction(client: Client) -> str
     fails { ClientError }
 {
     let all = city_collection(client)
-    let done: Result<u64, ClientError> = client.with_transaction({ =>
-        let inside: Result<u64, ClientError> = try {
-            visit_cities(all)?
-            let cursor = all.find().cursor()?
-            defer cursor.close()
-            let rows = cursor.to_list()?
-            rows.len()
-        }
-        inside
-    })?
-    let n: u64 = done?
+    let n: u64 = client.with_transaction({ => try {
+        visit_cities(all)?
+        let cursor = all.find().cursor()?
+        defer cursor.close()
+        let rows = cursor.to_list()?
+        rows.len()
+    } })?
     let _ = all.count_documents(parse("{}"))?
     "$n"
 }
@@ -146,7 +142,7 @@ priv fn one() -> Result<u64, ClientError> { Result.Ok(1u64) }
 priv fn nested(client: Client) -> Result<str, ClientError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
-    let again: Result<Result<u64, ClientError>, ClientError> = try client.with_transaction(one)
+    let again: Result<u64, ClientError> = try client.with_transaction(one)
     Result.Ok(outcome_of(again))
 }
 
@@ -154,8 +150,22 @@ priv fn case_nested(client: Client) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    let done: Result<str, ClientError> = client.with_transaction({ => nested(client) })?
-    done?
+    client.with_transaction({ => nested(client) })?
+}
+
+/// The short form: `?` inside, the value back.
+priv fn case_short(client: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    let all = city_collection(client)
+    let id = client.with_transaction({ => try {
+        let id = all.insert_one(City { id: 7, name: "Lima" })?
+        let _ = all.update_one(parse("{}"), parse("{\"$$set\":{\"name\":\"x\"}}"))?
+        id
+    } })?
+    if id is .Int32(n) { return "$n" }
+    "?"
 }
 
 priv fn api_case(client: Client, what: str) -> str
@@ -167,6 +177,7 @@ priv fn api_case(client: Client, what: str) -> str
         else if what == "admin" { case_admin(client)? }
         else if what == "errors" { case_errors(client) }
         else if what == "transaction" { case_transaction(client)? }
+        else if what == "short" { case_short(client)? }
         else { case_nested(client)? }
     }
     match done {
@@ -281,6 +292,25 @@ priv fn position_of(text: str, what: str) -> u64 {
     text.find(what) ?? 0u64
 }
 
+test "collections: with_transaction gives the value back, and ? aborts or repeats" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let conflict = "{\"ok\":0,\"code\":112,\"codeName\":\"WriteConflict\",\"errmsg\":\"c\",\"errorLabels\":[\"TransientTransactionError\"]}"
+        let (said, sent) = show_case("short", [ACK, ACK, ACK], [])?
+        assert said == "7"
+        assert sent.contains("{\"commitTransaction\":1")
+        // The second operation conflicts: the whole function runs again.
+        let (again, resent) = show_case("short", [ACK, conflict, ACK, ACK, ACK, ACK], [])?
+        assert again == "7"
+        assert resent.contains("{\"abortTransaction\":1")
+        // It is refused for good: the failure comes out and nothing is committed.
+        let refused = "{\"ok\":0,\"code\":2,\"codeName\":\"BadValue\",\"errmsg\":\"no\"}"
+        let (failed, dropped) = show_case("short", [ACK, refused, ACK], [])?
+        assert failed.starts_with("ClientError.Failed { error: Error.Command { code: 2")
+        assert dropped.contains("{\"abortTransaction\":1")
+        assert !dropped.contains("commitTransaction")
+    }
+}
+
 test "collections: a transaction inside another is refused" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let (said, sent) = show_case("nested", [], [])?
@@ -335,8 +365,8 @@ test "collections: a task forked in a transaction is not part of it" {
             let second = fork { record(listener, [RS.clone(), found_count()]) }
             match move connected {
                 .Ok(client) => {
-                    let done: Result<Result<str, ClientError>, ClientError> = try client.with_transaction({ => forked(client) })
-                    assert done is .Ok(inner) && inner is .Ok(text) && text == "ok"
+                    let done: Result<str, ClientError> = try client.with_transaction({ => forked(client) })
+                    assert done is .Ok(text) && text == "ok"
                     client.close()
                 }
                 .Err(_) => { assert false }

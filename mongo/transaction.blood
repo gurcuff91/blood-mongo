@@ -292,19 +292,37 @@ priv fn Client.transact<T, E>(c: Client, mut session: Session, work: () -> Resul
     fail ClientError.Closed
 }
 
-/// Runs `work` in a transaction. Every operation this task does with the client or its collections
-/// while `work` runs is part of it, however deep the call: they all happen at once when it returns
-/// `Ok`, and none does when it returns `Err`, which is then returned as it is.
+/// Runs `work` in a transaction and returns its value. Every operation this task does with the
+/// client or its collections while `work` runs is part of it, however deep the call: they all
+/// happen at once when it succeeds, and none does when it fails.
+///
+/// Write `work` as a `try` block, so that `?` can be used in it:
+/// `client.with_transaction({ => try { orders.insert_one(order)?  stock.update_one(item, one)? } })?`.
+/// A `try` block takes one type of failure. For a function that also gives up for reasons of its
+/// own, use [[Client.try_transaction]].
 ///
 /// `work` runs again when the failure is one that passes, such as a conflict with another
 /// transaction or a change of primary, so it should do nothing that cannot be repeated outside the
 /// database. A task forked inside `work` is not part of the transaction.
 ///
-/// If an operation failed and `work` returns `Ok` anyway, nothing is committed and the failure is
+/// If an operation failed and `work` succeeds anyway, nothing is committed and the failure is
 /// `ClientError.Failed`. `ClientError.CommitUnknown` means the changes may or may not be there.
 ///
 /// It needs a replica set or a sharded cluster, and MongoDB 4.0 or later.
-pub fn Client.with_transaction<T, E>(c: Client, work: () -> Result<T, E>, options: TransactionOptions = TransactionOptions {}) -> Result<T, E>
+pub fn Client.with_transaction<T>(c: Client, work: () -> Result<T, ClientError>, options: TransactionOptions = TransactionOptions {}) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let done: Result<T, ClientError> = c.try_transaction(work, options)?
+    match move done {
+        .Ok(value) => move value,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// [[Client.with_transaction]] for a function with its own error type: `Ok` commits, and `Err`
+/// aborts and is returned as it is. A failure of the transaction itself is raised.
+pub fn Client.try_transaction<T, E>(c: Client, work: () -> Result<T, E>, options: TransactionOptions = TransactionOptions {}) -> Result<T, E>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {

@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.9.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.10.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.9.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.10.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
@@ -212,29 +212,54 @@ retries off. Writes are only retried against a replica set or a sharded cluster.
 ### Transactions
 
 Inside `with_transaction`, **every operation the task does with the client or its collections is part
-of the transaction**, however deep the call. If the function returns `Ok`, everything is committed;
-if it returns `Err`, nothing is, and you get your error back.
+of the transaction**, however deep the call. If the function succeeds, everything is committed and
+you get its value; if it fails, nothing is. Write it as a `try` block, so that `?` works inside:
 
 ```blood
-priv fn take(accounts: mongo.Collection<Account>, amount: i32) -> Result<(), mongo.ClientError>
+priv fn order(client: mongo.Client, orders: mongo.Collection<mongo.bson.Document>, stock: mongo.Collection<mongo.bson.Document>) -> mongo.bson.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { mongo.ClientError, mongo.bson.ExtJsonError }
+{
+    let item = mongo.bson.Document.from_json("{\"_id\":\"book\"}")?
+    let take_one = mongo.bson.Document.from_json("{\"$$inc\":{\"left\":-1}}")?
+    client.with_transaction({ => try {
+        let id = orders.insert_one(mongo.bson.Document.new())?
+        let _ = stock.update_one(item, take_one)?
+        id
+    } })?
+}
+```
+
+When the function also gives up for reasons of its own, use `try_transaction` with a function that
+returns your `Result`: `Ok` commits, and `Err` aborts and comes back to you as it is.
+
+```blood
+enum Refused {
+    NoFunds,
+    Mongo { error: mongo.ClientError },
+}
+
+priv fn take(accounts: mongo.Collection<Account>, amount: i32) -> Result<(), Refused>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
-    let filter = mongo.bson.Document.new().with("_id", mongo.bson.Value.Int32(1))
+    let filter = mongo.bson.Document.new()
+        .with("_id", mongo.bson.Value.Int32(1))
+        .with("balance", mongo.bson.Value.Document(mongo.bson.Document.new().with("$$gte", mongo.bson.Value.Int32(amount))))
     let change = mongo.bson.Document.new()
         .with("$$inc", mongo.bson.Value.Document(mongo.bson.Document.new().with("balance", mongo.bson.Value.Int32(-amount))))
     let done: Result<mongo.WriteResult, mongo.ClientError> = try accounts.update_one(filter, change)
     match done {
-        .Ok(_) => Result.Ok(()),
-        .Err(e) => Result.Err(e.clone()),
+        .Ok(r) => if r.matched == 0u64 { Result.Err(Refused.NoFunds) } else { Result.Ok(()) },
+        .Err(e) => Result.Err(Refused.Mongo { error: e.clone() }),
     }
 }
 
-priv fn pay(client: mongo.Client) -> Result<(), mongo.ClientError>
+priv fn pay(client: mongo.Client) -> Result<(), Refused>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { mongo.ClientError }
 {
     let accounts: mongo.Collection<Account> = client.db("shop").collection("accounts")
-    client.with_transaction({ => take(accounts, 50) })?
+    client.try_transaction({ => take(accounts, 50) })?
 }
 ```
 
@@ -243,8 +268,8 @@ priv fn pay(client: mongo.Client) -> Result<(), mongo.ClientError>
 - **The function may run more than once**, when the failure is one that passes: a conflict with
   another transaction, a change of primary, a lost connection. Do nothing in it that cannot be
   repeated outside the database, such as sending a message.
-- If an operation fails, the server will not commit. Return `Err`; if you return `Ok` anyway, the
-  call fails with `ClientError.Failed` and that first error.
+- If an operation fails, the server will not commit. Let the failure out; if the function succeeds
+  anyway, the call fails with `ClientError.Failed` and that first error.
 - **`ClientError.CommitUnknown` means the changes may or may not be there.** The commit is sent
   again while that can settle it. Check the data before running the transaction again.
 - A cursor opened inside must be used and closed inside. A transaction inside another is refused.
