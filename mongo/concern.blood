@@ -37,6 +37,7 @@ pub fn ReadConcern.local() -> ReadConcern { ReadConcern { level: "local" } }
 pub struct CollectionOptions {
     pub write_concern: Option<WriteConcern> = .None,
     pub read_concern: Option<ReadConcern> = .None,
+    pub read_preference: Option<ReadPreference> = .None,
 }
 
 // ---- Into the command ----

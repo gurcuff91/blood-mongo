@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-31
+
+Reading from secondaries.
+
+### Added
+- `mongo`: `ReadPreference` with its five modes, tag sets and `max_staleness_seconds`, on databases
+  and collections with `with_options`, and the `readPreference`, `readPreferenceTags`,
+  `maxStalenessSeconds` and `localThresholdMS` connection string options. Reads from secondaries
+  choose among the members, each with its own pool.
+
+### Changed
+- `maxPoolSize` is per member.
+- A connection made with `directConnection=true` to a secondary now asks to be read.
+- When no member named by the connection string answers, a read starts over from it.
+
 ## [0.12.0] - 2026-12-31
 
 Change streams.

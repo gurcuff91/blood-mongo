@@ -26,23 +26,22 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] Explicit sessions, causal consistency and manual `commit` / `abort`.
 - [ ] Change streams: `full_document_before_change`, `start_at_operation_time`,
       `show_expanded_events`, and a way to cancel a waiting `next` from another task.
-- [ ] Read preference in `with_options`: reading from secondaries needs server selection and
-      connections to several members.
 - [ ] `bulk_write`: update pipelines.
 - [ ] A task forked inside `with_transaction` is outside it: Blood has no values that a task hands
       down to the tasks it forks, and no way to forbid the fork.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
 - [ ] Client: a waiting task keeps a carrier thread (about 254 in flight on a 12-core Mac).
-- [ ] Client: monitor the cluster (SDAM) instead of looking for the primary only when connecting,
-      read preferences, `maxPoolSize=0`.
+- [ ] Client: a background monitor, so no read pays for looking at the members, and causal
+      consistency for reading what was just written from a secondary. `maxPoolSize=0`.
 - [ ] DNS: TCP fallback for truncated answers, Windows (no `resolv.conf`), and Punycode names.
 - [ ] A `Mongo.Stub` layer so users can test without a server.
 - [ ] TLS follow-ups: client certificates (X.509), TLS 1.2 if a server needs it (`tls` has only
       1.3), and a test against MongoDB Atlas.
 - [ ] Wire compression (snappy, zstd) and OP_COMPRESSED.
 - [ ] GridFS and aggregation helpers.
-- [ ] Server selection and sharded clusters. Retries and transactions were only tested against a replica
+- [ ] Sharded clusters are untested: with several `mongos` none is chosen by latency. Retries and
+      transactions were only tested against a replica
       set. Each attempt of a transaction keeps one connection, but a commit sent again may reach
       another `mongos`.
 - [ ] A replica set in CI, to run the failover checks automatically.

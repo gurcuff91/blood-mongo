@@ -79,11 +79,11 @@ priv fn rejoin(mut connection: Connection, lsid: mongo.bson.Document, txn: u64) 
 
 /// Gives a connection back to the pool, out of its transaction.
 priv fn Client.leave(c: Client, move lease: Lease) needs { std.sys.Net, std.sys.Clock } {
-    let Lease { connection, generation } = move lease
+    let Lease { connection, generation, slot } = move lease
     c.learn_cluster_time(connection.cluster_time)
     connection.stamp = Option.None
     connection.tx = TxState.none()
-    c.check_in(Lease { connection, generation })
+    c.check_in(Lease { connection, generation, slot })
 }
 
 /// Sends one `commitTransaction` and gives the connection back.
@@ -92,7 +92,7 @@ priv fn Client.send_commit(c: Client, move lease: Lease, recovery: Option<mongo.
 {
     let concern: Option<mongo.bson.Document> = if resend { Option.Some(for_resend(options.write_concern)) } else { options.write_concern.clone() }
     let command = with_time_limit(finishing("commitTransaction", concern, recovery), options.max_commit_time_ms)
-    let Lease { connection, generation } = move lease
+    let Lease { connection, generation, slot } = move lease
     let sent: Result<mongo.bson.Document, Error> = try connection.command("admin", command)
     let outcome: Result<(), Error> = match sent {
         .Ok(reply) => {
@@ -105,7 +105,7 @@ priv fn Client.send_commit(c: Client, move lease: Lease, recovery: Option<mongo.
         .Ok(_) => Commit.Done,
         .Err(error) => judge(error, connection.labels, connection.concern_code, connection.server.max_wire_version),
     }
-    c.leave(Lease { connection, generation })
+    c.leave(Lease { connection, generation, slot })
     verdict
 }
 
@@ -141,9 +141,9 @@ priv fn Client.commit(c: Client, move first: Lease, mut session: Session, recove
                 let found: Result<Lease, ClientError> = try c.lend(c.selection_ns)
                 match move found {
                     .Ok(lease) => {
-                        let Lease { connection, generation } = move lease
+                        let Lease { connection, generation, slot } = move lease
                         rejoin(mut connection, session.lsid, session.txn)
-                        outcome = c.send_commit(Lease { connection, generation }, recovery, options, true)
+                        outcome = c.send_commit(Lease { connection, generation, slot }, recovery, options, true)
                     }
                     // Nothing was sent: what is known stays what it was.
                     .Err(e) => { outcome = Commit.Unknown { error: error.clone(), resend: e != ClientError.Closed } }
@@ -164,9 +164,9 @@ priv fn Client.commit(c: Client, move first: Lease, mut session: Session, recove
 priv fn Client.abort(c: Client, move lease: Lease, mut session: Session, options: TransactionOptions)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
-    let Lease { connection, generation } = move lease
+    let Lease { connection, generation, slot } = move lease
     if !connection.tx.started {
-        c.leave(Lease { connection, generation })
+        c.leave(Lease { connection, generation, slot })
         return
     }
     let command = finishing("abortTransaction", options.write_concern, connection.tx.recovery)
@@ -175,17 +175,17 @@ priv fn Client.abort(c: Client, move lease: Lease, mut session: Session, options
         .Ok(_) => false,
         .Err(e) => connection.broken || e is .Broken,
     }
-    c.leave(Lease { connection, generation })
+    c.leave(Lease { connection, generation, slot })
     if !lost { return }
     session.dirty = true
     let found: Result<Lease, ClientError> = try c.lend(0u64)
     match move found {
         .Ok(second) => {
-            let Lease { connection, generation } = move second
+            let Lease { connection, generation, slot } = move second
             rejoin(mut connection, session.lsid, session.txn)
             // Nothing to do if this fails too.
             let _dropped: Result<mongo.bson.Document, Error> = try connection.command("admin", command)
-            c.leave(Lease { connection, generation })
+            c.leave(Lease { connection, generation, slot })
         }
         .Err(_) => {}
     }
@@ -223,9 +223,9 @@ priv fn Client.transact<T, E>(c: Client, mut session: Session, work: () -> Resul
     while true {
         attempt = attempt + 1u64
         let lease = c.lend(c.selection_ns)?
-        let Lease { connection, generation } = move lease
+        let Lease { connection, generation, slot } = move lease
         if !connection.server.retryable_writes {
-            c.check_in(Lease { connection, generation })
+            c.check_in(Lease { connection, generation, slot })
             fail ClientError.Failed { error: Error.Unexpected { reason: "transactions need a replica set or a sharded cluster" } }
         }
         if !session.live {
@@ -233,7 +233,7 @@ priv fn Client.transact<T, E>(c: Client, mut session: Session, work: () -> Resul
             match move taken {
                 .Ok(s) => { session = move s }
                 .Err(e) => {
-                    c.check_in(Lease { connection, generation })
+                    c.check_in(Lease { connection, generation, slot })
                     fail ClientError.Failed { error: e.clone() }
                 }
             }
@@ -257,23 +257,23 @@ priv fn Client.transact<T, E>(c: Client, mut session: Session, work: () -> Resul
         }
         match move done {
             .Err(own) => {
-                c.abort(Lease { connection, generation }, mut session, options)
+                c.abort(Lease { connection, generation, slot }, mut session, options)
                 if transient && pause_before(attempt, until) { continue }
                 return Result.Err(move own)
             }
             .Ok(value) => {
                 // The server would refuse to commit, whatever the function made of the failure.
                 if failed is .Some(cause) {
-                    c.abort(Lease { connection, generation }, mut session, options)
+                    c.abort(Lease { connection, generation, slot }, mut session, options)
                     if transient && pause_before(attempt, until) { continue }
                     fail ClientError.Failed { error: cause.clone() }
                 }
                 if !connection.tx.started {
-                    c.leave(Lease { connection, generation })
+                    c.leave(Lease { connection, generation, slot })
                     return Result.Ok(move value)
                 }
                 let recovery: Option<mongo.bson.Document> = connection.tx.recovery.clone()
-                let verdict = c.commit(Lease { connection, generation }, mut session, recovery, options, until)
+                let verdict = c.commit(Lease { connection, generation, slot }, mut session, recovery, options, until)
                 match verdict {
                     .Done => return Result.Ok(move value),
                     .Again { error } => {

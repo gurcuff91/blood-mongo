@@ -56,6 +56,10 @@ pub struct Uri {
     pub journal: Option<bool> = .None,
     pub wtimeout_ms: u64 = 0,
     pub read_concern_level: str = "",
+    pub read_mode: Option<ReadMode> = .None,
+    pub read_tags: Vec<mongo.bson.Document> = [],
+    pub max_staleness_seconds: u64 = 0,
+    pub local_threshold_ms: Option<u64> = .None,
 }
 
 impl std.Show for Uri {
@@ -158,6 +162,28 @@ priv fn parse_count(value: str, name: str) -> u64 fails { UriError } {
     n ?? fail UriError.Option { name: name.clone() }
 }
 
+priv fn parse_mode(value: str, name: str) -> ReadMode fails { UriError } {
+    let v = std.text.ascii_lower_str(value)
+    if v == "primary" { return ReadMode.Primary }
+    if v == "primarypreferred" { return ReadMode.PrimaryPreferred }
+    if v == "secondary" { return ReadMode.Secondary }
+    if v == "secondarypreferred" { return ReadMode.SecondaryPreferred }
+    if v == "nearest" { return ReadMode.Nearest }
+    fail UriError.Option { name: name.clone() }
+}
+
+/// `dc:ny,rack:1`, or nothing for the set that matches any member.
+priv fn parse_tags(value: str, name: str) -> mongo.bson.Document fails { UriError } {
+    let out = mongo.bson.Document.new()
+    if value == "" { return out }
+    for pair in split_on(value, 44u8) {
+        let parts = split_on(pair, 58u8)
+        if parts.len() != 2u64 || parts[0] == "" { fail UriError.Option { name: name.clone() } }
+        out = out.with(parts[0].clone(), mongo.bson.Value.String(parts[1].clone()))
+    }
+    out
+}
+
 /// Applies one `key=value`. Keys are case-insensitive.
 priv fn apply(mut uri: Uri, key: str, value: str) fails { UriError } {
     let k = std.text.ascii_lower_str(key)
@@ -198,7 +224,11 @@ priv fn apply(mut uri: Uri, key: str, value: str) fails { UriError } {
     else if k == "journal" { uri.journal = .Some(parse_bool(value, key)?) }
     else if k == "wtimeoutms" { uri.wtimeout_ms = parse_count(value, key)? }
     else if k == "readconcernlevel" { uri.read_concern_level = value.clone() }
-    else if k == "readpreference" && value == "primary" {}
+    else if k == "readpreference" { uri.read_mode = .Some(parse_mode(value, key)?) }
+    // Each occurrence is one set, tried in the order written.
+    else if k == "readpreferencetags" { uri.read_tags.push(parse_tags(value, key)?) }
+    else if k == "maxstalenessseconds" { uri.max_staleness_seconds = parse_count(value, key)? }
+    else if k == "localthresholdms" { uri.local_threshold_ms = .Some(parse_count(value, key)?) }
     else if k == "compressors" {}
     else { fail UriError.Unsupported { name: key.clone() } }
 }
@@ -213,6 +243,15 @@ fn Uri.write_concern(uri: Uri) -> Option<WriteConcern> {
 fn Uri.read_concern(uri: Uri) -> Option<ReadConcern> {
     if uri.read_concern_level == "" { return Option.None }
     Option.Some(ReadConcern { level: uri.read_concern_level.clone() })
+}
+
+fn Uri.read_preference(uri: Uri) -> Option<ReadPreference> {
+    if uri.read_mode is .Some(mode) {
+        let tags: Vec<mongo.bson.Document> = []
+        for t in uri.read_tags { tags.push(t.clone()) }
+        return Option.Some(ReadPreference { mode, tag_sets: tags, max_staleness_seconds: uri.max_staleness_seconds })
+    }
+    Option.None
 }
 
 /// Parses a connection string.
@@ -259,6 +298,8 @@ pub fn Uri.parse(text: str) -> Uri fails { UriError } {
             apply(mut uri, key, value)?
         }
     }
+    if uri.read_preference() is .Some(p) && p.problem() != "" { fail UriError.Option { name: "readPreference" } }
+    if uri.read_mode is .None && (uri.read_tags.len() > 0u64 || uri.max_staleness_seconds > 0u64) { fail UriError.Option { name: "readPreference" } }
     if uri.direct_connection && (srv || uri.hosts.len() > 1u64) { fail UriError.Option { name: "directConnection" } }
     uri
 }

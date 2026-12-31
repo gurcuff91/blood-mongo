@@ -9,7 +9,8 @@ namespace mongo
 pub enum ClientError {
     Uri { error: UriError },
     Seedlist { error: SeedlistError },
-    /// No host accepted the connection as a primary. `reason` is the last failure.
+    /// No server could be used: no primary, or no member matching the read preference. `reason` is
+    /// the last failure.
     NoPrimary { reason: str },
     /// An operation of the client failed. After a retry, this is the failure that says more.
     Failed { error: Error },
@@ -71,6 +72,16 @@ pub struct Client {
     priv joined_gate: std.sync.Semaphore,
     /// The connections of the transactions in progress, each for the task running it.
     priv joined_connections: std.sync.Channel<Joined>,
+    /// From the connection string.
+    priv read_preference: Option<ReadPreference>,
+    /// How much slower than the quickest a member may be and still be read from.
+    priv window_ns: u64,
+    priv members: Vec<Member>,
+    /// What is known about the deployment. Taking it out is the lock.
+    priv topology: std.sync.Channel<Topology>,
+    priv scanning: std.sync.Atomic<u64>,
+    /// Something failed: look at the members again.
+    priv stale: std.sync.Atomic<u64>,
 }
 
 priv linear struct Joined {
@@ -79,7 +90,7 @@ priv linear struct Joined {
 }
 
 /// An open connection waiting to be used.
-priv linear struct Idle {
+linear struct Idle {
     priv connection: Connection,
     priv since: u64,
     priv generation: u64,
@@ -90,6 +101,8 @@ priv linear struct Idle {
 pub linear struct Lease {
     priv connection: Connection,
     priv generation: u64,
+    /// `0` for the primary's pool, else one more than the member's.
+    priv slot: u64,
 }
 
 priv const MAX_POOL_SIZE: u64 = 10_000;
@@ -117,7 +130,7 @@ priv fn settings(uri: Uri, ca_pem: str) -> Options {
     }
 }
 
-priv fn options_for(template: Options, host: Host) -> Options {
+fn options_for(template: Options, host: Host) -> Options {
     Options {
         host: host.name.clone(),
         port: host.port,
@@ -238,9 +251,16 @@ pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
         joined: std.sync.Atomic.new(0u64),
         joined_gate: std.sync.Semaphore.new(1u64),
         joined_connections: std.sync.Channel.unbounded(),
+        read_preference: resolved.read_preference(),
+        window_ns: std.u64.saturating_mul(resolved.local_threshold_ms ?? 15u64, 1_000_000u64),
+        members: member_pools(size),
+        topology: std.sync.Channel.new(1u64),
+        scanning: std.sync.Atomic.new(0u64),
+        stale: std.sync.Atomic.new(0u64),
     }
+    let _ = client.topology.send(no_topology())
     let _ = client.cluster_time.send(Option.None)
-    let first: Result<Lease, ClientError> = try client.check_out()
+    let first: Result<Lease, ClientError> = try client.lend_for(client.read_preference, 0u64)
     match move first {
         .Ok(lease) => {
             client.check_in(lease)
@@ -384,6 +404,26 @@ fn Client.learn_cluster_time(c: Client, seen: Option<mongo.bson.Document>) {
     }
 }
 
+/// A lease of the primary's pool. A server reached directly may be a secondary, which answers
+/// reads only when asked to.
+priv fn client_lease(c: Client, move connection: Connection, generation: u64) -> Lease {
+    if c.any_member && !connection.server.writable_primary {
+        connection.preference = Option.Some(ReadPreference.primary_preferred().to_document())
+    }
+    Lease { connection, generation, slot: 0u64 }
+}
+
+/// The connection for an operation: the primary unless `to` says otherwise.
+fn Client.lend_for(c: Client, to: Option<ReadPreference>, selection_ns: u64) -> Lease
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    if to is .Some(preference) {
+        if !c.any_member && (preference.mode != ReadMode.Primary || preference.problem() != "") { return c.lend_read(preference)? }
+    }
+    c.lend(selection_ns)?
+}
+
 /// Takes a turn and a connection, looking for a primary for up to `selection_ns`.
 fn Client.lend(c: Client, selection_ns: u64) -> Lease
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
@@ -398,12 +438,12 @@ fn Client.lend(c: Client, selection_ns: u64) -> Lease
     while true {
         let generation = c.generation.load(std.sync.Ordering.Acquire)
         match move take_idle(c) {
-            .Some(connection) => return Lease { connection, generation },
+            .Some(connection) => return client_lease(c, move connection, generation),
             .None => {}
         }
         let opened: Result<Connection, ClientError> = try dial(c)
         match move opened {
-            .Ok(connection) => return Lease { connection, generation },
+            .Ok(connection) => return client_lease(c, move connection, generation),
             .Err(e) => {
                 if std.sys.Clock.now() >= until {
                     c.turns.give_back()
@@ -428,13 +468,18 @@ pub fn Client.check_out(c: Client) -> Lease
 
 /// Takes a connection back. A broken one is closed instead of being reused.
 pub fn Client.check_in(c: Client, move lease: Lease) needs { std.sys.Net, std.sys.Clock } {
-    let Lease { connection, generation } = move lease
-    if connection.stepped_down { c.forget_connections() }
-    if connection.is_broken() || generation != c.generation.load(std.sync.Ordering.Acquire) {
+    let Lease { connection, generation, slot } = move lease
+    connection.preference = Option.None
+    // The server changed its part: the others to it go too.
+    if connection.stepped_down { c.forget_slot(slot) }
+    let current: u64 = if slot == 0u64 { c.generation.load(std.sync.Ordering.Acquire) } else { generation_of(c.members[slot - 1u64]) }
+    if connection.is_broken() || generation != current {
         connection.close()
     } else {
+        let entry = Idle { connection, since: std.sys.Clock.now(), generation }
         // Before the turn, so whoever wakes for it finds the connection.
-        match move c.idle.send(Idle { connection, since: std.sys.Clock.now(), generation }) {
+        let sent = if slot == 0u64 { c.idle.send(move entry) } else { c.members[slot - 1u64].idle.send(move entry) }
+        match move sent {
             .Ok(_) => (),
             .Err(refused) => {
                 match move refused {
@@ -444,10 +489,20 @@ pub fn Client.check_in(c: Client, move lease: Lease) needs { std.sys.Net, std.sy
             }
         }
     }
-    c.turns.give_back()
+    if slot == 0u64 { c.turns.give_back() } else { c.members[slot - 1u64].turns.give_back() }
 }
 
-priv fn discard(move entry: Idle) needs { std.sys.Net } {
+/// Stops reusing the connections of one pool, and has the members looked at again.
+fn Client.forget_slot(c: Client, slot: u64) {
+    if slot == 0u64 {
+        c.forget_connections()
+    } else {
+        retire(c.members[slot - 1u64])
+    }
+    c.stale.store(1u64, std.sync.Ordering.Release)
+}
+
+fn discard(move entry: Idle) needs { std.sys.Net } {
     let Idle { connection, since, generation } = move entry
     connection.close()
 }
@@ -471,9 +526,9 @@ pub fn Client.with<T>(c: Client, work: (mut Connection) -> T) -> T
         .None => {}
     }
     let lease = c.check_out()?
-    let Lease { connection, generation } = move lease
+    let Lease { connection, generation, slot } = move lease
     let done: T = work(mut connection)
-    c.check_in(Lease { connection, generation })
+    c.check_in(Lease { connection, generation, slot })
     done
 }
 
@@ -509,7 +564,9 @@ priv fn end_sessions(c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
 /// guarantees.
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     end_sessions(c)
-    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database, write_concern, read_concern, retry_writes, retry_reads, selection_ns, generation, sessions, cluster_time, joined, joined_gate, joined_connections } = move c
+    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database, write_concern, read_concern, retry_writes, retry_reads, selection_ns, generation, sessions, cluster_time, joined, joined_gate, joined_connections, read_preference, window_ns, members, topology, scanning, stale } = move c
+    close_members(move members)
+    std.sync.Channel.release(move topology)
     std.sync.Channel.close(joined_connections)
     std.sync.Channel.close_drain(move joined_connections) { move entry => scrap(move entry) }
     std.sync.Channel.release(move sessions)

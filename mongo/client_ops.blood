@@ -9,28 +9,28 @@ fn Client.find_one(c: Client, coll: Namespace, filter: mongo.bson.Document, opti
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    c.run(Kind.Read, { mut x => try x.find_one(coll, filter, options) })?
+    c.run_on(Kind.Read, coll.read_preference, { mut x => try x.find_one(coll, filter, options) })?
 }
 
 fn Client.count_documents(c: Client, coll: Namespace, filter: mongo.bson.Document, options: CountOptions = CountOptions {}) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    c.run(Kind.Read, { mut x => try x.count_documents(coll, filter, options) })?
+    c.run_on(Kind.Read, coll.read_preference, { mut x => try x.count_documents(coll, filter, options) })?
 }
 
 fn Client.estimated_document_count(c: Client, coll: Namespace, options: EstimatedCountOptions = EstimatedCountOptions {}) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    c.run(Kind.Read, { mut x => try x.estimated_document_count(coll, options) })?
+    c.run_on(Kind.Read, coll.read_preference, { mut x => try x.estimated_document_count(coll, options) })?
 }
 
 fn Client.distinct(c: Client, coll: Namespace, field: str, filter: mongo.bson.Document, options: DistinctOptions = DistinctOptions {}) -> Vec<mongo.bson.Value>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    c.run(Kind.Read, { mut x => try x.distinct(coll, field, filter, options) })?
+    c.run_on(Kind.Read, coll.read_preference, { mut x => try x.distinct(coll, field, filter, options) })?
 }
 
 fn Client.update_one<U: Update>(c: Client, coll: Namespace, filter: mongo.bson.Document, change: U, options: UpdateOneOptions = UpdateOneOptions {}) -> WriteResult
@@ -205,7 +205,7 @@ fn keep(own: std.sync.Channel<Kept>, move kept: Kept) needs { std.sys.Net } {
 
 fn discard_kept(move kept: Kept) needs { std.sys.Net } {
     let Kept { lease, session } = move kept
-    let Lease { connection, generation } = move lease
+    let Lease { connection, generation, slot } = move lease
     connection.close()
 }
 
@@ -260,10 +260,10 @@ fn Stream.close(move s: Stream, c: Client)
             .Ok(kept) => {
                 let Kept { lease, session } = move kept
                 cursor.close(mut lease.connection)
-                let Lease { connection, generation } = move lease
+                let Lease { connection, generation, slot } = move lease
                 c.learn_cluster_time(connection.cluster_time)
                 connection.stamp = Option.None
-                c.check_in(Lease { connection, generation })
+                c.check_in(Lease { connection, generation, slot })
                 put_session(c.sessions, move session)
             }
             .Err(_) => cursor.abandon(),
@@ -273,7 +273,7 @@ fn Stream.close(move s: Stream, c: Client)
     std.sync.Channel.close_drain(move own) { move kept => discard_kept(move kept) }
 }
 
-priv fn Client.open_stream(c: Client, kind: Kind, work: (mut Connection) -> Result<Cursor, Error>) -> Stream
+priv fn Client.open_stream(c: Client, kind: Kind, to: Option<ReadPreference>, work: (mut Connection) -> Result<Cursor, Error>) -> Stream
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
@@ -288,7 +288,7 @@ priv fn Client.open_stream(c: Client, kind: Kind, work: (mut Connection) -> Resu
         }
         .None => {}
     }
-    let held: Held<Cursor> = c.run_held(kind, work)?
+    let held: Held<Cursor> = c.run_held(kind, to, work)?
     let Held { value, lease, session } = move held
     let own: std.sync.Channel<Kept> = std.sync.Channel.new(1u64)
     keep(own, Kept { lease, session })
@@ -299,7 +299,7 @@ fn Client.find(c: Client, coll: Namespace, filter: mongo.bson.Document, options:
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    c.open_stream(Kind.Read, { mut x => try x.find(coll, filter, options) })?
+    c.open_stream(Kind.Read, coll.read_preference, { mut x => try x.find(coll, filter, options) })?
 }
 
 /// Whether the pipeline writes its results instead of returning them.
@@ -316,5 +316,6 @@ fn Client.aggregate(c: Client, coll: Namespace, pipeline: Vec<mongo.bson.Documen
     fails { ClientError }
 {
     let kind: Kind = if writes(pipeline) { Kind.Once } else { Kind.Read }
-    c.open_stream(kind, { mut x => try x.aggregate(coll, pipeline, options) })?
+    let to: Option<ReadPreference> = if kind == Kind.Read { coll.read_preference.clone() } else { Option.None }
+    c.open_stream(kind, to, { mut x => try x.aggregate(coll, pipeline, options) })?
 }

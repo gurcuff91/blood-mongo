@@ -11,6 +11,8 @@ pub struct Namespace {
     pub write_concern: Option<WriteConcern> = .None,
     /// Sent with its reads, outside transactions.
     pub read_concern: Option<ReadConcern> = .None,
+    /// Where a `Client` sends its reads.
+    pub read_preference: Option<ReadPreference> = .None,
 }
 
 /// `Namespace.of("shop", "orders")`.

@@ -43,7 +43,6 @@ test "uri: what is not implemented is refused, not ignored" {
     refused_uri("mongodb://h/?tlsInsecure=true", UriError.Unsupported { name: "tlsInsecure" })
     refused_uri("mongodb://h/?tlsAllowInvalidCertificates=true", UriError.Unsupported { name: "tlsAllowInvalidCertificates" })
     refused_uri("mongodb://h/?w=0", UriError.Unsupported { name: "w" })
-    refused_uri("mongodb://h/?readPreference=secondary", UriError.Unsupported { name: "readPreference" })
     refused_uri("mongodb://h/?authMechanism=SCRAM-SHA-1", UriError.Unsupported { name: "authMechanism" })
     refused_uri("mongodb://%2Ftmp%2Fmongo.sock", UriError.Unsupported { name: "unix sockets" })
 }

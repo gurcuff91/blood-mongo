@@ -167,7 +167,7 @@ priv fn ChangeStream.open<T: mongo.bson.Bson>(mut s: ChangeStream<T>)
     let first = stage(s.full_document, s.everything, start_after, resume_after, operation_time)
     let command = watch_command(s.names, first, s.pipeline)
     let names = s.names.clone()
-    let held: Held<mongo.bson.Document> = s.client.run_held(Kind.Read, { mut x => try run_command(mut x, names.database, with_read_concern(x, command.clone(), names), []) })?
+    let held: Held<mongo.bson.Document> = s.client.run_held(Kind.Read, names.read_preference, { mut x => try run_command(mut x, names.database, with_read_concern(x, command.clone(), names), []) })?
     let Held { value: reply, lease, session } = move held
     keep(s.own, Kept { lease, session })
     let loaded: Result<(), Error> = try s.load(reply, "firstBatch")
@@ -186,7 +186,7 @@ priv fn ChangeStream.release<T: mongo.bson.Bson>(mut s: ChangeStream<T>)
     match move held {
         .Ok(kept) => {
             let Kept { lease, session } = move kept
-            let Lease { connection, generation } = move lease
+            let Lease { connection, generation, slot } = move lease
             if s.id != 0i64 {
                 let command = mongo.bson.Document.new()
                     .with("killCursors", mongo.bson.Value.String(s.cursor_name.clone()))
@@ -196,7 +196,7 @@ priv fn ChangeStream.release<T: mongo.bson.Bson>(mut s: ChangeStream<T>)
             }
             s.client.learn_cluster_time(connection.cluster_time)
             connection.stamp = Option.None
-            s.client.check_in(Lease { connection, generation })
+            s.client.check_in(Lease { connection, generation, slot })
             put_session(s.client.sessions, move session)
         }
         .Err(_) => {}
@@ -243,7 +243,7 @@ priv fn ChangeStream.fetch<T: mongo.bson.Bson>(mut s: ChangeStream<T>) -> Fetch
                 .Err(e) => {
                     if e is .Net { error } {
                         session.dirty = true
-                        if error != NetError.TimedOut { s.client.forget_connections() }
+                        if error != NetError.TimedOut { s.client.forget_slot(lease.slot) }
                     }
                     Fetch { error: Option.Some(e.clone()), again: resumable(e, lease.connection.labels, lease.connection.server.max_wire_version) }
                 }
@@ -426,7 +426,7 @@ pub fn Database.watch(d: Database, options: WatchOptions = WatchOptions {}) -> C
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    let names = Namespace { database: d.name.clone(), name: "", read_concern: d.read_concern.clone() }
+    let names = Namespace { database: d.name.clone(), name: "", read_concern: d.read_concern.clone(), read_preference: d.read_preference.clone() }
     d.client.start_watch(names, false, options)?
 }
 
@@ -435,6 +435,6 @@ pub fn Client.watch(c: Client, options: WatchOptions = WatchOptions {}) -> Chang
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
-    let names = Namespace { database: "admin", name: "", read_concern: c.read_concern.clone() }
+    let names = Namespace { database: "admin", name: "", read_concern: c.read_concern.clone(), read_preference: c.read_preference.clone() }
     c.start_watch(names, true, options)?
 }

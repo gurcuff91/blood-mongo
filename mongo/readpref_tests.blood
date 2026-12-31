@@ -1,0 +1,380 @@
+/// Read preferences: choosing a member, and a client against scripted members.
+namespace mongo
+
+priv fn member(host: str, role: Role, tags: str, rtt_ms: u64, written_ms: i64) -> Server {
+    Server { host: host.clone(), slot: 0u64, role, tags: parse(tags), rtt_ns: rtt_ms * 1_000_000u64, last_write_ms: written_ms, seen_ms: 1_000_000i64 }
+}
+
+/// A primary and three secondaries: `b` in `ny`, `c` slow, `d` two minutes behind.
+priv fn replica_members() -> Vec<Server> {
+    [
+        member("a", .Primary, "{\"dc\":\"ny\"}", 5u64, 1_000_000i64),
+        member("b", .Secondary, "{\"dc\":\"ny\",\"use\":\"reports\"}", 4u64, 999_000i64),
+        member("c", .Secondary, "{\"dc\":\"sf\"}", 40u64, 999_000i64),
+        member("d", .Secondary, "{\"dc\":\"sf\"}", 6u64, 880_000i64),
+        member("e", .Other, "{}", 1u64, 1_000_000i64),
+    ]
+}
+
+/// The hosts a preference may land on, whatever the draw.
+priv fn lands(servers: Vec<Server>, preference: ReadPreference) -> str {
+    let seen: Vec<str> = []
+    for draw in 0..12u64 {
+        let name: str = match choose(servers, preference, 15_000_000u64, draw) {
+            .Primary => "primary",
+            .Member { at } => servers[at].host.clone(),
+            .Nothing => "-",
+        }
+        let known: bool = false
+        for s in seen { if s == name { known = true } }
+        if !known { seen.push(name.clone()) }
+    }
+    let out: str = ""
+    for s in seen { out.push("$s ") }
+    out
+}
+
+test "readpref: each mode goes where it says" {
+    let all = replica_members()
+    assert lands(all, ReadPreference.primary()) == "primary "
+    assert lands(all, ReadPreference.primary_preferred()) == "primary "
+    // `c` is outside the latency window.
+    assert lands(all, ReadPreference.secondary()) == "b d "
+    assert lands(all, ReadPreference.secondary_preferred()) == "b d "
+    assert lands(all, ReadPreference.nearest()) == "primary b d "
+}
+
+test "readpref: without a primary, or without secondaries" {
+    let orphans: Vec<Server> = [member("b", .Secondary, "{}", 4u64, 10i64), member("a", .Unknown, "{}", 1u64, 0i64)]
+    assert lands(orphans, ReadPreference.primary()) == "primary "
+    assert lands(orphans, ReadPreference.primary_preferred()) == "b "
+    let alone: Vec<Server> = [member("a", .Primary, "{}", 1u64, 10i64)]
+    assert lands(alone, ReadPreference.secondary()) == "- "
+    assert lands(alone, ReadPreference.secondary_preferred()) == "primary "
+    assert lands(alone, ReadPreference.nearest()) == "primary "
+}
+
+priv fn tagged_secondary(sets: Vec<mongo.bson.Document>) -> ReadPreference {
+    let copy: Vec<mongo.bson.Document> = []
+    for s in sets { copy.push(s.clone()) }
+    ReadPreference { mode: .Secondary, tag_sets: copy }
+}
+
+test "readpref: tag sets are tried in order" {
+    let all = replica_members()
+    assert lands(all, tagged_secondary([parse("{\"use\":\"reports\"}")])) == "b "
+    assert lands(all, tagged_secondary([parse("{\"dc\":\"sf\"}")])) == "d "
+    assert lands(all, tagged_secondary([parse("{\"dc\":\"ny\",\"use\":\"backup\"}"), parse("{\"dc\":\"sf\"}")])) == "d "
+    assert lands(all, tagged_secondary([parse("{\"dc\":\"paris\"}")])) == "- "
+    assert lands(all, tagged_secondary([parse("{\"dc\":\"paris\"}"), parse("{}")])) == "b d "
+}
+
+test "readpref: a secondary too far behind is left out" {
+    let all = replica_members()
+    // `d` is 119 s behind the primary, plus the 10 s between looks.
+    assert lands(all, ReadPreference { mode: .Secondary, max_staleness_seconds: 90 }) == "b "
+    assert lands(all, ReadPreference { mode: .Secondary, max_staleness_seconds: 130 }) == "b d "
+    // 120 s behind and seen as 130: the time between looks counts too.
+    assert lands(all, ReadPreference { mode: .Secondary, max_staleness_seconds: 125 }) == "b "
+    // With no primary the newest secondary is the measure.
+    let orphans: Vec<Server> = [member("b", .Secondary, "{}", 1u64, 500_000i64), member("d", .Secondary, "{}", 1u64, 380_000i64)]
+    assert lands(orphans, ReadPreference { mode: .Secondary, max_staleness_seconds: 90 }) == "b "
+}
+
+test "readpref: what cannot be asked for, and how it is sent" {
+    assert ReadPreference { max_staleness_seconds: 100 }.problem() != ""
+    assert ReadPreference { tag_sets: [parse("{}")] }.problem() != ""
+    assert ReadPreference { mode: .Nearest, max_staleness_seconds: 89 }.problem() != ""
+    assert ReadPreference { mode: .Nearest, max_staleness_seconds: 90 }.problem() == ""
+    let full = ReadPreference { mode: .SecondaryPreferred, tag_sets: [parse("{\"dc\":\"ny\"}")], max_staleness_seconds: 90 }
+    assert full.to_document().to_relaxed_json() == "{\"mode\":\"secondaryPreferred\",\"tags\":[{\"dc\":\"ny\"}],\"maxStalenessSeconds\":90}"
+    assert ReadPreference.primary_preferred().to_document().to_relaxed_json() == "{\"mode\":\"primaryPreferred\"}"
+}
+
+test "readpref: in the connection string" {
+    let uri: Result<Uri, UriError> = try Uri.parse("mongodb://h/?readPreference=secondaryPreferred&readPreferenceTags=dc:ny,use:x&readPreferenceTags=&maxStalenessSeconds=120&localThresholdMS=30")
+    match uri {
+        .Ok(u) => {
+            assert u.read_preference() is .Some(p) && p == ReadPreference { mode: .SecondaryPreferred, tag_sets: [parse("{\"dc\":\"ny\",\"use\":\"x\"}"), parse("{}")], max_staleness_seconds: 120 }
+            assert u.local_threshold_ms is .Some(ms) && ms == 30u64
+        }
+        .Err(_) => { assert false }
+    }
+    let none: Result<Uri, UriError> = try Uri.parse("mongodb://h/")
+    assert none is .Ok(n) && n.read_preference() is .None
+    for bad in ["mongodb://h/?readPreference=slave", "mongodb://h/?readPreference=primary&maxStalenessSeconds=100", "mongodb://h/?maxStalenessSeconds=100", "mongodb://h/?readPreference=nearest&maxStalenessSeconds=60"] {
+        let got: Result<Uri, UriError> = try Uri.parse(bad)
+        assert got is .Err(_)
+    }
+    let tags: Result<Uri, UriError> = try Uri.parse("mongodb://h/?readPreference=nearest&readPreferenceTags=dc")
+    assert tags is .Err(e) && e == UriError.Option { name: "readPreferenceTags" }
+}
+
+// ---- A scripted replica set ----
+
+/// Serves one connection of member `name` until it closes. `hello` answers with `greeting`; a
+/// `find` returns the member's name, so a test sees who was asked, and with what preference.
+priv fn serve_member(move fd: std.os.Fd, name: str, greeting: str, log: std.sync.Channel<str>, drops: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let ready = try std.sys.Net.set_nonblocking(fd, true)
+    let t = Transport.plain(move fd)
+    defer t.close()
+    if ready is .Err(_) { return }
+    while true {
+        let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(3_000u64))
+        let raw: Vec<u8> = got ?? break
+        let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+        let request = decoded ?? break
+        let body = request.message.body
+        let verb: str = body.fields[0u64].0.clone()
+        let reply: str = greeting.clone()
+        if verb != "hello" {
+            let how: str = if body.get_view("$$readPreference") is .Some(p) { mongo.bson.Document.new().with("p", p.to_owned()).to_relaxed_json() } else { "-" }
+            if verb != "endSessions" { let _ = log.send("$name $verb $how") }
+            // Hang up on the first `find` of `b`, when asked to.
+            if verb == "find" && name == "b" {
+                let (_, dropped) = drops.compare_exchange(1u64, 0u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                if dropped { break }
+            }
+            reply = if verb == "find" {
+                "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[{\"from\":\"$name\"}]}}"
+            } else {
+                "{\"ok\":1,\"n\":1}"
+            }
+        }
+        let m = Message { body: parse(reply) }
+        let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+        let _ = try t.send(out.view_of(), deadline_after(3_000u64))
+    }
+}
+
+priv fn accept_member(listener: std.os.Fd, name: str, greeting: str, log: std.sync.Channel<str>, drops: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    match move accepted {
+        .Some(fd) => serve_member(move fd, name, greeting, log, drops),
+        .None => {}
+    }
+}
+
+priv fn greeting_of(primary: bool, hosts: str, tags: str, extra: str) -> str {
+    "{\"ok\":1,\"maxWireVersion\":21,\"setName\":\"rs0\",\"logicalSessionTimeoutMinutes\":30,\"isWritablePrimary\":${primary},\"secondary\":${!primary},\"hosts\":[${hosts}],\"tags\":${tags}${extra}}"
+}
+
+priv fn read_from(c: Collection<mongo.bson.Document>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let got: Result<Option<mongo.bson.Document>, ClientError> = try c.find_one(mongo.bson.Document.new())
+    match got {
+        .Ok(found) => if found is .Some(d) { text(d, "from") } else { "none" },
+        .Err(e) => "$e",
+    }
+}
+
+priv fn scripted(client: Client, what: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    let plain: Collection<mongo.bson.Document> = client.db("db").collection("c")
+    let out: str = read_from(plain)
+    if what == "router" || what == "alone" || what == "direct" {
+        let secondary = plain.with_options(CollectionOptions { read_preference: .Some(ReadPreference.secondary()) })
+        out.push(" ${read_from(secondary)}")
+        return out
+    }
+    let secondary = plain.with_options(CollectionOptions { read_preference: .Some(ReadPreference.secondary()) })
+    if what == "routes" {
+        out.push(" ${read_from(secondary)} ${read_from(secondary)}")
+        let tagged = plain.with_options(CollectionOptions { read_preference: .Some(ReadPreference { mode: .Secondary, tag_sets: [parse("{\"dc\":\"sf\"}")] }) })
+        out.push(" ${read_from(tagged)}")
+        // Writes stay with the primary, whatever the collection prefers.
+        let _ = secondary.insert_one(parse("{\"_id\":1}"))?
+        let _ = secondary.update_one(parse("{}"), parse("{\"$$set\":{\"n\":1}}"))?
+        out.push(" ${read_from(plain)}")
+    } else if what == "cursor" {
+        let rows = secondary.find().to_list()?
+        let from: str = if rows.len() > 0u64 { text(rows[0u64], "from") } else { "none" }
+        out.push(" $from")
+    } else if what == "nobody" {
+        let gone = plain.with_options(CollectionOptions { read_preference: .Some(ReadPreference { mode: .Secondary, tag_sets: [parse("{\"dc\":\"paris\"}")] }) })
+        out.push(" ${read_from(gone)}")
+        let preferred = plain.with_options(CollectionOptions { read_preference: .Some(ReadPreference { mode: .SecondaryPreferred, tag_sets: [parse("{\"dc\":\"paris\"}")] }) })
+        out.push(" ${read_from(preferred)}")
+        // The same connection, now for a read that asks for the primary.
+        out.push(" ${read_from(plain)}")
+        let bad = plain.with_options(CollectionOptions { read_preference: .Some(ReadPreference { max_staleness_seconds: 100 }) })
+        out.push(" ${read_from(bad)}")
+    } else if what == "drops" {
+        let ordered = plain.with_options(CollectionOptions { read_preference: .Some(ReadPreference { mode: .Secondary, tag_sets: [parse("{\"dc\":\"ny\"}"), parse("{}")] }) })
+        out.push(" ${read_from(ordered)}")
+        let retired: u64 = 0u64
+        for server in client.known().servers { retired = retired + generation_of(client.members[server.slot]) }
+        out.push(" retired=$retired")
+    } else {
+        // A transaction reads from the primary.
+        let inside: Result<str, ClientError> = client.try_transaction({ => Result.Ok(read_from(secondary)) })?
+        if inside is .Ok(s) { out.push(" $s") }
+    }
+    out
+}
+
+/// Connects and hangs up, so that tasks still waiting in `accept` finish.
+priv fn release(port: u16, count: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
+{
+    for _ in 0..count {
+        let spare: Result<Transport, NetError> = try Transport.connect("127.0.0.1", port, deadline_after(1_000u64))
+        match move spare {
+            .Ok(t) => t.close(),
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Three members that take `a`, `b` and `c` connections, and a client of the first. Returns what
+/// the case said and what each member was asked, in order.
+priv fn cluster(what: str, a: u64, b: u64, c: u64) -> (str, Vec<str>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let one = listen_loopback()?
+    defer std.sys.Net.close(move one) ?? ()
+    let two = listen_loopback()?
+    defer std.sys.Net.close(move two) ?? ()
+    let three = listen_loopback()?
+    defer std.sys.Net.close(move three) ?? ()
+    let p1 = std.sys.Net.local_port(one)?
+    let p2 = std.sys.Net.local_port(two)?
+    let p3 = std.sys.Net.local_port(three)?
+    let hosts: str = "\"127.0.0.1:${p1}\",\"127.0.0.1:${p2}\",\"127.0.0.1:${p3}\""
+    let first: str = if what == "router" {
+        "{\"ok\":1,\"maxWireVersion\":21,\"msg\":\"isdbgrid\",\"isWritablePrimary\":true,\"logicalSessionTimeoutMinutes\":30}"
+    } else if what == "alone" {
+        "{\"ok\":1,\"maxWireVersion\":21,\"isWritablePrimary\":true}"
+    } else if what == "direct" {
+        greeting_of(false, hosts, "{}", "")
+    } else {
+        greeting_of(true, hosts, "{\"dc\":\"ny\"}", "")
+    }
+    let second: str = greeting_of(false, hosts, "{\"dc\":\"ny\"}", "")
+    let third: str = greeting_of(false, hosts, "{\"dc\":\"sf\"}", "")
+    let log: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let said: str = ""
+    let drops: std.sync.Atomic<u64> = std.sync.Atomic.new(if what == "drops" { 1u64 } else { 0u64 })
+    scope {
+        let servers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..a { servers.push(fork { accept_member(one, "a", first, log, drops) }) }
+        for _ in 0..b { servers.push(fork { accept_member(two, "b", second, log, drops) }) }
+        for _ in 0..c { servers.push(fork { accept_member(three, "c", third, log, drops) }) }
+        let query: str = if what == "direct" { "directConnection=true" } else if what == "router" || what == "alone" { "appName=x" } else { "replicaSet=rs0&maxPoolSize=1&waitQueueTimeoutMS=500" }
+        let uri = "mongodb://127.0.0.1:${p1}/?${query}&serverSelectionTimeoutMS=300&localThresholdMS=10000"
+        let connected: Result<Client, ClientError> = try Client.connect(uri, ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                provide { mongo.bson.ObjectIds.Sequential } {
+                    let done: Result<str, ClientError> = try scripted(client, what)
+                    match done {
+                        .Ok(s) => said.push(s),
+                        .Err(e) => said.push("$e"),
+                    }
+                }
+                client.close()
+            }
+            .Err(e) => { said.push("$e") }
+        }
+        // Which secondary is read from is drawn at random, so one may still wait for a connection.
+        release(p1, a)
+        release(p2, b)
+        release(p3, c)
+        for s in move servers { let _ = s.join_ok() }
+    }
+    let asked: Vec<str> = []
+    while true {
+        let got: Result<str, std.sync.TryRecvError> = log.try_recv()
+        if got is .Ok(line) { asked.push(line.clone()) } else { break }
+    }
+    std.sync.Channel.release(move log)
+    (said, asked)
+}
+
+priv fn asked_of(log: Vec<str>, name: str, verb: str) -> u64 {
+    let n: u64 = 0u64
+    for line in log { if line.starts_with("$name $verb") { n = n + 1u64 } }
+    n
+}
+
+test "readpref: reads go to the members, writes to the primary" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Each member: one connection for its operations and, but for the first look at `a`, one
+        // to ask it how it is.
+        let (said, log) = cluster("routes", 2u64, 2u64, 2u64)?
+        let parts = said.split(" ")
+        assert parts.len() == 5u64 && parts[0u64] == "a" && parts[4u64] == "a"
+        assert (parts[1u64] == "b" || parts[1u64] == "c") && (parts[2u64] == "b" || parts[2u64] == "c")
+        assert parts[3u64] == "c"
+        assert asked_of(log, "a", "insert") == 1u64 && asked_of(log, "a", "update") == 1u64
+        assert asked_of(log, "b", "insert") + asked_of(log, "c", "insert") == 0u64
+        for line in log {
+            if line.starts_with("a ") { assert line.ends_with(" -") }
+            if line.starts_with("b ") || line.starts_with("c ") { assert line.contains("\"mode\":\"secondary\"") }
+        }
+    }
+}
+
+test "readpref: a cursor reads from the member too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, log) = cluster("cursor", 2u64, 2u64, 2u64)?
+        assert said == "a b" || said == "a c"
+        assert asked_of(log, "a", "find") == 1u64
+    }
+}
+
+test "readpref: when no member matches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, log) = cluster("nobody", 2u64, 1u64, 1u64)?
+        assert said.starts_with("a ClientError.NoPrimary { reason: no member matches the read preference } a a ")
+        assert asked_of(log, "a", "find -") == 2u64
+        assert log[log.len() - 1u64] == "a find -"
+        assert said.contains("maxStalenessSeconds") || said.contains("the primary read preference takes no tags")
+        assert asked_of(log, "b", "find") + asked_of(log, "c", "find") == 0u64
+    }
+}
+
+test "readpref: a transaction stays on the primary" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, log) = cluster("transaction", 1u64, 0u64, 0u64)?
+        assert said == "a a"
+        for line in log { assert line.ends_with(" -") }
+    }
+}
+
+test "readpref: a member that hangs up is asked again on a new connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, log) = cluster("drops", 2u64, 3u64, 2u64)?
+        // One for each of the three members found, and one for the hang up.
+        assert said == "a b retired=4"
+        assert asked_of(log, "b", "find") == 2u64
+    }
+}
+
+test "readpref: a router chooses itself, and a server alone is all there is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The first connection serves the operations, the second the look at the server.
+        let (routed, log) = cluster("router", 2u64, 0u64, 0u64)?
+        assert routed == "a a"
+        assert log[log.len() - 1u64] == "a find {\"p\":{\"mode\":\"secondary\"}}"
+        let (alone, single) = cluster("alone", 2u64, 0u64, 0u64)?
+        assert alone == "a a"
+        for line in single { assert line.ends_with(" -") }
+    }
+}
+
+test "readpref: a direct connection to a secondary asks to be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, log) = cluster("direct", 1u64, 0u64, 0u64)?
+        assert said == "a a"
+        for line in log { assert line.ends_with("{\"p\":{\"mode\":\"primaryPreferred\"}}") }
+    }
+}

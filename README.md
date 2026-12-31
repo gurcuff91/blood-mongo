@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.12.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.13.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.12.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.13.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
@@ -227,6 +227,38 @@ A transaction ignores the concerns of the collections: it uses those of its `Tra
 else the connection string's. A `mongo.Connection` uses none unless its `Namespace` carries them, and
 managing operations and `command` send none.
 
+### Reading from secondaries
+
+Reads go to the primary unless a read preference says otherwise, in the connection string or with
+`with_options`:
+
+```blood
+let reports = users.with_options(mongo.CollectionOptions {
+    read_preference: .Some(mongo.ReadPreference.secondary_preferred()),
+})
+let rows = reports.find().to_list()?
+```
+
+| Mode | Reads from |
+|---|---|
+| `primary` (default) | the primary |
+| `primary_preferred` | the primary, or a secondary while there is none |
+| `secondary` | secondaries only |
+| `secondary_preferred` | a secondary, or the primary if there is none |
+| `nearest` | whichever member answers soonest |
+
+`mongo.ReadPreference` also takes `tag_sets`, tried in order, and `max_staleness_seconds` (90 or
+more). The connection string takes `readPreference`, `readPreferenceTags`, `maxStalenessSeconds` and
+`localThresholdMS` (15 by default: how much slower than the quickest a member may be).
+
+- **A secondary may not have what you just wrote.** There is no causal consistency.
+- Writes and transactions always use the primary. So do `command` and the managing operations.
+- `maxPoolSize` is per member.
+- The members are looked at when a read finds the knowledge older than 10 s or something failed:
+  that read pays for it, and waits up to `connectTimeoutMS` for a member that does not answer. No
+  thread watches in the background.
+- A `mongos` receives the preference and chooses itself.
+
 ### Change streams
 
 `watch` tells of the writes as they happen, on a collection, a database (`db.watch()`) or every
@@ -365,13 +397,13 @@ before writing to them in a transaction. Sharded clusters are untested.
 `mongo.Client.connect` takes a `mongodb://` or `mongodb+srv://` string. `+srv` turns TLS on.
 Supported options: `authSource`, `appName`, `replicaSet`, `tls`/`ssl`, `tlsCAFile`,
 `connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize`, `waitQueueTimeoutMS`,
-`serverSelectionTimeoutMS`, `retryWrites`, `retryReads`, `w`, `journal`, `wtimeoutMS`, `readConcernLevel`
-and `directConnection`. An option this driver
+`serverSelectionTimeoutMS`, `retryWrites`, `retryReads`, `w`, `journal`, `wtimeoutMS`, `readConcernLevel`,
+`readPreference`, `readPreferenceTags`, `maxStalenessSeconds`, `localThresholdMS` and `directConnection`. An option this driver
 does not implement is **refused**, not ignored. Only `SCRAM-SHA-256` authentication is supported
 (MongoDB 4.0 or later). Passwords are used as UTF-8 without SASLprep, because `std` does not have it.
 
 The client looks for the primary when it opens a connection, and replaces a broken one. It does not
-monitor the cluster or read from secondaries by itself.
+monitor the cluster in the background.
 
 ### TLS
 

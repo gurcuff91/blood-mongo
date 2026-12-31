@@ -1,0 +1,409 @@
+/// Looking at the members of a deployment and keeping a pool of connections for each. It is only
+/// done for reads that may go to a secondary, and by the operation that finds the knowledge old:
+/// there is no thread watching.
+namespace mongo
+
+/// The most members a replica set has.
+priv const SLOTS: u64 = 50u64;
+
+priv const HEARTBEAT_NS: u64 = 10_000_000_000u64;
+
+/// The least time between two looks.
+priv const MIN_HEARTBEAT_NS: u64 = 500_000_000u64;
+
+/// The connections of one member that is not reached through the primary's pool.
+struct Member {
+    turns: Turns,
+    idle: std.sync.Channel<Idle>,
+    /// The connection used to ask it how it is.
+    monitor: std.sync.Channel<Connection>,
+    generation: std.sync.Atomic<u64>,
+}
+
+fn generation_of(m: Member) -> u64 {
+    m.generation.load(std.sync.Ordering.Acquire)
+}
+
+/// Stops reusing the connections opened until now.
+fn retire(m: Member) {
+    let _ = m.generation.fetch_add(1u64, std.sync.Ordering.AcqRel)
+}
+
+fn member_pools(size: u64) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for _ in 0..SLOTS {
+        out.push(Member {
+            turns: Turns.new(size),
+            idle: std.sync.Channel.unbounded(),
+            monitor: std.sync.Channel.new(1u64),
+            generation: std.sync.Atomic.new(0u64),
+        })
+    }
+    out
+}
+
+fn close_members(move members: Vec<Member>) needs { std.sys.Net } {
+    for member in move members {
+        let Member { turns, idle, monitor, generation } = move member
+        turns.close()
+        std.sync.Channel.close(idle)
+        std.sync.Channel.close_drain(move idle) { move entry => discard(move entry) }
+        std.sync.Channel.close(monitor)
+        std.sync.Channel.close_drain(move monitor) { move connection => connection.close() }
+    }
+}
+
+fn no_topology() -> Topology {
+    Topology { servers: [], checked: 0u64, replica: false, mongos: false }
+}
+
+/// A copy of what is known.
+fn Client.known(c: Client) -> Topology {
+    let held: Result<Topology, std.sync.ChannelClosed> = try c.topology.recv()
+    match held {
+        .Ok(t) => {
+            let copy: Topology = t.clone()
+            let _ = c.topology.send(t.clone())
+            copy
+        }
+        .Err(_) => no_topology(),
+    }
+}
+
+priv fn Client.publish(c: Client, move next: Topology) {
+    let held: Result<Topology, std.sync.ChannelClosed> = try c.topology.recv()
+    if held is .Ok(_) { let _ = c.topology.send(move next) }
+}
+
+/// Forgets what is known about a member that could not be used, until it is looked at again.
+priv fn Client.doubt(c: Client, host: str) {
+    let held: Result<Topology, std.sync.ChannelClosed> = try c.topology.recv()
+    if held is .Ok(t) {
+        let next: Topology = t.clone()
+        for server in mut next.servers { if server.host == host { server.role = Role.Unknown } }
+        let _ = c.topology.send(move next)
+    }
+    c.stale.store(1u64, std.sync.Ordering.Release)
+}
+
+priv fn key_of(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn strings(d: mongo.bson.Document, key: str, mut out: Vec<str>) {
+    if d.get_view(key) is .Some(found) {
+        if found.to_owned() is .Array(items) {
+            for item in items { if item is .String(s) { out.push(key_of(s)) } }
+        }
+    }
+}
+
+priv fn flag(d: mongo.bson.Document, key: str) -> bool {
+    (number(d, key) ?? 0i64) == 1i64
+}
+
+priv fn last_write_of(reply: mongo.bson.Document) -> i64 {
+    if reply.get_view("lastWrite") is .Some(found) {
+        if found.to_owned() is .Document(d) {
+            if d.get_view("lastWriteDate") is .Some(date) {
+                if date.to_owned() is .DateTime(millis) { return millis }
+            }
+        }
+    }
+    0i64
+}
+
+/// The `hello` reply of a member and how long it took, `None` if it could not be asked.
+priv fn probe_member(c: Client, slot: u64, host: str) -> Option<(mongo.bson.Document, u64)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let held: Result<Connection, std.sync.TryRecvError> = c.members[slot].monitor.try_recv()
+    let kept: Option<Connection> = match move held {
+        .Ok(connection) => Option.Some(move connection),
+        .Err(_) => {
+            let parsed: Result<Host, UriError> = try parse_host(host)
+            match parsed {
+                .Ok(address) => {
+                    // `hello` needs no authentication, and a member that does not answer should
+                    // not hold the caller for as long as a slow query may.
+                    let options = options_for(c.template, address)
+                    options.credential = Option.None
+                    options.timeout_ms = options.connect_timeout_ms
+                    let opened: Result<Connection, Error> = try Connection.open(options)
+                    match move opened {
+                        .Ok(connection) => Option.Some(move connection),
+                        .Err(_) => Option.None,
+                    }
+                }
+                .Err(_) => Option.None,
+            }
+        }
+    }
+    match move kept {
+        .Some(connection) => {
+            let began = std.sys.Clock.now()
+            let answered: Result<mongo.bson.Document, Error> = try connection.command("admin", mongo.bson.Document.new().with("hello", mongo.bson.Value.Int32(1)))
+            let took = std.u64.saturating_sub(std.sys.Clock.now(), began)
+            match answered {
+                .Ok(reply) => {
+                    keep_monitor(c, slot, move connection)
+                    Option.Some((reply.clone(), if took == 0u64 { 1u64 } else { took }))
+                }
+                .Err(_) => {
+                    connection.close()
+                    Option.None
+                }
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn keep_monitor(c: Client, slot: u64, move connection: Connection) needs { std.sys.Net } {
+    match move c.members[slot].monitor.send(move connection) {
+        .Ok(_) => (),
+        .Err(refused) => {
+            match move refused {
+                .Full { item } => item.close(),
+                .Closed { item } => item.close(),
+            }
+        }
+    }
+}
+
+/// Drops the connections of a slot that no longer serves its member.
+priv fn Client.vacate(c: Client, slot: u64) needs { std.sys.Net } {
+    retire(c.members[slot])
+    let held: Result<Connection, std.sync.TryRecvError> = c.members[slot].monitor.try_recv()
+    match move held {
+        .Ok(connection) => connection.close(),
+        .Err(_) => {}
+    }
+}
+
+priv fn free_slot(taken: Vec<u64>) -> Option<u64> {
+    for slot in 0..SLOTS {
+        let used: bool = false
+        for other in taken { if other == slot { used = true } }
+        if !used { return Option.Some(slot) }
+    }
+    Option.None
+}
+
+/// Asks every member, those the connection string names and those they name in turn. What a
+/// primary lists is what the set is made of.
+priv fn survey(c: Client, old: Topology) -> Topology
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let queue: Vec<Server> = []
+    let taken: Vec<u64> = []
+    for server in old.servers {
+        queue.push(server.clone())
+        taken.push(server.slot)
+    }
+    // With no member known to work, start over from what the connection string names too: the
+    // set may have moved.
+    let lost: bool = true
+    for server in old.servers { if server.role == Role.Primary || server.role == Role.Secondary { lost = false } }
+    if lost {
+        for host in c.hosts {
+            let name: str = key_of("${host.name}:${host.port}")
+            let present: bool = false
+            for q in queue { if q.host == name { present = true } }
+            if present { continue }
+            let slot = free_slot(taken) ?? break
+            taken.push(slot)
+            c.vacate(slot)
+            queue.push(unknown(name, slot))
+        }
+    }
+    let found: Vec<Server> = []
+    let listed: Vec<str> = []
+    let replica: bool = false
+    let mongos: bool = false
+    let at: u64 = 0u64
+    while at < queue.len() {
+        let before = queue[at].clone()
+        at = at + 1u64
+        let server = unknown(before.host, before.slot)
+        if probe_member(c, before.slot, before.host) is .Some(answer) {
+            let (reply, took) = answer
+            let set = text(reply, "setName")
+            let wanted = c.template.replica_set
+            if text(reply, "msg") == "isdbgrid" {
+                mongos = true
+                server.role = Role.Primary
+            } else if wanted == "" || set == wanted {
+                replica = replica || set != ""
+                server.role = if flag(reply, "isWritablePrimary") { Role.Primary } else if flag(reply, "secondary") { Role.Secondary } else { Role.Other }
+            }
+            if reply.get_view("tags") is .Some(tags) {
+                if tags.to_owned() is .Document(d) { server.tags = d.clone() }
+            }
+            server.rtt_ns = if before.rtt_ns == 0u64 { took } else { (before.rtt_ns * 4u64 + took) / 5u64 }
+            server.last_write_ms = last_write_of(reply)
+            server.seen_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+            let others: Vec<str> = []
+            strings(reply, "hosts", mut others)
+            strings(reply, "passives", mut others)
+            if server.role == Role.Primary && replica { for h in others { listed.push(h.clone()) } }
+            for h in others {
+                let present: bool = false
+                for q in queue { if q.host == h { present = true } }
+                if !present {
+                    let slot = free_slot(taken) ?? continue
+                    taken.push(slot)
+                    c.vacate(slot)
+                    queue.push(unknown(h, slot))
+                }
+            }
+        }
+        found.push(move server)
+    }
+    let members: Vec<Server> = []
+    for server in found {
+        let keep: bool = listed.len() == 0u64
+        for h in listed { if h == server.host { keep = true } }
+        if keep { members.push(server.clone()) } else { c.vacate(server.slot) }
+    }
+    Topology { servers: members, checked: std.sys.Clock.now(), replica, mongos }
+}
+
+priv fn unknown(host: str, slot: u64) -> Server {
+    Server { host: host.clone(), slot, role: .Unknown, tags: mongo.bson.Document.new(), rtt_ns: 0u64, last_write_ms: 0i64, seen_ms: 0i64 }
+}
+
+/// Looks at the members if what is known is old or in doubt, or `wanted` says it is not enough.
+/// One task looks at a time, and the others go on with what there is.
+priv fn Client.refresh(c: Client, wanted: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let old = c.known()
+    let age = std.u64.saturating_sub(std.sys.Clock.now(), old.checked)
+    let due = old.checked == 0u64 || age >= HEARTBEAT_NS
+        || (age >= MIN_HEARTBEAT_NS && (wanted || c.stale.load(std.sync.Ordering.Acquire) == 1u64))
+    if !due { return }
+    let (_, won) = c.scanning.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if !won {
+        // With nothing to go on, wait for whoever is looking.
+        if old.checked == 0u64 {
+            while c.scanning.load(std.sync.Ordering.Acquire) == 1u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+        }
+        return
+    }
+    c.stale.store(0u64, std.sync.Ordering.Release)
+    let next = survey(c, old)
+    c.publish(move next)
+    c.scanning.store(0u64, std.sync.Ordering.Release)
+}
+
+/// A connection of the pool of a member that is not the primary.
+priv fn Client.lend_member(c: Client, server: Server) -> Lease
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let slot = server.slot
+    let turn: Result<(), TurnError> = c.members[slot].turns.take(c.wait_ns)
+    if turn is .Err(e) {
+        fail if e is .Cancelled { ClientError.Closed } else { ClientError.PoolExhausted }
+    }
+    let generation = generation_of(c.members[slot])
+    while true {
+        let got: Result<Idle, std.sync.TryRecvError> = c.members[slot].idle.try_recv()
+        match move got {
+            .Ok(entry) => {
+                let Idle { connection, since, generation: opened } = move entry
+                let age = std.u64.saturating_sub(std.sys.Clock.now(), since)
+                if opened == generation && (c.max_idle_ns == 0u64 || age < c.max_idle_ns) {
+                    return Lease { connection, generation, slot: slot + 1u64 }
+                }
+                connection.close()
+            }
+            .Err(_) => break,
+        }
+    }
+    let parsed: Result<Host, UriError> = try parse_host(server.host)
+    let reason: str = "the address cannot be read"
+    if parsed is .Ok(address) {
+        let opened: Result<Connection, Error> = try Connection.open(options_for(c.template, address))
+        match move opened {
+            .Ok(connection) => return Lease { connection, generation, slot: slot + 1u64 },
+            .Err(e) => { reason = "$e" }
+        }
+    }
+    c.members[slot].turns.give_back()
+    fail ClientError.NoPrimary { reason }
+}
+
+priv fn random_draw() -> u64 needs { std.sys.Random } {
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(2u64)
+    match drawn {
+        .Ok(b) => b[0u64].to_u64() * 256u64 + b[1u64].to_u64(),
+        .Err(_) => 0u64,
+    }
+}
+
+/// A connection for a read with `preference`, chosen among the members, for up to the server
+/// selection time.
+fn Client.lend_read(c: Client, preference: ReadPreference) -> Lease
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let problem = preference.problem()
+    if problem != "" { fail ClientError.Failed { error: Error.InvalidArgument { reason: problem.clone() } } }
+    let asked = preference.to_document()
+    let until = std.u64.saturating_add(std.sys.Clock.now(), c.selection_ns)
+    let wanted: bool = false
+    let reason: str = "no member matches the read preference"
+    let pause_ms: i64 = 20i64
+    while true {
+        c.refresh(wanted)
+        let topology = c.known()
+        // A router chooses for itself, and a server on its own is all there is.
+        let choice: Choice = if topology.mongos || !topology.replica {
+            Choice.Primary
+        } else {
+            choose(topology.servers, preference, c.window_ns, random_draw())
+        }
+        match choice {
+            .Primary => {
+                let last = std.sys.Clock.now() >= until
+                let got: Result<Lease, ClientError> = try c.lend(0u64)
+                match move got {
+                    .Ok(lease) => {
+                        let Lease { connection, generation, slot } = move lease
+                        if topology.mongos || topology.replica { connection.preference = Option.Some(asked.clone()) }
+                        return Lease { connection, generation, slot }
+                    }
+                    .Err(e) => {
+                        if !(e is .NoPrimary { .. }) || last { fail e.clone() }
+                        if e is .NoPrimary { reason: why } { reason = why.clone() }
+                        for server in topology.servers { if server.role == Role.Primary { c.doubt(server.host) } }
+                    }
+                }
+            }
+            .Member { at } => {
+                let server = topology.servers[at].clone()
+                let got: Result<Lease, ClientError> = try c.lend_member(server)
+                match move got {
+                    .Ok(lease) => {
+                        let Lease { connection, generation, slot } = move lease
+                        connection.preference = Option.Some(asked.clone())
+                        return Lease { connection, generation, slot }
+                    }
+                    .Err(e) => {
+                        if !(e is .NoPrimary { .. }) { fail e.clone() }
+                        if e is .NoPrimary { reason: why } { reason = why.clone() }
+                        c.doubt(server.host)
+                    }
+                }
+            }
+            .Nothing => {}
+        }
+        if std.sys.Clock.now() >= until { break }
+        wanted = true
+        std.sys.Clock.sleep(std.time.millis(pause_ms))
+        pause_ms = if pause_ms < 250i64 { pause_ms * 2i64 } else { 500i64 }
+    }
+    fail ClientError.NoPrimary { reason }
+}

@@ -1,0 +1,173 @@
+/// Which member of a replica set a read goes to.
+namespace mongo
+
+@derive(Copy, Eq, Show)
+pub enum ReadMode {
+    /// Only the primary, which holds the newest data.
+    Primary,
+    /// The primary, or a secondary while there is none.
+    PrimaryPreferred,
+    /// Only secondaries.
+    Secondary,
+    /// A secondary, or the primary if there is none.
+    SecondaryPreferred,
+    /// Whichever answers soonest.
+    Nearest,
+}
+
+/// A read preference. Set it in the connection string, or on a database or collection with
+/// `with_options`. Writes and transactions always use the primary.
+@derive(Eq, Show)
+pub struct ReadPreference {
+    pub mode: ReadMode = .Primary,
+    /// Tried in order: the first that some member carries decides. `{}` matches any member.
+    pub tag_sets: Vec<mongo.bson.Document> = [],
+    /// Leave out secondaries further behind than this: `0` does not, and it cannot be under 90.
+    pub max_staleness_seconds: u64 = 0,
+}
+
+pub fn ReadPreference.primary() -> ReadPreference { ReadPreference {} }
+pub fn ReadPreference.primary_preferred() -> ReadPreference { ReadPreference { mode: .PrimaryPreferred } }
+pub fn ReadPreference.secondary() -> ReadPreference { ReadPreference { mode: .Secondary } }
+pub fn ReadPreference.secondary_preferred() -> ReadPreference { ReadPreference { mode: .SecondaryPreferred } }
+pub fn ReadPreference.nearest() -> ReadPreference { ReadPreference { mode: .Nearest } }
+
+/// How often the members are asked how they are.
+priv const HEARTBEAT_MS: i64 = 10_000i64;
+
+priv const MIN_STALENESS_SECONDS: u64 = 90u64;
+
+/// What is wrong with a preference, empty if nothing is.
+fn ReadPreference.problem(p: ReadPreference) -> str {
+    if p.mode == ReadMode.Primary && (p.tag_sets.len() > 0u64 || p.max_staleness_seconds > 0u64) {
+        return "the primary read preference takes no tags and no staleness limit"
+    }
+    if p.max_staleness_seconds > 0u64 && p.max_staleness_seconds < MIN_STALENESS_SECONDS {
+        return "maxStalenessSeconds cannot be under 90"
+    }
+    ""
+}
+
+/// The `$$readPreference` of a command.
+fn ReadPreference.to_document(p: ReadPreference) -> mongo.bson.Document {
+    let mode: str = match p.mode {
+        .Primary => "primary",
+        .PrimaryPreferred => "primaryPreferred",
+        .Secondary => "secondary",
+        .SecondaryPreferred => "secondaryPreferred",
+        .Nearest => "nearest",
+    }
+    let out = mongo.bson.Document.new().with("mode", mongo.bson.Value.String(mode.clone()))
+    if p.tag_sets.len() > 0u64 { out = out.with("tags", array_of_documents(p.tag_sets)) }
+    if p.max_staleness_seconds > 0u64 { out = out.with("maxStalenessSeconds", mongo.bson.Value.Int64(p.max_staleness_seconds.to_i64())) }
+    out
+}
+
+@derive(Copy, Eq)
+enum Role {
+    Unknown,
+    Primary,
+    Secondary,
+    /// An arbiter, a member starting up and so on: never read from.
+    Other,
+}
+
+/// What is known about one member.
+struct Server {
+    /// `host:port`.
+    host: str,
+    /// Which pool of the client is its.
+    slot: u64,
+    role: Role,
+    tags: mongo.bson.Document,
+    /// The average round trip, `0` if never measured.
+    rtt_ns: u64,
+    /// When it last applied a write, and when it said so.
+    last_write_ms: i64,
+    seen_ms: i64,
+}
+
+/// What the client knows about the deployment.
+struct Topology {
+    servers: Vec<Server>,
+    /// When it was last looked at, `0` if never.
+    checked: u64,
+    /// The members belong to a replica set, or are `mongos` routers.
+    replica: bool,
+    mongos: bool,
+}
+
+/// Where a read goes.
+@derive(Copy, Eq)
+enum Choice {
+    Primary,
+    Member { at: u64 },
+    Nothing,
+}
+
+priv fn carries(server: mongo.bson.Document, wanted: mongo.bson.Document) -> bool {
+    for f in wanted.fields {
+        if server.get_view(f.0) is .Some(found) {
+            if found.to_owned() != f.1 { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// How far behind the newest data a secondary is, as well as can be told.
+priv fn staleness_ms(server: Server, servers: Vec<Server>) -> i64 {
+    let newest: i64 = 0i64
+    for other in servers {
+        if other.role == Role.Primary {
+            return (server.seen_ms - server.last_write_ms) - (other.seen_ms - other.last_write_ms) + HEARTBEAT_MS
+        }
+        if other.role == Role.Secondary && other.last_write_ms > newest { newest = other.last_write_ms }
+    }
+    newest - server.last_write_ms + HEARTBEAT_MS
+}
+
+/// The positions of the servers that may be read from: the right role, fresh enough, carrying the
+/// first tag set any of them does, and not much slower than the quickest.
+priv fn eligible(servers: Vec<Server>, preference: ReadPreference, primary_too: bool, window_ns: u64) -> Vec<u64> {
+    let fresh: Vec<u64> = []
+    for i in 0..servers.len() {
+        let server = servers[i]
+        if server.role == Role.Primary {
+            if primary_too { fresh.push(i) }
+        } else if server.role == Role.Secondary {
+            let limit = preference.max_staleness_seconds
+            if limit == 0u64 || staleness_ms(server, servers) <= limit.to_i64() * 1_000i64 { fresh.push(i) }
+        }
+    }
+    let tagged: Vec<u64> = []
+    if preference.tag_sets.len() == 0u64 {
+        for i in fresh { tagged.push(i) }
+    } else {
+        for wanted in preference.tag_sets {
+            for i in fresh { if carries(servers[i].tags, wanted) { tagged.push(i) } }
+            if tagged.len() > 0u64 { break }
+        }
+    }
+    let quickest: u64 = std.u64.MAX
+    for i in tagged { if servers[i].rtt_ns < quickest { quickest = servers[i].rtt_ns } }
+    let near: Vec<u64> = []
+    for i in tagged { if servers[i].rtt_ns <= std.u64.saturating_add(quickest, window_ns) { near.push(i) } }
+    near
+}
+
+/// Picks where to read, `draw` deciding between members equally good.
+fn choose(servers: Vec<Server>, preference: ReadPreference, window_ns: u64, draw: u64) -> Choice {
+    let has_primary: bool = false
+    for server in servers { if server.role == Role.Primary { has_primary = true } }
+    if preference.mode == ReadMode.Primary || (preference.mode == ReadMode.PrimaryPreferred && has_primary) {
+        return Choice.Primary
+    }
+    let found = eligible(servers, preference, preference.mode == ReadMode.Nearest, window_ns)
+    if found.len() == 0u64 {
+        return if preference.mode == ReadMode.SecondaryPreferred { Choice.Primary } else { Choice.Nothing }
+    }
+    let at = found[draw % found.len()]
+    if servers[at].role == Role.Primary { Choice.Primary } else { Choice.Member { at } }
+}

@@ -53,7 +53,7 @@ fn worth_retrying(kind: Kind, error: Error, labels: Vec<str>, concern_code: i64,
 }
 
 /// Runs `work`, at most twice, and keeps the connection and session of the attempt that worked.
-fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, work: (mut Connection) -> Result<T, Error>) -> Held<T>
+fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, to: Option<ReadPreference>, work: (mut Connection) -> Result<T, Error>) -> Held<T>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
@@ -61,7 +61,7 @@ fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, work: (mut Connection) ->
     let txn: u64 = 0u64
     let first: Option<Error> = .None
     while true {
-        let selected: Result<Lease, ClientError> = try c.lend(c.selection_ns)
+        let selected: Result<Lease, ClientError> = try c.lend_for(to, c.selection_ns)
         let lease: Lease = match move selected {
             .Ok(l) => l,
             .Err(e) => {
@@ -71,14 +71,14 @@ fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, work: (mut Connection) ->
                 fail e.clone()
             }
         }
-        let Lease { connection, generation } = move lease
+        let Lease { connection, generation, slot } = move lease
         let timeout_minutes = connection.server.session_timeout_minutes
         if !session.live && timeout_minutes > 0u64 {
             let taken: Result<Session, Error> = try take_session(c.sessions, timeout_minutes)
             match move taken {
                 .Ok(s) => { session = move s }
                 .Err(e) => {
-                    c.check_in(Lease { connection, generation })
+                    c.check_in(Lease { connection, generation, slot })
                     fail ClientError.Failed { error: e.clone() }
                 }
             }
@@ -91,7 +91,7 @@ fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, work: (mut Connection) ->
         // A write already sent goes again only where the server can tell it is the same one.
         if kind == Kind.Write && !retryable {
             if first is .Some(before) {
-                c.check_in(Lease { connection, generation })
+                c.check_in(Lease { connection, generation, slot })
                 put_session(c.sessions, move session)
                 fail ClientError.Failed { error: before.clone() }
             }
@@ -107,7 +107,7 @@ fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, work: (mut Connection) ->
         let done: Result<T, Error> = work(mut connection)
         c.learn_cluster_time(connection.cluster_time)
         match move done {
-            .Ok(value) => return Held { value, lease: Lease { connection, generation }, session },
+            .Ok(value) => return Held { value, lease: Lease { connection, generation, slot }, session },
             .Err(error) => {
                 let failure: Error = error.clone()
                 let again = first is .None && retryable
@@ -117,10 +117,10 @@ fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, work: (mut Connection) ->
                     session.dirty = true
                     // The other connections to that server are most likely dead too. A slow
                     // command says nothing about them.
-                    if cause != NetError.TimedOut { c.forget_connections() }
+                    if cause != NetError.TimedOut { c.forget_slot(slot) }
                 }
                 connection.stamp = Option.None
-                c.check_in(Lease { connection, generation })
+                c.check_in(Lease { connection, generation, slot })
                 if !again {
                     put_session(c.sessions, move session)
                     let reported: Error = if first is .Some(before) && untouched { before.clone() } else { explained(failure) }
@@ -136,14 +136,22 @@ fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, work: (mut Connection) ->
 /// Gives back what a `Held` kept, and returns its value.
 fn Client.settle<T: ?Discard>(c: Client, move held: Held<T>) -> T needs { std.sys.Net, std.sys.Clock } {
     let Held { value, lease, session } = move held
-    let Lease { connection, generation } = move lease
+    let Lease { connection, generation, slot } = move lease
     connection.stamp = Option.None
-    c.check_in(Lease { connection, generation })
+    c.check_in(Lease { connection, generation, slot })
     put_session(c.sessions, move session)
     value
 }
 
 fn Client.run<T>(c: Client, kind: Kind, work: (mut Connection) -> Result<T, Error>) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run_on(kind, Option.None, work)?
+}
+
+/// [[Client.run]] for a read that may go to another member.
+fn Client.run_on<T>(c: Client, kind: Kind, to: Option<ReadPreference>, work: (mut Connection) -> Result<T, Error>) -> T
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
@@ -160,6 +168,6 @@ fn Client.run<T>(c: Client, kind: Kind, work: (mut Connection) -> Result<T, Erro
         }
         .None => {}
     }
-    let held: Held<T> = c.run_held(kind, work)?
+    let held: Held<T> = c.run_held(kind, to, work)?
     c.settle(move held)
 }
