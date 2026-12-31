@@ -1,0 +1,152 @@
+/// Running one operation of a `Client`: with a session, and once more on another connection if the
+/// first failed for a reason that a new primary or a new socket would fix.
+namespace mongo
+
+/// What an operation may do when it fails.
+@derive(Copy, Eq)
+enum Kind {
+    Read,
+    /// A write the server can recognize if it arrives twice.
+    Write,
+    /// A command that is never repeated.
+    Once,
+}
+
+/// The result of an operation that still holds its connection and session, for a cursor.
+linear struct Held<T> {
+    value: T,
+    lease: Lease,
+    session: Session,
+}
+
+priv fn has_label(labels: Vec<str>, wanted: str) -> bool {
+    for label in labels { if label == wanted { return true } }
+    false
+}
+
+priv fn retryable_read_code(code: i32) -> bool {
+    lost_primary(code.to_i64()) || code == 6i32 || code == 7i32 || code == 89i32 || code == 134i32
+        || code == 262i32 || code == 9001i32
+}
+
+/// A storage engine without retryable writes answers in words that do not say what to do.
+priv fn explained(error: Error) -> Error {
+    if error is .Command { code, message, .. } && code == 20i32 && message.starts_with("Transaction numbers") {
+        return Error.Unexpected { reason: "this deployment does not support retryable writes: add retryWrites=false to the connection string" }
+    }
+    error.clone()
+}
+
+/// Whether sending the operation again could succeed where this failure did not. From MongoDB 4.4
+/// the server labels the writes worth repeating; before, the code says.
+fn worth_retrying(kind: Kind, error: Error, labels: Vec<str>, concern_code: i64, wire_version: i32) -> bool {
+    if error is .Net { .. } { return true }
+    match kind {
+        .Read => error is .Command { code, .. } && retryable_read_code(code),
+        .Write => {
+            if wire_version >= 9i32 { return has_label(labels, "RetryableWriteError") }
+            let code: i64 = if error is .Command { code, .. } { code.to_i64() } else { concern_code }
+            retryable_read_code(code.to_i32()) && code != 134i64
+        }
+        .Once => false,
+    }
+}
+
+/// Runs `work`, at most twice, and keeps the connection and session of the attempt that worked.
+fn Client.run_held<T: ?Discard>(c: Client, kind: Kind, work: (mut Connection) -> Result<T, Error>) -> Held<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let session = Session.none()
+    let txn: u64 = 0u64
+    let first: Option<Error> = .None
+    while true {
+        let selected: Result<Lease, ClientError> = try c.lend(c.selection_ns)
+        let lease: Lease = match move selected {
+            .Ok(l) => l,
+            .Err(e) => {
+                put_session(c.sessions, move session)
+                // The first failure says more than not finding a server for the second attempt.
+                if first is .Some(before) { fail ClientError.Failed { error: before.clone() } }
+                fail e.clone()
+            }
+        }
+        let Lease { connection, generation } = move lease
+        let timeout_minutes = connection.server.session_timeout_minutes
+        if !session.live && timeout_minutes > 0u64 {
+            let taken: Result<Session, Error> = try take_session(c.sessions, timeout_minutes)
+            match move taken {
+                .Ok(s) => { session = move s }
+                .Err(e) => {
+                    c.check_in(Lease { connection, generation })
+                    fail ClientError.Failed { error: e.clone() }
+                }
+            }
+        }
+        let retryable: bool = match kind {
+            .Read => c.retry_reads,
+            .Write => c.retry_writes && session.live && connection.server.retryable_writes,
+            .Once => false,
+        }
+        // A write already sent goes again only where the server can tell it is the same one.
+        if kind == Kind.Write && !retryable {
+            if first is .Some(before) {
+                c.check_in(Lease { connection, generation })
+                put_session(c.sessions, move session)
+                fail ClientError.Failed { error: before.clone() }
+            }
+        }
+        if kind == Kind.Write && retryable && txn == 0u64 {
+            session.txn = session.txn + 1u64
+            txn = session.txn
+        }
+        if session.live {
+            connection.stamp = Option.Some(Stamp { lsid: session.lsid.clone(), txn: if retryable { txn } else { 0u64 } })
+            connection.cluster_time = c.latest_cluster_time()
+        }
+        let done: Result<T, Error> = work(mut connection)
+        c.learn_cluster_time(connection.cluster_time)
+        match move done {
+            .Ok(value) => return Held { value, lease: Lease { connection, generation }, session },
+            .Err(error) => {
+                let failure: Error = error.clone()
+                let again = first is .None && retryable
+                    && worth_retrying(kind, failure, connection.labels, connection.concern_code, connection.server.max_wire_version)
+                let untouched = has_label(connection.labels, "NoWritesPerformed")
+                if failure is .Net { error: cause } {
+                    session.dirty = true
+                    // The other connections to that server are most likely dead too. A slow
+                    // command says nothing about them.
+                    if cause != NetError.TimedOut { c.forget_connections() }
+                }
+                connection.stamp = Option.None
+                c.check_in(Lease { connection, generation })
+                if !again {
+                    put_session(c.sessions, move session)
+                    let reported: Error = if first is .Some(before) && untouched { before.clone() } else { explained(failure) }
+                    fail ClientError.Failed { error: reported }
+                }
+                first = Option.Some(failure)
+            }
+        }
+    }
+    fail ClientError.Closed
+}
+
+/// Gives back what a `Held` kept, and returns its value.
+fn Client.settle<T: ?Discard>(c: Client, move held: Held<T>) -> T needs { std.sys.Net, std.sys.Clock } {
+    let Held { value, lease, session } = move held
+    let Lease { connection, generation } = move lease
+    connection.stamp = Option.None
+    c.check_in(Lease { connection, generation })
+    put_session(c.sessions, move session)
+    value
+}
+
+fn Client.run<T>(c: Client, kind: Kind, work: (mut Connection) -> Result<T, Error>) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let held: Held<T> = c.run_held(kind, work)?
+    c.settle(move held)
+}

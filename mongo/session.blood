@@ -1,0 +1,60 @@
+/// Server sessions: the ids a `Client` sends so the server can recognize a repeated write.
+namespace mongo
+
+struct Session {
+    lsid: mongo.bson.Document,
+    /// The last number used for a retryable write. It only grows.
+    txn: u64,
+    /// When the server last saw the id.
+    used: u64,
+    /// A network failure left it unknown what the server holds, so it is not reused.
+    dirty: bool,
+    /// `false` for the placeholder used with servers that have no sessions.
+    live: bool,
+}
+
+fn Session.none() -> Session {
+    Session { lsid: mongo.bson.Document.new(), txn: 0u64, used: 0u64, dirty: false, live: false }
+}
+
+/// A version 4 UUID, as the protocol asks.
+priv fn session_id() -> mongo.bson.Document needs { std.sys.Random } fails { Error } {
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(16u64)
+    let bytes: Vec<u8> = match drawn {
+        .Ok(b) => b.clone(),
+        .Err(_) => fail Error.Unexpected { reason: "the system has no random bytes to give" },
+    }
+    bytes[6u64] = (bytes[6u64] & 0x0fu8) | 0x40u8
+    bytes[8u64] = (bytes[8u64] & 0x3fu8) | 0x80u8
+    mongo.bson.Document.new().with("id", mongo.bson.Value.Binary(mongo.bson.Binary { subtype: 4u8, data: bytes }))
+}
+
+/// Whether a session idle since `used` has at least a minute before the server forgets it.
+fn still_usable(used: u64, now: u64, timeout_minutes: u64) -> bool {
+    if timeout_minutes <= 1u64 { return false }
+    std.u64.saturating_sub(now, used) < std.u64.saturating_mul(timeout_minutes - 1u64, 60_000_000_000u64)
+}
+
+/// A pooled session that is still good, or a new one.
+fn take_session(pool: std.sync.Channel<Session>, timeout_minutes: u64) -> Session
+    needs { std.sys.Random, std.sys.Clock }
+    fails { Error }
+{
+    while true {
+        let got: Result<Session, std.sync.TryRecvError> = pool.try_recv()
+        match move got {
+            .Ok(session) => {
+                if still_usable(session.used, std.sys.Clock.now(), timeout_minutes) { return session }
+            }
+            .Err(_) => break,
+        }
+    }
+    Session { lsid: session_id()?, txn: 0u64, used: std.sys.Clock.now(), dirty: false, live: true }
+}
+
+fn put_session(pool: std.sync.Channel<Session>, move session: Session) needs { std.sys.Clock } {
+    if !session.live || session.dirty { return }
+    session.used = std.sys.Clock.now()
+    // The pool has no bound and is open while the client is borrowed.
+    let _ = pool.send(move session)
+}

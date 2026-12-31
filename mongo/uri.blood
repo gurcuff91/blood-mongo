@@ -46,6 +46,9 @@ pub struct Uri {
     pub max_pool_size: Option<u64> = .None,
     pub wait_queue_timeout_ms: Option<u64> = .None,
     pub direct_connection: bool = false,
+    pub retry_writes: Option<bool> = .None,
+    pub retry_reads: Option<bool> = .None,
+    pub server_selection_timeout_ms: Option<u64> = .None,
 }
 
 impl std.Show for Uri {
@@ -120,7 +123,7 @@ priv fn parse_port(s: str) -> u16 fails { UriError } {
 }
 
 /// `name`, `name:port` or `[ipv6]:port`.
-priv fn parse_host(s: str) -> Host fails { UriError } {
+fn parse_host(s: str) -> Host fails { UriError } {
     if s.starts_with("[") {
         let close = position(s, 93u8, false) ?? fail UriError.Host
         let name: str = s[1u64..close].clone()
@@ -168,8 +171,9 @@ priv fn apply(mut uri: Uri, key: str, value: str) fails { UriError } {
     else if k == "authmechanism" {
         if value != "SCRAM-SHA-256" { fail UriError.Unsupported { name: key.clone() } }
     }
-    // Writes are never retried, so asking for that changes nothing.
-    else if k == "retrywrites" || k == "retryreads" { let _ = parse_bool(value, key)? }
+    else if k == "retrywrites" { uri.retry_writes = .Some(parse_bool(value, key)?) }
+    else if k == "retryreads" { uri.retry_reads = .Some(parse_bool(value, key)?) }
+    else if k == "serverselectiontimeoutms" { uri.server_selection_timeout_ms = .Some(parse_count(value, key)?) }
     // The server's defaults are what `w=majority` asks for.
     else if k == "w" && value == "majority" {}
     else if k == "readpreference" && value == "primary" {}

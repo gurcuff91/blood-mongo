@@ -31,6 +31,17 @@ pub struct ServerInfo {
     pub max_message_size_bytes: u64,
     pub max_write_batch_size: u64,
     pub writable_primary: bool,
+    /// How long the server keeps an idle session, `0` if it has none.
+    pub session_timeout_minutes: u64,
+    /// Whether a write can be sent again safely: a replica set or a `mongos` with sessions.
+    pub retryable_writes: bool,
+}
+
+/// The session a `Client` sends with each command.
+struct Stamp {
+    priv lsid: mongo.bson.Document,
+    /// The number that lets the server recognize a repeated write, `0` to send none.
+    priv txn: u64,
 }
 
 /// Where and how to connect.
@@ -58,6 +69,14 @@ pub linear struct Connection {
     priv server: ServerInfo,
     priv timeout_ms: u64,
     priv broken: bool,
+    priv stamp: Option<Stamp>,
+    /// The newest cluster time seen, sent back with a session.
+    priv cluster_time: Option<mongo.bson.Document>,
+    /// The error labels and write concern code of the last reply, to decide on a retry.
+    priv labels: Vec<str>,
+    priv concern_code: i64,
+    /// The server said it is no longer the primary.
+    priv stepped_down: bool,
 }
 
 /// The number under `key`, whatever numeric type the server used.
@@ -156,7 +175,7 @@ priv fn exchange(
 priv fn hello_command(app_name: str) -> mongo.bson.Document {
     let driver = mongo.bson.Document.new()
         .with("name", mongo.bson.Value.String("blood-mongo"))
-        .with("version", mongo.bson.Value.String("0.7.0"))
+        .with("version", mongo.bson.Value.String("0.8.0"))
     let os = mongo.bson.Document.new().with("type", mongo.bson.Value.String(os_name()))
     let client = mongo.bson.Document.new()
     if app_name != "" {
@@ -186,13 +205,30 @@ priv fn server_info(reply: mongo.bson.Document) -> ServerInfo {
         max_message_size_bytes: size(reply, "maxMessageSizeBytes", 48_000_000u64),
         max_write_batch_size: size(reply, "maxWriteBatchSize", 100_000u64),
         writable_primary: (number(reply, "isWritablePrimary") ?? 0i64) == 1i64,
+        session_timeout_minutes: (number(reply, "logicalSessionTimeoutMinutes") ?? 0i64).to_u64(),
+        retryable_writes: (number(reply, "logicalSessionTimeoutMinutes") ?? 0i64) > 0i64
+            && (text(reply, "setName") != "" || text(reply, "msg") == "isdbgrid"),
     }
+}
+
+/// The `host:port` of the primary, as a server that is not it reports it.
+fn primary_hint(reply: mongo.bson.Document) -> str {
+    text(reply, "primary")
 }
 
 /// Opens a connection and performs the `hello` handshake.
 ///
 /// `OP_MSG` needs wire version 6 (MongoDB 3.6); an older server fails `Unexpected`.
 pub fn Connection.open(options: Options) -> Connection
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error }
+{
+    let (c, _) = open_with_hint(options)?
+    c
+}
+
+/// [[Connection.open]], also returning where the server says the primary is.
+fn open_with_hint(options: Options) -> (Connection, str)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { Error }
 {
@@ -232,7 +268,7 @@ pub fn Connection.open(options: Options) -> Connection
                 max_message_bytes: info.max_message_size_bytes,
                 max_document_bytes: info.max_bson_object_size + 16_384u64,
             }
-            let c = Connection { transport, next_id: 2u32, limits: negotiated, server: info, timeout_ms: options.timeout_ms, broken: false }
+            let c = Connection { transport, next_id: 2u32, limits: negotiated, server: info, timeout_ms: options.timeout_ms, broken: false, stamp: Option.None, cluster_time: Option.None, labels: [], concern_code: 0i64, stepped_down: false }
             if options.credential is .Some(credential) {
                 let signed: Result<(), Error> = try {
                     if credential.username == "" { fail Error.InvalidArgument { reason: "the username is empty" } }
@@ -244,7 +280,7 @@ pub fn Connection.open(options: Options) -> Connection
                     fail error.clone()
                 }
             }
-            c
+            (c, primary_hint(reply))
         }
         .Err(error) => {
             transport.close()
@@ -342,6 +378,32 @@ pub fn Connection.server(c: Connection) -> ServerInfo {
     c.server
 }
 
+/// The codes a server answers with once it is no longer the primary, or is shutting down.
+fn lost_primary(code: i64) -> bool {
+    code == 91i64 || code == 189i64 || code == 10107i64 || code == 11600i64 || code == 11602i64
+        || code == 13435i64 || code == 13436i64
+}
+
+priv fn note_reply(mut c: Connection, reply: mongo.bson.Document) {
+    if reply.get_view("errorLabels") is .Some(found) {
+        if found.to_owned() is .Array(items) {
+            for item in items { if item is .String(label) { c.labels.push(label.clone()) } }
+        }
+    }
+    if reply.get_view("writeConcernError") is .Some(found) {
+        if found.to_owned() is .Document(d) { c.concern_code = number(d, "code") ?? 0i64 }
+    }
+    if reply.get_view("$$clusterTime") is .Some(found) {
+        if found.to_owned() is .Document(d) { c.cluster_time = Option.Some(d.clone()) }
+    }
+    let failed = (number(reply, "ok") ?? 0i64) != 1i64
+    // The connection still works, but its server cannot take writes any more.
+    if (failed && lost_primary(number(reply, "code") ?? 0i64)) || lost_primary(c.concern_code) {
+        c.broken = true
+        c.stepped_down = true
+    }
+}
+
 /// Sends one command, with its document sequences, and returns the reply of a successful one.
 priv fn run_command(mut c: Connection, database: str, command: mongo.bson.Document, move sequences: Vec<Sequence>) -> mongo.bson.Document
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -349,13 +411,23 @@ priv fn run_command(mut c: Connection, database: str, command: mongo.bson.Docume
 {
     if c.broken { fail Error.Broken }
     let body = command.clone().with("$$db", mongo.bson.Value.String(database.clone()))
+    if c.stamp is .Some(stamp) {
+        body = body.with("lsid", mongo.bson.Value.Document(stamp.lsid.clone()))
+        if stamp.txn > 0u64 { body = body.with("txnNumber", mongo.bson.Value.Int64(stamp.txn.to_i64())) }
+        if c.cluster_time is .Some(time) { body = body.with("$$clusterTime", mongo.bson.Value.Document(time.clone())) }
+    }
+    c.labels = []
+    c.concern_code = 0i64
     let id = c.next_id
     c.next_id = if id == 0x7fff_ffffu32 { 1u32 } else { id + 1u32 }
     let request = request_bytes(Message { body, sequences }, id, c.limits)?
     let deadline = deadline_after(c.timeout_ms)
     let answered: Result<mongo.bson.Document, Error> = try exchange(mut c.transport, request.view_of(), id, c.limits, deadline)
     match answered {
-        .Ok(reply) => checked(reply.clone())?,
+        .Ok(reply) => {
+            note_reply(mut c, reply)
+            checked(reply.clone())?
+        }
         .Err(error) => {
             c.broken = true
             fail error.clone()
@@ -384,6 +456,6 @@ pub fn Connection.ping(mut c: Connection)
 
 /// Closes the connection.
 pub fn Connection.close(move c: Connection) needs { std.sys.Net } {
-    let Connection { transport, next_id, limits, server, timeout_ms, broken } = move c
+    let Connection { transport, next_id, limits, server, timeout_ms, broken, stamp, cluster_time, labels, concern_code, stepped_down } = move c
     transport.close()
 }

@@ -77,6 +77,7 @@ priv fn apply_txt(mut uri: Uri, txt: str) fails { SeedlistError } {
     let extra = options.app_name != "" || options.tls is .Some(_) || options.tls_ca_file != ""
         || options.connect_timeout_ms is .Some(_) || options.socket_timeout_ms is .Some(_)
         || options.max_pool_size is .Some(_) || options.wait_queue_timeout_ms is .Some(_) || options.direct_connection
+        || options.retry_writes is .Some(_) || options.retry_reads is .Some(_) || options.server_selection_timeout_ms is .Some(_)
     if extra || !allowed { fail SeedlistError.BadTxt }
     // What the connection string says wins over the record.
     if uri.auth_source == "" { uri.auth_source = options.auth_source.clone() }
@@ -104,6 +105,9 @@ pub fn Uri.resolve(uri: Uri) -> Uri
         max_pool_size: uri.max_pool_size,
         wait_queue_timeout_ms: uri.wait_queue_timeout_ms,
         direct_connection: uri.direct_connection,
+        retry_writes: uri.retry_writes,
+        retry_reads: uri.retry_reads,
+        server_selection_timeout_ms: uri.server_selection_timeout_ms,
     }
     if !uri.srv { return out }
     let seed: str = uri.hosts[0].name.clone()

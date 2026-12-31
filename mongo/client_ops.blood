@@ -1,0 +1,248 @@
+/// The CRUD operations on a `Client`. Each takes a connection for itself, carries a session and,
+/// where it is safe, is tried once more if the first attempt fails: see [[Client]].
+///
+/// Their arguments and options are those of the same operation on `Connection`. A failure of the
+/// operation is `ClientError.Failed`.
+namespace mongo
+
+pub fn Client.find_one(c: Client, coll: Collection, filter: mongo.bson.Document, options: FindOneOptions = FindOneOptions {}) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Read, { mut x => try x.find_one(coll, filter, options) })?
+}
+
+pub fn Client.count_documents(c: Client, coll: Collection, filter: mongo.bson.Document, options: CountOptions = CountOptions {}) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Read, { mut x => try x.count_documents(coll, filter, options) })?
+}
+
+pub fn Client.estimated_document_count(c: Client, coll: Collection, options: EstimatedCountOptions = EstimatedCountOptions {}) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Read, { mut x => try x.estimated_document_count(coll, options) })?
+}
+
+pub fn Client.distinct(c: Client, coll: Collection, field: str, filter: mongo.bson.Document, options: DistinctOptions = DistinctOptions {}) -> Vec<mongo.bson.Value>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Read, { mut x => try x.distinct(coll, field, filter, options) })?
+}
+
+pub fn Client.update_one<U: Update>(c: Client, coll: Collection, filter: mongo.bson.Document, change: U, options: UpdateOneOptions = UpdateOneOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Write, { mut x => try x.update_one(coll, filter, change, options) })?
+}
+
+/// Never retried: the server cannot recognize a repeated write to several documents.
+pub fn Client.update_many<U: Update>(c: Client, coll: Collection, filter: mongo.bson.Document, change: U, options: UpdateManyOptions = UpdateManyOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Once, { mut x => try x.update_many(coll, filter, change, options) })?
+}
+
+pub fn Client.replace_one(c: Client, coll: Collection, filter: mongo.bson.Document, replacement: mongo.bson.Document, options: ReplaceOneOptions = ReplaceOneOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Write, { mut x => try x.replace_one(coll, filter, replacement, options) })?
+}
+
+pub fn Client.delete_one(c: Client, coll: Collection, filter: mongo.bson.Document, options: DeleteOneOptions = DeleteOneOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Write, { mut x => try x.delete_one(coll, filter, options) })?
+}
+
+/// Never retried.
+pub fn Client.delete_many(c: Client, coll: Collection, filter: mongo.bson.Document, options: DeleteManyOptions = DeleteManyOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Once, { mut x => try x.delete_many(coll, filter, options) })?
+}
+
+pub fn Client.find_one_and_update<U: Update>(c: Client, coll: Collection, filter: mongo.bson.Document, change: U, options: FindOneAndUpdateOptions = FindOneAndUpdateOptions {}) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Write, { mut x => try x.find_one_and_update(coll, filter, change, options) })?
+}
+
+pub fn Client.find_one_and_replace(c: Client, coll: Collection, filter: mongo.bson.Document, replacement: mongo.bson.Document, options: FindOneAndReplaceOptions = FindOneAndReplaceOptions {}) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Write, { mut x => try x.find_one_and_replace(coll, filter, replacement, options) })?
+}
+
+pub fn Client.find_one_and_delete(c: Client, coll: Collection, filter: mongo.bson.Document, options: FindOneAndDeleteOptions = FindOneAndDeleteOptions {}) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.run(Kind.Write, { mut x => try x.find_one_and_delete(coll, filter, options) })?
+}
+
+// ---- Inserts ----
+
+/// What one insert command did.
+priv struct Inserted {
+    n: u64,
+    errors: Vec<WriteError>,
+}
+
+/// What a batch needs to know about the server before anything is sent.
+priv struct Plan {
+    sizes: Vec<u64>,
+    /// How many documents each command takes.
+    batches: Vec<u64>,
+}
+
+priv fn send_batch(mut x: Connection, coll: Collection, part: Vec<mongo.bson.Document>, offset: u64, options: InsertManyOptions) -> Inserted
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let documents: Vec<mongo.bson.Document> = []
+    for d in part { documents.push(d.clone()) }
+    let command = with_context(write_command("insert", coll, options.ordered), Option.None, options.comment)
+    let reply = run_command(mut x, coll.database, command, [Sequence { identifier: "documents", documents }])?
+    let errors = write_errors(reply, offset)
+    check_write_concern(reply)?
+    Inserted { n: (number(reply, "n") ?? 0i64).to_u64(), errors }
+}
+
+priv fn plan_batches(x: Connection, documents: Vec<mongo.bson.Document>) -> Plan fails { Error } {
+    let sizes = document_sizes(x, documents)?
+    let batches: Vec<u64> = []
+    let start: u64 = 0u64
+    while start < documents.len() {
+        let count = batch_length(x, sizes, start)
+        batches.push(count)
+        start = start + count
+    }
+    Plan { sizes, batches }
+}
+
+/// Each command of a long insert is retried on its own.
+pub fn Client.insert_many(c: Client, coll: Collection, move documents: Vec<mongo.bson.Document>, options: InsertManyOptions = InsertManyOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    if documents.len() == 0u64 {
+        fail ClientError.Failed { error: Error.InvalidArgument { reason: "there are no documents to insert" } }
+    }
+    let ids: Vec<mongo.bson.Value> = []
+    for d in mut documents { ids.push(ensure_id(mut d)) }
+    // Sizes are checked against the server's limits before the first command.
+    let plan: Plan = c.run(Kind.Read, { mut x => try plan_batches(x, documents) })?
+    let inserted: u64 = 0u64
+    let errors: Vec<WriteError> = []
+    let start: u64 = 0u64
+    for count in plan.batches {
+        let part: Vec<mongo.bson.Document> = []
+        for i in start..(start + count) { part.push(documents[i].clone()) }
+        let done: Inserted = c.run(Kind.Write, { mut x => try send_batch(mut x, coll, part, start, options) })?
+        inserted = inserted + done.n
+        for e in done.errors { errors.push(e.clone()) }
+        if options.ordered && errors.len() > 0u64 { break }
+        start = start + count
+    }
+    let result = WriteResult { inserted, inserted_ids: ids }
+    if errors.len() > 0u64 { fail ClientError.Failed { error: Error.Write { errors, result } } }
+    result
+}
+
+pub fn Client.insert_one(c: Client, coll: Collection, move document: mongo.bson.Document, options: InsertOneOptions = InsertOneOptions {}) -> mongo.bson.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    let documents: Vec<mongo.bson.Document> = []
+    documents.push(document)
+    let result = c.insert_many(coll, move documents, InsertManyOptions { comment: options.comment.clone() })?
+    result.inserted_ids[0].clone()
+}
+
+// ---- Cursors ----
+
+/// The results of `Client.find` or `Client.aggregate`. It keeps a connection of the pool until it
+/// is closed, and must be closed with the client that made it.
+pub linear struct ClientCursor {
+    priv held: Held<Cursor>,
+}
+
+/// The next document, or `None` at the end. Fetching more is never retried: the server may have
+/// moved past a batch that was lost.
+pub fn ClientCursor.next(mut cur: ClientCursor, c: Client) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ClientError }
+{
+    let got: Result<Option<mongo.bson.Document>, Error> = try cur.held.value.next(mut cur.held.lease.connection)
+    match got {
+        .Ok(d) => d.clone(),
+        .Err(e) => {
+            if e is .Net { .. } { cur.held.session.dirty = true }
+            fail ClientError.Failed { error: e.clone() }
+        }
+    }
+}
+
+/// Every remaining document.
+pub fn ClientCursor.all(mut cur: ClientCursor, c: Client) -> Vec<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ClientError }
+{
+    let out: Vec<mongo.bson.Document> = []
+    while true {
+        let next: Option<mongo.bson.Document> = cur.next(c)?
+        if next is .Some(d) { out.push(d.clone()) } else { break }
+    }
+    out
+}
+
+/// Releases the server's cursor and returns the connection to the pool.
+pub fn ClientCursor.close(move cur: ClientCursor, c: Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let ClientCursor { held } = move cur
+    let Held { value, lease, session } = move held
+    value.close(mut lease.connection)
+    let Lease { connection, generation } = move lease
+    c.learn_cluster_time(connection.cluster_time)
+    connection.stamp = Option.None
+    c.check_in(Lease { connection, generation })
+    put_session(c.sessions, move session)
+}
+
+pub fn Client.find(c: Client, coll: Collection, filter: mongo.bson.Document, options: FindOptions = FindOptions {}) -> ClientCursor
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let held: Held<Cursor> = c.run_held(Kind.Read, { mut x => try x.find(coll, filter, options) })?
+    ClientCursor { held }
+}
+
+/// Whether the pipeline writes its results instead of returning them.
+priv fn writes(pipeline: Vec<mongo.bson.Document>) -> bool {
+    for stage in pipeline {
+        if stage.get_view("$$out") is .Some(_) || stage.get_view("$$merge") is .Some(_) { return true }
+    }
+    false
+}
+
+/// A pipeline ending in `$$out` or `$$merge` writes, and is not retried.
+pub fn Client.aggregate(c: Client, coll: Collection, pipeline: Vec<mongo.bson.Document>, options: AggregateOptions = AggregateOptions {}) -> ClientCursor
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let kind: Kind = if writes(pipeline) { Kind.Once } else { Kind.Read }
+    let held: Held<Cursor> = c.run_held(kind, { mut x => try x.aggregate(coll, pipeline, options) })?
+    ClientCursor { held }
+}

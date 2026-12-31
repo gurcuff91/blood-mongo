@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-30
+
+Sessions and retries.
+
+### Added
+- `mongo`: every CRUD operation on `Client`, with `ClientCursor` for `find` and `aggregate`.
+- `mongo`: implicit server sessions, ended when the client closes, and `$clusterTime` gossip.
+- `mongo`: writes of one document and reads made through `Client` are tried once more after a network
+  failure or a change of primary. The server applies a repeated write once.
+- `retryWrites`, `retryReads` and `serverSelectionTimeoutMS`, and the matching `ClientOptions`.
+- `ServerInfo.session_timeout_minutes` and `ServerInfo.retryable_writes`.
+- `ClientError.Failed`.
+
+### Changed
+- `ClientError` has a new variant, so an exhaustive `match` on it needs a case for `Failed`.
+- `Client.close` also needs `std.sys.Poll` and `std.sys.Clock`.
+- A connection whose server says it is no longer the primary is closed instead of being reused,
+  together with the client's other idle connections.
+
 ## [0.7.0] - 2026-12-30
 
 Options on every operation.

@@ -23,20 +23,21 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] CRUD still missing: bypass of validation, a write
       concern and read preference per call, `bulkWrite`, database-level `aggregate`, `explain`.
       `command` covers them meanwhile.
-- [ ] Logical sessions (`lsid`): needed for transactions and retryable writes.
+- [ ] Explicit sessions, transactions and causal consistency.
 - [ ] A typed cursor, so each document decodes into a struct as it is read.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
 - [ ] Client: a waiting task keeps a carrier thread (about 254 in flight on a 12-core Mac).
-- [ ] Client: monitor the cluster (SDAM) instead of looking for the
-      primary only when connecting, read preferences, retryable reads and writes, `maxPoolSize=0`.
+- [ ] Client: monitor the cluster (SDAM) instead of looking for the primary only when connecting,
+      read preferences, `maxPoolSize=0`.
 - [ ] DNS: TCP fallback for truncated answers, Windows (no `resolv.conf`), and Punycode names.
 - [ ] A `Mongo.Stub` layer so users can test without a server.
 - [ ] TLS follow-ups: client certificates (X.509), TLS 1.2 if a server needs it (`tls` has only
       1.3), and a test against MongoDB Atlas.
 - [ ] Wire compression (snappy, zstd) and OP_COMPRESSED.
 - [ ] Transactions, change streams, GridFS, aggregation helpers, index management.
-- [ ] Retryable reads and writes, server selection, replica sets and sharded clusters.
+- [ ] Server selection and sharded clusters. Retries were only tested against a replica set.
+- [ ] A replica set in CI, to run the failover checks automatically.
 
 ## Project
 

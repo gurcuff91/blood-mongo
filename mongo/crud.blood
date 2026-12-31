@@ -105,7 +105,7 @@ pub fn Connection.count_documents(mut c: Connection, coll: Collection, filter: m
 // ---- Writes ----
 
 /// Gives the document an `_id` in first position if it has none, and returns that id.
-priv fn ensure_id(mut d: mongo.bson.Document) -> mongo.bson.Value needs { mongo.bson.ObjectIds } {
+fn ensure_id(mut d: mongo.bson.Document) -> mongo.bson.Value needs { mongo.bson.ObjectIds } {
     if d.get_view("_id") is .Some(found) { return found.to_owned() }
     let id = mongo.bson.Value.ObjectId(mongo.bson.ObjectIds.next())
     let fields: Vec<(str, mongo.bson.Value)> = [("_id", id.clone())]
@@ -116,7 +116,7 @@ priv fn ensure_id(mut d: mongo.bson.Document) -> mongo.bson.Value needs { mongo.
 
 /// The encoded size of every document. All are checked before the first message is sent, so one
 /// that is too large cannot leave an insert half done.
-priv fn document_sizes(c: Connection, documents: Vec<mongo.bson.Document>) -> Vec<u64> fails { Error } {
+fn document_sizes(c: Connection, documents: Vec<mongo.bson.Document>) -> Vec<u64> fails { Error } {
     let sizes: Vec<u64> = []
     for d in documents {
         let encoded = try d.encode(mongo.bson.Limits { max_bytes: c.limits.max_document_bytes })
@@ -129,7 +129,7 @@ priv fn document_sizes(c: Connection, documents: Vec<mongo.bson.Document>) -> Ve
 }
 
 /// How many documents, from `start`, fit in one message.
-priv fn batch_length(c: Connection, sizes: Vec<u64>, start: u64) -> u64 {
+fn batch_length(c: Connection, sizes: Vec<u64>, start: u64) -> u64 {
     let room = c.limits.max_message_bytes - COMMAND_OVERHEAD
     let used: u64 = 0u64
     let count: u64 = 0u64

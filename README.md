@@ -5,7 +5,7 @@ MongoDB for the [Blood](https://github.com/anomalyco/blood) programming language
 | Package | What it is | Status |
 |---|---|---|
 | `mongo.bson` (`bson/`) | BSON codec, typed mapping, Extended JSON, ObjectId, UUID, Decimal128 | usable |
-| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation, `SCRAM-SHA-256`, TLS 1.3 (unaudited), `mongodb+srv://` and pooling |
+| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation, `SCRAM-SHA-256`, TLS 1.3 (unaudited), `mongodb+srv://`, pooling and retries |
 
 Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed with Blood 0.0.25.
 
@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.7.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.8.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.7.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.8.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
@@ -117,11 +117,12 @@ let found: Result<u64, mongo.Error> = client.with({ mut c => try c.count_documen
 ```
 
 `+srv` turns TLS on. Supported options: `authSource`, `appName`, `replicaSet`, `tls`/`ssl`,
-`tlsCAFile`, `connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize`, `waitQueueTimeoutMS` and `directConnection`. An option
+`tlsCAFile`, `connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize`, `waitQueueTimeoutMS`, `serverSelectionTimeoutMS`,
+`retryWrites`, `retryReads` and `directConnection`. An option
 this driver does not implement is **refused**, not ignored.
 
 The client looks for the primary when it opens a connection, and replaces a broken one. It does not
-monitor the cluster, retry operations or read from secondaries by itself.
+monitor the cluster or read from secondaries by itself.
 
 ### Sharing a client between tasks
 
@@ -149,6 +150,36 @@ Blood runs each waiting task on its own thread, a few hundred at most (about 254
 Tasks forked beyond that do not start until a thread is free, and `waitQueueTimeoutMS` only counts
 from the moment a task asks for a connection. To handle many requests, bound them with
 `scope(max_concurrency = N)`.
+
+### Sessions and retries
+
+The operations are also on `Client`. Called there, each takes a connection by itself, carries a
+server session and, if it fails for a passing reason such as a change of primary, is tried once more:
+
+```blood
+let orders = mongo.Collection.of("shop", "orders")
+let id = client.insert_one(orders, mongo.bson.Document.from_json("{\"total\":3}")?)?
+let found = client.find_one(orders, mongo.bson.Document.new().with("_id", id))?
+
+let cursor = client.find(orders, mongo.bson.Document.new())?
+defer cursor.close(client)
+let all = cursor.all(client)?
+```
+
+A failure of the operation is `ClientError.Failed { error }`.
+
+| | Tried again |
+|---|---|
+| `insert_one`, `insert_many`, `update_one`, `replace_one`, `delete_one`, `find_one_and_*` | once, and the server applies it only once |
+| `find`, `find_one`, `count_documents`, `estimated_document_count`, `distinct`, `aggregate` | once |
+| `update_many`, `delete_many`, `aggregate` with `$$out` or `$$merge`, fetching more from a cursor | never |
+
+During an election there is no primary for a few seconds: the client looks for one for up to
+`serverSelectionTimeoutMS` (30000 by default). `retryWrites=false` and `retryReads=false` turn
+retries off. Writes are only retried against a replica set or a sharded cluster.
+
+A cursor keeps a connection of the pool until it is closed. Operations run through `with` or on a
+`Connection` carry no session and are never retried.
 
 ### TLS
 

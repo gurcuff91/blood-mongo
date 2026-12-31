@@ -1,0 +1,470 @@
+/// Sessions and retries of the `Client`, against a scripted server that can drop connections.
+namespace mongo
+
+/// One `host:port` serving `sessions` connections one after another. A reply of `""` drops the
+/// connection without answering. Each request is written down with its session id replaced by a
+/// letter, `A` for the first one seen.
+priv fn script_server(listener: std.os.Fd, sessions: Vec<Vec<str>>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let seen: Vec<str> = []
+    let ids: Vec<str> = []
+    let connection: u64 = 1u64
+    for replies in sessions {
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+        match move accepted {
+            .Some(fd) => {
+                let ready = try std.sys.Net.set_nonblocking(fd, true)
+                let t = Transport.plain(move fd)
+                defer t.close()
+                if ready is .Ok(_) {
+                    for reply in replies {
+                        let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(2_000u64))
+                        let raw: Vec<u8> = got ?? break
+                        let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+                        let request = decoded ?? break
+                        let body = request.message.body
+                        if body.get_view("hello") is .None {
+                            seen.push("$connection ${described(body, mut ids)}")
+                        }
+                        if reply == "" { break }
+                        let m = Message { body: parse(reply) }
+                        let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+                        let _ = try t.send(out.view_of(), deadline_after(2_000u64))
+                    }
+                }
+            }
+            .None => {}
+        }
+        connection = connection + 1u64
+    }
+    seen
+}
+
+priv fn letter(lsid: mongo.bson.Value, mut ids: Vec<str>) -> str {
+    let key: str = mongo.bson.Document.new().with("id", lsid.clone()).to_relaxed_json()
+    let letters = ["A", "B", "C", "D", "E"]
+    for i in 0..ids.len() {
+        if ids[i] == key { return letters[i].clone() }
+    }
+    ids.push(key.clone())
+    letters[ids.len() - 1u64].clone()
+}
+
+/// The command's name, its collection and the fields this file is about.
+priv fn described(body: mongo.bson.Document, mut ids: Vec<str>) -> str {
+    let out: str = body.fields[0u64].0.clone()
+    for f in body.fields {
+        if f.0 == "lsid" { out.push(" lsid=${letter(f.1, mut ids)}") }
+        if f.0 == "txnNumber" { if f.1 is .Int64(n) { out.push(" txn=$n") } }
+        if f.0 == "$$clusterTime" {
+            if f.1 is .Document(d) {
+                if d.get_view("clusterTime") is .Some(t) {
+                    if t.to_owned() is .Timestamp(n) { out.push(" time=$n") }
+                }
+            }
+        }
+        if f.0 == "endSessions" { if f.1 is .Array(items) { let n = items.len() ; out.push(" $n") } }
+    }
+    out
+}
+
+priv const RS: str = "{\"ok\":1,\"maxWireVersion\":21,\"isWritablePrimary\":true,\"setName\":\"rs0\",\"logicalSessionTimeoutMinutes\":30}";
+priv const OLD_RS: str = "{\"ok\":1,\"maxWireVersion\":8,\"isWritablePrimary\":true,\"setName\":\"rs0\",\"logicalSessionTimeoutMinutes\":30}";
+priv const STANDALONE: str = "{\"ok\":1,\"maxWireVersion\":21,\"isWritablePrimary\":true,\"logicalSessionTimeoutMinutes\":30}";
+priv const NO_SESSIONS: str = "{\"ok\":1,\"maxWireVersion\":21,\"isWritablePrimary\":true,\"setName\":\"rs0\"}";
+priv const FOLLOWER: str = "{\"ok\":1,\"maxWireVersion\":21,\"isWritablePrimary\":false,\"setName\":\"rs0\",\"logicalSessionTimeoutMinutes\":30}";
+priv const DONE_ONE: str = "{\"ok\":1,\"n\":1,\"nModified\":1}";
+priv const DOC: str = "{\"ok\":1,\"value\":{\"_id\":1}}";
+priv const EMPTY: str = "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[]}}";
+priv const LABELLED: str = "{\"ok\":0,\"code\":10107,\"codeName\":\"NotWritablePrimary\",\"errmsg\":\"gone\",\"errorLabels\":[\"RetryableWriteError\"]}";
+priv const UNLABELLED: str = "{\"ok\":0,\"code\":2,\"codeName\":\"BadValue\",\"errmsg\":\"no\"}";
+
+priv fn outcome<T>(r: Result<T, ClientError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => if e is .Failed { error } { "$error" } else { "$e" },
+    }
+}
+
+priv fn client_step(client: Client, what: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+{
+    let coll = Collection.of("db", "c")
+    let all = parse("{}")
+    let set = parse("{\"$$set\":{\"n\":1}}")
+    if what == "insert" { outcome(try client.insert_one(coll, parse("{\"_id\":1}"))) }
+    else if what == "insert two" { outcome(try client.insert_many(coll, [parse("{\"_id\":1}"), parse("{\"_id\":2}")])) }
+    else if what == "update" { outcome(try client.update_one(coll, all, set)) }
+    else if what == "update many" { outcome(try client.update_many(coll, all, set)) }
+    else if what == "replace" { outcome(try client.replace_one(coll, all, parse("{\"a\":1}"))) }
+    else if what == "delete" { outcome(try client.delete_one(coll, all)) }
+    else if what == "delete many" { outcome(try client.delete_many(coll, all)) }
+    else if what == "modify" { outcome(try client.find_one_and_update(coll, all, set)) }
+    else if what == "swap" { outcome(try client.find_one_and_replace(coll, all, parse("{\"a\":1}"))) }
+    else if what == "take" { outcome(try client.find_one_and_delete(coll, all)) }
+    else if what == "find one" { outcome(try client.find_one(coll, all)) }
+    else if what == "count" { outcome(try client.count_documents(coll, all)) }
+    else if what == "estimate" { outcome(try client.estimated_document_count(coll)) }
+    else if what == "distinct" { outcome(try client.distinct(coll, "a", all)) }
+    else if what == "with" { outcome(try client.with({ mut c => try c.ping() })) }
+    else {
+        let pipeline: Vec<mongo.bson.Document> = if what == "out" { [parse("{\"$$out\":\"x\"}")] } else { [parse("{\"$$match\":{}}")] }
+        let opened: Result<ClientCursor, ClientError> = if what == "find" {
+            try client.find(coll, all)
+        } else {
+            try client.aggregate(coll, pipeline)
+        }
+        match move opened {
+            .Ok(cur) => {
+                let read: Result<Vec<mongo.bson.Document>, ClientError> = try cur.all(client)
+                cur.close(client)
+                outcome(read)
+            }
+            .Err(e) => if e is .Failed { error } { "$error" } else { "$e" },
+        }
+    }
+}
+
+/// Connects a client of one connection, runs `steps` and closes it. Returns each outcome, then
+/// what the server saw. `$$PRIMARY` in a reply stands for the server's own address.
+priv fn play(move sessions: Vec<Vec<str>>, query: str, steps: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    for s in mut sessions {
+        for reply in mut s {
+            if reply.contains("$$PRIMARY") { reply = reply.replace("$$PRIMARY", "127.0.0.1:${port}") }
+        }
+    }
+    let report: str = ""
+    let scripted = sessions.len()
+    scope {
+        let server = fork { script_server(listener, sessions) }
+        let uri = "mongodb://127.0.0.1:${port}/?maxPoolSize=1${query}"
+        let connected: Result<Client, ClientError> = try Client.connect(uri, ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                provide { mongo.bson.ObjectIds.Sequential } {
+                    for s in steps {
+                        report.push(client_step(client, s))
+                        report.push("; ")
+                    }
+                }
+                client.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        // The server is still waiting for the connections the client had no use for.
+        for _ in 0..scripted {
+            let spare: Result<Transport, NetError> = try Transport.connect("127.0.0.1", port, deadline_after(1_000u64))
+            match move spare {
+                .Ok(t) => t.close(),
+                .Err(_) => {}
+            }
+        }
+        for line in server.join_ok() {
+            report.push("\n")
+            report.push(line)
+        }
+    }
+    report
+}
+
+test "sessions: one id is reused, and only repeatable writes are numbered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = play([[RS, EMPTY, DONE_ONE, DOC, DONE_ONE, DONE_ONE, DONE_ONE, DONE_ONE, DOC, DOC, DONE_ONE, DONE_ONE, DONE_ONE, DONE_ONE]], "",
+            ["find one", "insert", "modify", "update", "replace", "delete", "update many", "swap", "take", "delete many", "estimate"])?
+        assert got == "ok; ok; ok; ok; ok; ok; ok; ok; ok; ok; ok; \n1 find lsid=A\n1 insert lsid=A txn=1\n1 findAndModify lsid=A txn=2\n1 update lsid=A txn=3\n1 update lsid=A txn=4\n1 delete lsid=A txn=5\n1 update lsid=A\n1 findAndModify lsid=A txn=6\n1 findAndModify lsid=A txn=7\n1 delete lsid=A\n1 count lsid=A\n1 endSessions 1"
+    }
+}
+
+test "sessions: none without server support, and no numbers on a standalone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let without = play([[NO_SESSIONS, DONE_ONE]], "", ["update"])?
+        assert without == "ok; \n1 update"
+        let alone = play([[STANDALONE, DONE_ONE, DONE_ONE]], "", ["update"])?
+        assert alone == "ok; \n1 update lsid=A\n1 endSessions 1"
+    }
+}
+
+test "retry: a write is sent again, once, with the same number on a new connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for what in ["insert", "update", "replace", "delete", "modify", "swap", "take"] {
+            let answer = if what == "modify" || what == "swap" || what == "take" { DOC } else { DONE_ONE }
+            let got = play([[RS, ""], [RS, answer.clone()]], "", [what.clone()])?
+            let name = if what == "insert" { "insert" } else if what == "delete" { "delete" } else if answer == DOC { "findAndModify" } else { "update" }
+            assert got == "ok; \n1 ${name} lsid=A txn=1\n2 ${name} lsid=A txn=1"
+        }
+    }
+}
+
+test "retry: a dirty session is not used again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = play([[RS, ""], [RS, DONE_ONE, DONE_ONE, DONE_ONE]], "", ["update", "update"])?
+        assert got == "ok; ok; \n1 update lsid=A txn=1\n2 update lsid=A txn=1\n2 update lsid=B txn=1\n2 endSessions 1"
+    }
+}
+
+test "retry: a server that steps down is left for a new connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = play([[RS, LABELLED], [RS, DONE_ONE, DONE_ONE]], "", ["update"])?
+        assert got == "ok; \n1 update lsid=A txn=1\n2 update lsid=A txn=1\n2 endSessions 1"
+        // Not repeated, but the connection is still left.
+        let many = play([[RS, LABELLED], [RS, DONE_ONE, DONE_ONE]], "", ["update many", "update"])?
+        assert many.starts_with("Error.Command { code: 10107, name: NotWritablePrimary, message: gone }; ok; \n1 update lsid=A\n2 update lsid=")
+    }
+}
+
+test "retry: a write concern failure is repeated when the server says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let weak = "{\"ok\":1,\"n\":1,\"writeConcernError\":{\"code\":91,\"errmsg\":\"stopping\"},\"errorLabels\":[\"RetryableWriteError\"]}"
+        let got = play([[RS, weak], [RS, DONE_ONE]], "", ["update"])?
+        assert got == "ok; \n1 update lsid=A txn=1\n2 update lsid=A txn=1"
+    }
+}
+
+test "retry: before MongoDB 4.4 the code decides, not a label" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bare = "{\"ok\":0,\"code\":189,\"codeName\":\"PrimarySteppedDown\",\"errmsg\":\"down\"}"
+        let got = play([[OLD_RS, bare.clone()], [OLD_RS, DONE_ONE]], "", ["update"])?
+        assert got == "ok; \n1 update lsid=A txn=1\n2 update lsid=A txn=1"
+        // Since 4.4 the same answer without the label is final.
+        let modern = play([[RS, bare]], "", ["update"])?
+        assert modern == "Error.Command { code: 189, name: PrimarySteppedDown, message: down }; \n1 update lsid=A txn=1"
+    }
+}
+
+test "retry: other failures and other commands are not repeated" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let refused = play([[RS, UNLABELLED, DONE_ONE]], "", ["update"])?
+        assert refused == "Error.Command { code: 2, name: BadValue, message: no }; \n1 update lsid=A txn=1\n1 endSessions 1"
+        for what in ["update many", "delete many", "out"] {
+            let got = play([[RS, ""], [RS, DONE_ONE]], "", [what.clone()])?
+            assert got.starts_with("Error.Net")
+            assert !got.contains("\n2 ")
+        }
+        let off = play([[RS, ""], [RS, DONE_ONE]], "&retryWrites=false", ["update"])?
+        assert off.starts_with("Error.Net")
+        assert off.ends_with("\n1 update lsid=A")
+    }
+}
+
+test "retry: reads are repeated once, unless turned off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stepped = "{\"ok\":0,\"code\":11602,\"codeName\":\"InterruptedDueToReplStateChange\",\"errmsg\":\"x\"}"
+        for what in ["find one", "find", "aggregate", "count"] {
+            let got = play([[RS, ""], [RS, EMPTY]], "", [what.clone()])?
+            assert got.starts_with("ok; ")
+            assert got.contains("\n2 ")
+        }
+        assert play([[RS, stepped], [RS, "{\"ok\":1,\"values\":[]}"]], "", ["distinct"])?.starts_with("ok; ")
+        assert play([[RS, ""], [RS, DONE_ONE]], "", ["estimate"])?.starts_with("ok; ")
+        let off = play([[RS, ""], [RS, EMPTY]], "&retryReads=false", ["find one"])?
+        assert off.starts_with("Error.Net")
+        assert !off.contains("\n2 ")
+        let standalone = play([[STANDALONE, ""], [STANDALONE, EMPTY]], "", ["find one"])?
+        assert standalone.starts_with("ok; ")
+    }
+}
+
+test "retry: getMore is never repeated" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let open = "{\"ok\":1,\"cursor\":{\"id\":5,\"ns\":\"db.c\",\"firstBatch\":[]}}"
+        let got = play([[RS, open, ""], [RS, EMPTY, DONE_ONE]], "", ["find", "find one"])?
+        assert got.starts_with("Error.Net")
+        assert got.contains("\n1 find lsid=A\n1 getMore lsid=A\n2 find lsid=B")
+    }
+}
+
+test "retry: a second failure is reported, unless it says nothing was written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let second = "{\"ok\":0,\"code\":91,\"codeName\":\"ShutdownInProgress\",\"errmsg\":\"bye\",\"errorLabels\":[\"RetryableWriteError\"]}"
+        let untouched = "{\"ok\":0,\"code\":91,\"codeName\":\"ShutdownInProgress\",\"errmsg\":\"bye\",\"errorLabels\":[\"RetryableWriteError\",\"NoWritesPerformed\"]}"
+        let got = play([[RS, LABELLED], [RS, second]], "", ["update"])?
+        assert got.starts_with("Error.Command { code: 91, name: ShutdownInProgress, message: bye }; ")
+        let kept = play([[RS, LABELLED], [RS, untouched]], "", ["update"])?
+        assert kept.starts_with("Error.Command { code: 10107, name: NotWritablePrimary, message: gone }; ")
+    }
+}
+
+test "retry: waits for an election, following where a secondary says the primary is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // No primary known yet: the client asks again after a pause.
+        let waited = play([[RS, ""], [FOLLOWER], [RS, DONE_ONE]], "", ["update"])?
+        assert waited == "ok; \n1 update lsid=A txn=1\n3 update lsid=A txn=1"
+        let hinted: str = FOLLOWER.replace("\"ok\":1", "\"ok\":1,\"primary\":\"$$PRIMARY\"")
+        let followed = play([[RS, ""], [hinted], [RS, DONE_ONE]], "&serverSelectionTimeoutMS=0", ["update"])?
+        assert followed == "ok; \n1 update lsid=A txn=1\n3 update lsid=A txn=1"
+        // Out of time, the first failure is what is reported.
+        let gave_up = play([[RS, ""], [FOLLOWER]], "&serverSelectionTimeoutMS=0", ["update"])?
+        assert gave_up.starts_with("Error.Net")
+    }
+}
+
+test "retry: each batch of an insert has its own number and its own retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small: str = RS.replace("\"ok\":1", "\"ok\":1,\"maxWriteBatchSize\":1")
+        let got = play([[small.clone(), DONE_ONE, ""], [small, DONE_ONE, DONE_ONE]], "", ["insert two"])?
+        assert got == "ok; \n1 insert lsid=A txn=1\n1 insert lsid=A txn=2\n2 insert lsid=A txn=2"
+    }
+}
+
+test "sessions: the newest cluster time is sent back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let newer = "{\"ok\":1,\"n\":1,\"$$clusterTime\":{\"clusterTime\":{\"$$timestamp\":{\"t\":0,\"i\":9}}}}"
+        let older = "{\"ok\":1,\"n\":1,\"$$clusterTime\":{\"clusterTime\":{\"$$timestamp\":{\"t\":0,\"i\":4}}}}"
+        let got = play([[RS, newer, older, DONE_ONE, DONE_ONE]], "", ["update", "update", "update"])?
+        assert got == "ok; ok; ok; \n1 update lsid=A txn=1\n1 update lsid=A txn=2 time=9\n1 update lsid=A txn=3 time=9\n1 endSessions 1"
+    }
+}
+
+test "sessions: a lent connection carries none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = play([[RS, DONE_ONE, "{\"ok\":1}", DONE_ONE]], "", ["update", "with"])?
+        assert got == "ok; ok; \n1 update lsid=A txn=1\n1 ping\n1 endSessions 1"
+    }
+}
+
+test "retry: a storage engine without retryable writes says what to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let engine = "{\"ok\":0,\"code\":20,\"codeName\":\"IllegalOperation\",\"errmsg\":\"Transaction numbers are only allowed on a replica set member or mongos\"}"
+        let got = play([[RS, engine]], "", ["update"])?
+        assert got.contains("add retryWrites=false")
+    }
+}
+
+test "sessions: one is reused while the server keeps it" {
+    assert still_usable(0u64, 0u64, 30u64)
+    assert still_usable(0u64, 29u64 * 60_000_000_000u64 - 1u64, 30u64)
+    assert !still_usable(0u64, 29u64 * 60_000_000_000u64, 30u64)
+    assert !still_usable(0u64, 0u64, 1u64)
+}
+
+/// Accepts one connection and plays `replies` on it. Returns how many commands arrived.
+priv fn play_one(listener: std.os.Fd, replies: Vec<str>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let commands: u64 = 0u64
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    match move accepted {
+        .Some(fd) => {
+            let ready = try std.sys.Net.set_nonblocking(fd, true)
+            let t = Transport.plain(move fd)
+            defer t.close()
+            if ready is .Ok(_) {
+                for reply in replies {
+                    let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(2_000u64))
+                    let raw: Vec<u8> = got ?? break
+                    let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+                    let request = decoded ?? break
+                    if request.message.body.get_view("hello") is .None { commands = commands + 1u64 }
+                    if reply == "" { break }
+                    let m = Message { body: parse(reply) }
+                    let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+                    let _ = try t.send(out.view_of(), deadline_after(2_000u64))
+                }
+            }
+        }
+        .None => {}
+    }
+    commands
+}
+
+/// Opens two connections, leaves both idle and then updates once. `dropped` is what the two answer
+/// to it; a third connection answers `DONE_ONE`. Returns the outcome and what each received.
+priv fn two_idle(dropped: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    scope {
+        // The client dials in order, so each server task takes the connection of its turn.
+        let first = fork { play_one(listener, [RS, dropped.clone(), DONE_ONE]) }
+        std.sys.Clock.sleep(std.time.millis(20))
+        let connected: Result<Client, ClientError> = try Client.connect("mongodb://127.0.0.1:${port}/?maxPoolSize=2", ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                let second = fork { play_one(listener, [RS, dropped.clone(), DONE_ONE]) }
+                std.sys.Clock.sleep(std.time.millis(20))
+                let a: Result<Lease, ClientError> = try client.check_out()
+                let b: Result<Lease, ClientError> = try client.check_out()
+                let third = fork { play_one(listener, [RS, DONE_ONE, DONE_ONE]) }
+                match move a {
+                    .Ok(l) => client.check_in(l),
+                    .Err(e) => { report.push("$e ") }
+                }
+                match move b {
+                    .Ok(l) => client.check_in(l),
+                    .Err(e) => { report.push("$e ") }
+                }
+                let done: Result<WriteResult, ClientError> = try client.update_one(Collection.of("db", "c"), parse("{}"), parse("{\"$$set\":{\"n\":1}}"))
+                report.push(outcome(done))
+                // Release a third connection that was never needed, so its task can finish.
+                let spare: Result<Transport, NetError> = try Transport.connect("127.0.0.1", port, deadline_after(1_000u64))
+                match move spare {
+                    .Ok(t) => t.close(),
+                    .Err(_) => {}
+                }
+                client.close()
+                let n1 = first.join_ok()
+                let n2 = second.join_ok()
+                let n3 = third.join_ok()
+                report.push(" $n1 $n2 $n3")
+            }
+            .Err(e) => {
+                report.push("$e")
+                let _ = first.join_ok()
+            }
+        }
+    }
+    report
+}
+
+test "retry: after a failure, the other idle connections are not trusted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The first connection gets the update and drops; the second is skipped for a new one,
+        // which gets the retry. A dirty session is not ended, a clean one is.
+        assert two_idle("")? == "ok 1 0 1"
+        assert two_idle(LABELLED)? == "ok 1 0 2"
+    }
+}
+
+test "sessions: a pooled one that the server is about to forget is replaced" {
+    provide { std.sys.Host } {
+        let pool: std.sync.Channel<Session> = std.sync.Channel.unbounded()
+        let old = Session { lsid: parse("{\"id\":\"old\"}"), txn: 7u64, used: std.sys.Clock.now(), dirty: false, live: true }
+        let _ = pool.send(move old)
+        let taken: Result<Session, Error> = try take_session(pool, 30u64)
+        match move taken {
+            .Ok(s) => {
+                assert s.txn == 7u64
+                let _ = pool.send(move s)
+            }
+            .Err(_) => { assert false }
+        }
+        // A server that keeps sessions one minute leaves no margin.
+        let fresh: Result<Session, Error> = try take_session(pool, 1u64)
+        match move fresh {
+            .Ok(s) => { assert s.txn == 0u64 }
+            .Err(_) => { assert false }
+        }
+        std.sync.Channel.release(move pool)
+    }
+}
+
+test "retry: nothing is sent again to a server that cannot recognize it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for other in [STANDALONE, NO_SESSIONS] {
+            let got = play([[RS, ""], [other.clone(), DONE_ONE]], "", ["update"])?
+            assert got.starts_with("Error.Net")
+            assert !got.contains("\n2 ")
+        }
+    }
+}

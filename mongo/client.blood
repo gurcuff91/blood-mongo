@@ -11,6 +11,8 @@ pub enum ClientError {
     Seedlist { error: SeedlistError },
     /// No host accepted the connection as a primary. `reason` is the last failure.
     NoPrimary { reason: str },
+    /// An operation of the client failed. After a retry, this is the failure that says more.
+    Failed { error: Error },
     /// No connection came free within `wait_queue_timeout_ms`.
     PoolExhausted,
     Closed,
@@ -28,6 +30,14 @@ pub struct ClientOptions {
     pub max_idle_ms: u64 = 60_000,
     /// Accept a server that is not the primary, for reading from a secondary.
     pub any_member: bool = false,
+    /// Send a write of one document once more if it fails for a passing reason. The connection
+    /// string's `retryWrites` wins.
+    pub retry_writes: bool = true,
+    /// The same for reads. `retryReads` wins.
+    pub retry_reads: bool = true,
+    /// How long an operation of the client looks for a primary, as during an election.
+    /// `serverSelectionTimeoutMS` wins.
+    pub server_selection_timeout_ms: u64 = 30_000,
 }
 
 /// Reuses connections. It holds channels, so it must be closed, and tasks may borrow it at once.
@@ -42,18 +52,28 @@ pub struct Client {
     priv wait_ns: u64,
     priv any_member: bool,
     priv database: str,
+    priv retry_writes: bool,
+    priv retry_reads: bool,
+    priv selection_ns: u64,
+    /// Raised when a server is lost, so that connections opened before are not reused.
+    priv generation: std.sync.Atomic<u64>,
+    priv sessions: std.sync.Channel<Session>,
+    /// The newest `$clusterTime` seen. Taking it out is the lock.
+    priv cluster_time: std.sync.Channel<Option<mongo.bson.Document>>,
 }
 
 /// An open connection waiting to be used.
 priv linear struct Idle {
     priv connection: Connection,
     priv since: u64,
+    priv generation: u64,
 }
 
 /// A connection lent by a client. `linear`: give it back with `Client.check_in`. Most code uses
 /// `Client.with`, which does both.
 pub linear struct Lease {
     priv connection: Connection,
+    priv generation: u64,
 }
 
 priv const MAX_POOL_SIZE: u64 = 10_000;
@@ -94,27 +114,56 @@ priv fn options_for(template: Options, host: Host) -> Options {
     }
 }
 
-/// Connects to the first host that qualifies, starting with the one that did last time.
+/// Opens a connection to `host` and says whether it may be used.
+priv fn try_host(c: Client, host: Host) -> (Option<Connection>, str, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let opened: Result<(Connection, str), Error> = try open_with_hint(options_for(c.template, host))
+    match move opened {
+        .Ok(pair) => {
+            let (connection, hint) = move pair
+            if c.any_member || connection.server().writable_primary {
+                return (Option.Some(connection), "", "")
+            }
+            connection.close()
+            (Option.None, "the server is not the primary", hint.clone())
+        }
+        .Err(e) => (Option.None, "$e", ""),
+    }
+}
+
+/// Connects to the first host that qualifies, starting with the one that did last time. If none is
+/// the primary but one of them says where it is, that address is tried too.
 priv fn dial(c: Client) -> Connection
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
     let reason: str = "there are no hosts"
+    let primary: str = ""
     let n = c.hosts.len()
     let first = c.preferred.load(std.sync.Ordering.Relaxed)
     for k in 0..n {
         let i = (first + k) % n
-        let opened: Result<Connection, Error> = try Connection.open(options_for(c.template, c.hosts[i]))
-        match move opened {
-            .Ok(connection) => {
-                if c.any_member || connection.server().writable_primary {
-                    c.preferred.store(i, std.sync.Ordering.Relaxed)
-                    return connection
-                }
-                connection.close()
-                reason = "the server is not the primary"
+        let (found, why, hint) = try_host(c, c.hosts[i])
+        match move found {
+            .Some(connection) => {
+                c.preferred.store(i, std.sync.Ordering.Relaxed)
+                return connection
             }
-            .Err(e) => { reason = "$e" }
+            .None => {}
+        }
+        reason = why.clone()
+        if hint != "" { primary = hint.clone() }
+    }
+    if primary != "" {
+        let parsed: Result<Host, UriError> = try parse_host(primary)
+        if parsed is .Ok(host) {
+            let (found, why, _) = try_host(c, host)
+            match move found {
+                .Some(connection) => return connection,
+                .None => {}
+            }
+            reason = why.clone()
         }
     }
     fail ClientError.NoPrimary { reason }
@@ -162,7 +211,14 @@ pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
         wait_ns: if wait_ms == 0u64 { std.u64.MAX } else { std.u64.saturating_mul(wait_ms, 1_000_000u64) },
         any_member: options.any_member || resolved.direct_connection,
         database: resolved.database.clone(),
+        retry_writes: resolved.retry_writes ?? options.retry_writes,
+        retry_reads: resolved.retry_reads ?? options.retry_reads,
+        selection_ns: std.u64.saturating_mul(resolved.server_selection_timeout_ms ?? options.server_selection_timeout_ms, 1_000_000u64),
+        generation: std.sync.Atomic.new(0u64),
+        sessions: std.sync.Channel.unbounded(),
+        cluster_time: std.sync.Channel.new(1u64),
     }
+    let _ = client.cluster_time.send(Option.None)
     let first: Result<Lease, ClientError> = try client.check_out()
     match move first {
         .Ok(lease) => {
@@ -189,9 +245,10 @@ priv fn take_idle(c: Client) -> Option<Connection>
         let got: Result<Idle, std.sync.TryRecvError> = c.idle.try_recv()
         match move got {
             .Ok(entry) => {
-                let Idle { connection, since } = move entry
+                let Idle { connection, since, generation } = move entry
                 let age = std.u64.saturating_sub(std.sys.Clock.now(), since)
-                if c.max_idle_ns == 0u64 || age < c.max_idle_ns { return Option.Some(connection) }
+                let current = generation == c.generation.load(std.sync.Ordering.Acquire)
+                if current && (c.max_idle_ns == 0u64 || age < c.max_idle_ns) { return Option.Some(connection) }
                 connection.close()
             }
             .Err(_) => break,
@@ -200,9 +257,44 @@ priv fn take_idle(c: Client) -> Option<Connection>
     Option.None
 }
 
-/// Lends an idle connection, or opens one if the limit allows. While all are in use it waits, and those
-/// waiting are served in the order they asked.
-pub fn Client.check_out(c: Client) -> Lease
+/// Stops reusing the connections opened until now.
+fn Client.forget_connections(c: Client) {
+    let _ = c.generation.fetch_add(1u64, std.sync.Ordering.AcqRel)
+}
+
+fn Client.latest_cluster_time(c: Client) -> Option<mongo.bson.Document> {
+    let held: Result<Option<mongo.bson.Document>, std.sync.ChannelClosed> = try c.cluster_time.recv()
+    match held {
+        .Ok(time) => {
+            let copy: Option<mongo.bson.Document> = time.clone()
+            let _ = c.cluster_time.send(time.clone())
+            copy
+        }
+        .Err(_) => Option.None,
+    }
+}
+
+/// The `clusterTime` of a `$$clusterTime`, `0` if it has none.
+priv fn ticks(time: Option<mongo.bson.Document>) -> u64 {
+    if time is .Some(d) {
+        if d.get_view("clusterTime") is .Some(found) {
+            if found.to_owned() is .Timestamp(t) { return t }
+        }
+    }
+    0u64
+}
+
+fn Client.learn_cluster_time(c: Client, seen: Option<mongo.bson.Document>) {
+    if seen is .None { return }
+    let held: Result<Option<mongo.bson.Document>, std.sync.ChannelClosed> = try c.cluster_time.recv()
+    if held is .Ok(current) {
+        let newest: Option<mongo.bson.Document> = if ticks(seen) > ticks(current) { seen.clone() } else { current.clone() }
+        let _ = c.cluster_time.send(move newest)
+    }
+}
+
+/// Takes a turn and a connection, looking for a primary for up to `selection_ns`.
+fn Client.lend(c: Client, selection_ns: u64) -> Lease
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
@@ -210,29 +302,48 @@ pub fn Client.check_out(c: Client) -> Lease
     if turn is .Err(e) {
         fail if e is .Cancelled { ClientError.Closed } else { ClientError.PoolExhausted }
     }
-    match move take_idle(c) {
-        .Some(connection) => Lease { connection },
-        .None => {
-            let opened: Result<Connection, ClientError> = try dial(c)
-            match move opened {
-                .Ok(connection) => Lease { connection },
-                .Err(e) => {
+    let until = std.u64.saturating_add(std.sys.Clock.now(), selection_ns)
+    let pause_ms: i64 = 20i64
+    while true {
+        let generation = c.generation.load(std.sync.Ordering.Acquire)
+        match move take_idle(c) {
+            .Some(connection) => return Lease { connection, generation },
+            .None => {}
+        }
+        let opened: Result<Connection, ClientError> = try dial(c)
+        match move opened {
+            .Ok(connection) => return Lease { connection, generation },
+            .Err(e) => {
+                if std.sys.Clock.now() >= until {
                     c.turns.give_back()
                     fail e.clone()
                 }
             }
         }
+        std.sys.Clock.sleep(std.time.millis(pause_ms))
+        pause_ms = if pause_ms < 250i64 { pause_ms * 2i64 } else { 500i64 }
     }
+    fail ClientError.Closed
+}
+
+/// Lends an idle connection, or opens one if the limit allows. While all are in use it waits, and
+/// those waiting are served in the order they asked.
+pub fn Client.check_out(c: Client) -> Lease
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    c.lend(0u64)?
 }
 
 /// Takes a connection back. A broken one is closed instead of being reused.
 pub fn Client.check_in(c: Client, move lease: Lease) needs { std.sys.Net, std.sys.Clock } {
-    let Lease { connection } = move lease
-    if connection.is_broken() {
+    let Lease { connection, generation } = move lease
+    if connection.stepped_down { c.forget_connections() }
+    if connection.is_broken() || generation != c.generation.load(std.sync.Ordering.Acquire) {
         connection.close()
     } else {
         // Before the turn, so whoever wakes for it finds the connection.
-        match move c.idle.send(Idle { connection, since: std.sys.Clock.now() }) {
+        match move c.idle.send(Idle { connection, since: std.sys.Clock.now(), generation }) {
             .Ok(_) => (),
             .Err(refused) => {
                 match move refused {
@@ -246,7 +357,7 @@ pub fn Client.check_in(c: Client, move lease: Lease) needs { std.sys.Net, std.sy
 }
 
 priv fn discard(move entry: Idle) needs { std.sys.Net } {
-    let Idle { connection, since } = move entry
+    let Idle { connection, since, generation } = move entry
     connection.close()
 }
 
@@ -260,16 +371,47 @@ pub fn Client.with<T>(c: Client, work: (mut Connection) -> T) -> T
     fails { ClientError }
 {
     let lease = c.check_out()?
-    let Lease { connection } = move lease
+    let Lease { connection, generation } = move lease
     let done: T = work(mut connection)
-    c.check_in(Lease { connection })
+    c.check_in(Lease { connection, generation })
     done
+}
+
+/// The most ids one `endSessions` carries.
+priv const END_BATCH: u64 = 10_000u64;
+
+/// Tells the server the sessions are over. It would forget them anyway, so failures are ignored,
+/// and nothing is dialed just for this.
+priv fn end_sessions(c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move take_idle(c) {
+        .Some(connection) => {
+            while true {
+                let ids: Vec<mongo.bson.Value> = []
+                while ids.len() < END_BATCH {
+                    let got: Result<Session, std.sync.TryRecvError> = c.sessions.try_recv()
+                    match got {
+                        .Ok(session) => ids.push(mongo.bson.Value.Document(session.lsid.clone())),
+                        .Err(_) => break,
+                    }
+                }
+                if ids.len() == 0u64 { break }
+                let command = mongo.bson.Document.new().with("endSessions", mongo.bson.Value.Array(ids))
+                let ended: Result<mongo.bson.Document, Error> = try connection.command("admin", command)
+                if ended is .Err(_) { break }
+            }
+            connection.close()
+        }
+        .None => {}
+    }
 }
 
 /// Closes every connection. Tasks that borrow the client must have finished, which a `scope`
 /// guarantees.
-pub fn Client.close(move c: Client) needs { std.sys.Net } {
-    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database } = move c
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    end_sessions(c)
+    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database, retry_writes, retry_reads, selection_ns, generation, sessions, cluster_time } = move c
+    std.sync.Channel.release(move sessions)
+    std.sync.Channel.release(move cluster_time)
     turns.close()
     std.sync.Channel.close(idle)
     std.sync.Channel.close_drain(move idle) { move entry => discard(move entry) }
