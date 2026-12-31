@@ -1,0 +1,302 @@
+/// Transactions: a function run against one connection, committed when it succeeds, aborted when
+/// it does not, and run again when the failure says it may.
+namespace mongo
+
+/// How a transaction reads and writes. A field left at its default is not sent.
+pub struct TransactionOptions {
+    /// Such as `{ "level": "snapshot" }`.
+    pub read_concern: Option<mongo.bson.Document> = .None,
+    /// Such as `{ "w": "majority" }`. It may not be `{ "w": 0 }`.
+    pub write_concern: Option<mongo.bson.Document> = .None,
+    /// The server gives up on a commit after this long. `0` does not limit it.
+    pub max_commit_time_ms: u64 = 0,
+    /// No new attempt is started after this long.
+    pub timeout_ms: u64 = 120_000,
+}
+
+/// What became of one attempt to commit.
+priv enum Commit {
+    Done,
+    /// The transaction did not happen and may be run again.
+    Again { error: Error },
+    /// It may or may not have happened. `resend` says whether asking again can tell.
+    Unknown { error: Error, resend: bool },
+    /// It did not happen, or happened with less durability than asked.
+    Refused { error: Error },
+}
+
+priv fn unacknowledged(concern: Option<mongo.bson.Document>) -> bool {
+    if concern is .Some(d) {
+        return (number(d, "w") ?? 1i64) == 0i64 && d.get_view("w") is .Some(_)
+    }
+    false
+}
+
+/// A commit sent again asks the majority, waiting at most as long as the caller said or 10 s.
+priv fn for_resend(concern: Option<mongo.bson.Document>) -> mongo.bson.Document {
+    let out = mongo.bson.Document.new().with("w", mongo.bson.Value.String("majority"))
+    let waits = false
+    if concern is .Some(given) {
+        for f in given.fields {
+            if f.0 == "w" { continue }
+            if f.0 == "wtimeout" { waits = true }
+            out = out.with(f.0, f.1.clone())
+        }
+    }
+    if !waits { out = out.with("wtimeout", mongo.bson.Value.Int64(10_000i64)) }
+    out
+}
+
+priv fn finishing(verb: str, concern: Option<mongo.bson.Document>, recovery: Option<mongo.bson.Document>) -> mongo.bson.Document {
+    let out = mongo.bson.Document.new().with(verb, mongo.bson.Value.Int32(1))
+    out = with_document(move out, "writeConcern", concern)
+    with_document(move out, "recoveryToken", recovery)
+}
+
+/// Puts a new connection in a transaction that already started, to commit or abort it.
+priv fn rejoin(mut connection: Connection, lsid: mongo.bson.Document, txn: u64) {
+    connection.stamp = Option.Some(Stamp { lsid: lsid.clone(), txn })
+    connection.tx = TxState.none()
+    connection.tx.live = true
+    connection.tx.started = true
+}
+
+/// Gives a connection back to the pool, out of its transaction.
+priv fn Client.leave(c: Client, move lease: Lease) needs { std.sys.Net, std.sys.Clock } {
+    let Lease { connection, generation } = move lease
+    c.learn_cluster_time(connection.cluster_time)
+    connection.stamp = Option.None
+    connection.tx = TxState.none()
+    c.check_in(Lease { connection, generation })
+}
+
+/// Sends one `commitTransaction` and gives the connection back.
+priv fn Client.send_commit(c: Client, move lease: Lease, recovery: Option<mongo.bson.Document>, options: TransactionOptions, resend: bool) -> Commit
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let concern: Option<mongo.bson.Document> = if resend { Option.Some(for_resend(options.write_concern)) } else { options.write_concern.clone() }
+    let command = with_time_limit(finishing("commitTransaction", concern, recovery), options.max_commit_time_ms)
+    let Lease { connection, generation } = move lease
+    let sent: Result<mongo.bson.Document, Error> = try connection.command("admin", command)
+    let outcome: Result<(), Error> = match sent {
+        .Ok(reply) => {
+            let weak: Result<(), Error> = try check_write_concern(reply)
+            weak
+        }
+        .Err(e) => Result.Err(e.clone()),
+    }
+    let verdict: Commit = match outcome {
+        .Ok(_) => Commit.Done,
+        .Err(error) => judge(error, connection.labels, connection.concern_code, connection.server.max_wire_version),
+    }
+    c.leave(Lease { connection, generation })
+    verdict
+}
+
+priv fn judge(error: Error, labels: Vec<str>, concern_code: i64, wire_version: i32) -> Commit {
+    let code: i64 = if error is .Command { code, .. } { code.to_i64() } else { concern_code }
+    let out_of_time = code == 50i64 || concern_code == 50i64
+    // These two say the concern itself can never be met, so asking again changes nothing.
+    let weak = concern_code != 0i64 && concern_code != 79i64 && concern_code != 100i64
+    // A reply that cannot be read says nothing either way.
+    let unread = error is .Wire { .. } || error is .Unexpected { .. }
+    let passing = unread || error is .Broken || worth_retrying(Kind.Write, error, labels, concern_code, wire_version)
+    if passing || out_of_time || weak { return Commit.Unknown { error: error.clone(), resend: !out_of_time } }
+    if has_label(labels, "TransientTransactionError") { return Commit.Again { error: error.clone() } }
+    Commit.Refused { error: error.clone() }
+}
+
+/// Commits, sending it again while the answer is lost. It is always sent twice before giving up,
+/// whatever `retryWrites` says, and then until the time limit.
+priv fn Client.commit(c: Client, move first: Lease, mut session: Session, recovery: Option<mongo.bson.Document>, options: TransactionOptions, until: u64) -> Commit
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let outcome: Commit = c.send_commit(move first, recovery, options, false)
+    let doubt: Option<Error> = .None
+    let sends: u64 = 1u64
+    while true {
+        match outcome {
+            .Unknown { error, resend } => {
+                doubt = Option.Some(error.clone())
+                if error is .Net { .. } { session.dirty = true }
+                if !resend || (sends >= 2u64 && std.sys.Clock.now() >= until) { break }
+                if sends >= 2u64 { std.sys.Clock.sleep(std.time.millis(20i64)) }
+                sends = sends + 1u64
+                let found: Result<Lease, ClientError> = try c.lend(c.selection_ns)
+                match move found {
+                    .Ok(lease) => {
+                        let Lease { connection, generation } = move lease
+                        rejoin(mut connection, session.lsid, session.txn)
+                        outcome = c.send_commit(Lease { connection, generation }, recovery, options, true)
+                    }
+                    // Nothing was sent: what is known stays what it was.
+                    .Err(e) => { outcome = Commit.Unknown { error: error.clone(), resend: e != ClientError.Closed } }
+                }
+            }
+            _ => break,
+        }
+    }
+    // Once an answer was lost, a later refusal does not say what the first request did.
+    if outcome is .Refused { .. } {
+        if doubt is .Some(before) { return Commit.Unknown { error: before.clone(), resend: false } }
+    }
+    outcome
+}
+
+/// Tells the server to drop the transaction, trying a second connection if the first is gone. A
+/// failure is ignored: the server drops an abandoned transaction by itself.
+priv fn Client.abort(c: Client, move lease: Lease, mut session: Session, options: TransactionOptions)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let Lease { connection, generation } = move lease
+    if !connection.tx.started {
+        c.leave(Lease { connection, generation })
+        return
+    }
+    let command = finishing("abortTransaction", options.write_concern, connection.tx.recovery)
+    let sent: Result<mongo.bson.Document, Error> = try connection.command("admin", command)
+    let lost: bool = match sent {
+        .Ok(_) => false,
+        .Err(e) => connection.broken || e is .Broken,
+    }
+    c.leave(Lease { connection, generation })
+    if !lost { return }
+    session.dirty = true
+    let found: Result<Lease, ClientError> = try c.lend(0u64)
+    match move found {
+        .Ok(second) => {
+            let Lease { connection, generation } = move second
+            rejoin(mut connection, session.lsid, session.txn)
+            // Nothing to do if this fails too.
+            let _dropped: Result<mongo.bson.Document, Error> = try connection.command("admin", command)
+            c.leave(Lease { connection, generation })
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Waits before running the function again, longer each time and by a random share, unless that
+/// would pass the time limit.
+priv fn pause_before(attempt: u64, until: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let ceiling: u64 = 5_000u64
+    for _ in 0..attempt {
+        ceiling = ceiling * 3u64 / 2u64
+        if ceiling >= 500_000u64 {
+            ceiling = 500_000u64
+            break
+        }
+    }
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(2u64)
+    let share: u64 = match drawn {
+        .Ok(b) => b[0u64].to_u64() * 256u64 + b[1u64].to_u64(),
+        .Err(_) => 65_536u64,
+    }
+    let micros = ceiling * share / 65_536u64
+    if std.u64.saturating_add(std.sys.Clock.now(), micros * 1_000u64) >= until { return false }
+    std.sys.Clock.sleep(std.time.millis((micros / 1_000u64).to_i64()))
+    true
+}
+
+/// Runs `work` until it commits or cannot be tried again. `session` is the same for every attempt.
+priv fn Client.transact<T, E>(c: Client, mut session: Session, work: (mut Connection) -> Result<T, E>, options: TransactionOptions) -> Result<T, E>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let until = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(options.timeout_ms, 1_000_000u64))
+    let attempt: u64 = 0u64
+    while true {
+        attempt = attempt + 1u64
+        let lease = c.lend(c.selection_ns)?
+        let Lease { connection, generation } = move lease
+        if !connection.server.retryable_writes {
+            c.check_in(Lease { connection, generation })
+            fail ClientError.Failed { error: Error.Unexpected { reason: "transactions need a replica set or a sharded cluster" } }
+        }
+        if !session.live {
+            let taken: Result<Session, Error> = try take_session(c.sessions, connection.server.session_timeout_minutes)
+            match move taken {
+                .Ok(s) => { session = move s }
+                .Err(e) => {
+                    c.check_in(Lease { connection, generation })
+                    fail ClientError.Failed { error: e.clone() }
+                }
+            }
+        }
+        session.txn = session.txn + 1u64
+        connection.stamp = Option.Some(Stamp { lsid: session.lsid.clone(), txn: session.txn })
+        connection.cluster_time = c.latest_cluster_time()
+        connection.tx = TxState.none()
+        connection.tx.live = true
+        connection.tx.read_concern = options.read_concern.clone()
+        let done: Result<T, E> = work(mut connection)
+        let failed: Option<Error> = connection.tx.failed.clone()
+        let transient: bool = connection.tx.transient
+        if failed is .Some(cause) {
+            if cause is .Net { error } {
+                session.dirty = true
+                if error != NetError.TimedOut { c.forget_connections() }
+            }
+        }
+        match move done {
+            .Err(own) => {
+                c.abort(Lease { connection, generation }, mut session, options)
+                if transient && pause_before(attempt, until) { continue }
+                return Result.Err(move own)
+            }
+            .Ok(value) => {
+                // The server would refuse to commit, whatever the function made of the failure.
+                if failed is .Some(cause) {
+                    c.abort(Lease { connection, generation }, mut session, options)
+                    if transient && pause_before(attempt, until) { continue }
+                    fail ClientError.Failed { error: cause.clone() }
+                }
+                if !connection.tx.started {
+                    c.leave(Lease { connection, generation })
+                    return Result.Ok(move value)
+                }
+                let recovery: Option<mongo.bson.Document> = connection.tx.recovery.clone()
+                let verdict = c.commit(Lease { connection, generation }, mut session, recovery, options, until)
+                match verdict {
+                    .Done => return Result.Ok(move value),
+                    .Again { error } => {
+                        if pause_before(attempt, until) { continue }
+                        fail ClientError.Failed { error: error.clone() }
+                    }
+                    .Unknown { error, resend } => {
+                        session.dirty = true
+                        fail ClientError.CommitUnknown { error: error.clone() }
+                    }
+                    .Refused { error } => fail ClientError.Failed { error: error.clone() },
+                }
+            }
+        }
+    }
+    fail ClientError.Closed
+}
+
+/// Runs `work` in a transaction. Every operation it does on `tx` happens at once when it returns
+/// `Ok`, and none does when it returns `Err`, which is then returned as it is.
+///
+/// `work` runs again when the failure is one that passes, such as a conflict with another
+/// transaction or a change of primary, so it should do nothing that cannot be repeated outside the
+/// database. Operations made on the client instead of on `tx` are not part of the transaction.
+///
+/// If an operation failed and `work` returns `Ok` anyway, nothing is committed and the failure is
+/// `ClientError.Failed`. `ClientError.CommitUnknown` means the changes may or may not be there.
+///
+/// It needs a replica set or a sharded cluster, and MongoDB 4.0 or later.
+pub fn Client.with_transaction<T, E>(c: Client, work: (mut Connection) -> Result<T, E>, options: TransactionOptions = TransactionOptions {}) -> Result<T, E>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    if unacknowledged(options.write_concern) {
+        fail ClientError.Failed { error: Error.InvalidArgument { reason: "transactions need an acknowledged write concern" } }
+    }
+    let session = Session.none()
+    let outcome: Result<Result<T, E>, ClientError> = try c.transact(mut session, work, options)
+    put_session(c.sessions, move session)
+    match move outcome {
+        .Ok(result) => move result,
+        .Err(e) => fail e.clone(),
+    }
+}

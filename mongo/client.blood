@@ -13,6 +13,9 @@ pub enum ClientError {
     NoPrimary { reason: str },
     /// An operation of the client failed. After a retry, this is the failure that says more.
     Failed { error: Error },
+    /// A transaction was committed and no answer says whether it took effect: it may have. Check
+    /// the data before running it again.
+    CommitUnknown { error: Error },
     /// No connection came free within `wait_queue_timeout_ms`.
     PoolExhausted,
     Closed,

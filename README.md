@@ -5,7 +5,7 @@ MongoDB for the [Blood](https://github.com/anomalyco/blood) programming language
 | Package | What it is | Status |
 |---|---|---|
 | `mongo.bson` (`bson/`) | BSON codec, typed mapping, Extended JSON, ObjectId, UUID, Decimal128 | usable |
-| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation, `SCRAM-SHA-256`, TLS 1.3 (unaudited), `mongodb+srv://`, pooling and retries |
+| `mongo` (`mongo/`) | the MongoDB driver | **early**: CRUD, aggregation, `SCRAM-SHA-256`, TLS 1.3 (unaudited), `mongodb+srv://`, pooling, retries and transactions |
 
 Blood is pre-alpha and so is this library: APIs may change before 1.0. Developed with Blood 0.0.25.
 
@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.8.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.9.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.8.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.9.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
@@ -180,6 +180,56 @@ retries off. Writes are only retried against a replica set or a sharded cluster.
 
 A cursor keeps a connection of the pool until it is closed. Operations run through `with` or on a
 `Connection` carry no session and are never retried.
+
+### Transactions
+
+`with_transaction` runs a function on a connection that is inside a transaction. If it returns
+`Ok`, everything it did is committed; if it returns `Err`, nothing is, and you get your error back.
+The error type is yours:
+
+```blood
+enum Refused {
+    NoFunds,
+    Driver { error: mongo.Error },
+}
+
+priv fn take(mut tx: mongo.Connection, accounts: mongo.Collection) -> Result<(), Refused>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let filter = mongo.bson.Document.new().with("_id", mongo.bson.Value.Int32(1))
+        .with("balance", mongo.bson.Value.Document(mongo.bson.Document.new().with("$$gte", mongo.bson.Value.Int32(50))))
+    let change = mongo.bson.Document.new()
+        .with("$$inc", mongo.bson.Value.Document(mongo.bson.Document.new().with("balance", mongo.bson.Value.Int32(-50))))
+    let taken: Result<mongo.WriteResult, mongo.Error> = try tx.update_one(accounts, filter, change)
+    match taken {
+        .Ok(r) => if r.matched == 0u64 { Result.Err(Refused.NoFunds) } else { Result.Ok(()) },
+        .Err(e) => Result.Err(Refused.Driver { error: e.clone() }),
+    }
+}
+
+priv fn pay(client: mongo.Client) -> Result<(), Refused>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { mongo.ClientError }
+{
+    let accounts = mongo.Collection.of("shop", "accounts")
+    client.with_transaction({ mut tx => take(mut tx, accounts) })?
+}
+```
+
+- **The function may run more than once**, when the failure is one that passes: a conflict with
+  another transaction, a change of primary, a lost connection. Do nothing in it that cannot be
+  repeated outside the database, such as sending a message.
+- **Use `tx` inside it.** An operation called on `client` there is not part of the transaction, and
+  the compiler cannot tell. Close cursors before returning.
+- If an operation fails, the server will not commit. Return `Err`; if you return `Ok` anyway, the
+  call fails with `ClientError.Failed` and that first error.
+- **`ClientError.CommitUnknown` means the changes may or may not be there.** The commit is sent
+  again while that can settle it. Check the data before running the transaction again.
+- No attempt starts after `timeout_ms` (120 s). `TransactionOptions` also sets `read_concern`,
+  `write_concern` and `max_commit_time_ms`.
+
+Transactions need a replica set or a sharded cluster and MongoDB 4.0 or later. Create collections
+before writing to them in a transaction. Sharded clusters are untested.
 
 ### TLS
 

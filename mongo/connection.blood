@@ -62,6 +62,24 @@ pub struct Options {
     pub replica_set: str = "",
 }
 
+/// The transaction a connection is in, if any.
+struct TxState {
+    priv live: bool,
+    /// The server has been sent a command of it, so it has to be committed or aborted.
+    priv started: bool,
+    priv read_concern: Option<mongo.bson.Document>,
+    /// The first failure, after which the server will not commit.
+    priv failed: Option<Error>,
+    /// The server or the network says the whole transaction may be run again.
+    priv transient: bool,
+    /// What a `mongos` needs to find the outcome from another one.
+    priv recovery: Option<mongo.bson.Document>,
+}
+
+fn TxState.none() -> TxState {
+    TxState { live: false, started: false, read_concern: Option.None, failed: Option.None, transient: false, recovery: Option.None }
+}
+
 pub linear struct Connection {
     priv transport: Transport,
     priv next_id: u32,
@@ -77,6 +95,7 @@ pub linear struct Connection {
     priv concern_code: i64,
     /// The server said it is no longer the primary.
     priv stepped_down: bool,
+    priv tx: TxState,
 }
 
 /// The number under `key`, whatever numeric type the server used.
@@ -175,7 +194,7 @@ priv fn exchange(
 priv fn hello_command(app_name: str) -> mongo.bson.Document {
     let driver = mongo.bson.Document.new()
         .with("name", mongo.bson.Value.String("blood-mongo"))
-        .with("version", mongo.bson.Value.String("0.8.0"))
+        .with("version", mongo.bson.Value.String("0.9.0"))
     let os = mongo.bson.Document.new().with("type", mongo.bson.Value.String(os_name()))
     let client = mongo.bson.Document.new()
     if app_name != "" {
@@ -268,7 +287,7 @@ fn open_with_hint(options: Options) -> (Connection, str)
                 max_message_bytes: info.max_message_size_bytes,
                 max_document_bytes: info.max_bson_object_size + 16_384u64,
             }
-            let c = Connection { transport, next_id: 2u32, limits: negotiated, server: info, timeout_ms: options.timeout_ms, broken: false, stamp: Option.None, cluster_time: Option.None, labels: [], concern_code: 0i64, stepped_down: false }
+            let c = Connection { transport, next_id: 2u32, limits: negotiated, server: info, timeout_ms: options.timeout_ms, broken: false, stamp: Option.None, cluster_time: Option.None, labels: [], concern_code: 0i64, stepped_down: false, tx: TxState.none() }
             if options.credential is .Some(credential) {
                 let signed: Result<(), Error> = try {
                     if credential.username == "" { fail Error.InvalidArgument { reason: "the username is empty" } }
@@ -384,6 +403,30 @@ fn lost_primary(code: i64) -> bool {
         || code == 13435i64 || code == 13436i64
 }
 
+/// Remembers what a failed command did to the transaction.
+priv fn note_failure(mut c: Connection, error: Error) {
+    if !c.tx.live { return }
+    if c.tx.failed is .None { c.tx.failed = Option.Some(error.clone()) }
+    if error is .Net { .. } || has_label(c.labels, "TransientTransactionError") { c.tx.transient = true }
+}
+
+/// A rejected write answers `ok: 1`, but ends the transaction all the same.
+priv fn note_write_errors(mut c: Connection, reply: mongo.bson.Document) {
+    if !c.tx.live { return }
+    if reply.get_view("recoveryToken") is .Some(found) {
+        if found.to_owned() is .Document(d) { c.tx.recovery = Option.Some(d.clone()) }
+    }
+    if reply.get_view("writeErrors") is .Some(found) {
+        if found.to_owned() is .Array(items) {
+            for item in items {
+                if item is .Document(d) {
+                    note_failure(mut c, Error.Command { code: (number(d, "code") ?? 0i64).to_i32(), name: "", message: text(d, "errmsg") })
+                }
+            }
+        }
+    }
+}
+
 priv fn note_reply(mut c: Connection, reply: mongo.bson.Document) {
     if reply.get_view("errorLabels") is .Some(found) {
         if found.to_owned() is .Array(items) {
@@ -396,6 +439,7 @@ priv fn note_reply(mut c: Connection, reply: mongo.bson.Document) {
     if reply.get_view("$$clusterTime") is .Some(found) {
         if found.to_owned() is .Document(d) { c.cluster_time = Option.Some(d.clone()) }
     }
+    note_write_errors(mut c, reply)
     let failed = (number(reply, "ok") ?? 0i64) != 1i64
     // The connection still works, but its server cannot take writes any more.
     if (failed && lost_primary(number(reply, "code") ?? 0i64)) || lost_primary(c.concern_code) {
@@ -416,20 +460,37 @@ priv fn run_command(mut c: Connection, database: str, command: mongo.bson.Docume
         if stamp.txn > 0u64 { body = body.with("txnNumber", mongo.bson.Value.Int64(stamp.txn.to_i64())) }
         if c.cluster_time is .Some(time) { body = body.with("$$clusterTime", mongo.bson.Value.Document(time.clone())) }
     }
+    if c.tx.live {
+        body = body.with("autocommit", mongo.bson.Value.Bool(false))
+        if !c.tx.started {
+            body = body.with("startTransaction", mongo.bson.Value.Bool(true))
+            if c.tx.read_concern is .Some(concern) { body = body.with("readConcern", mongo.bson.Value.Document(concern.clone())) }
+        }
+    }
     c.labels = []
     c.concern_code = 0i64
     let id = c.next_id
     c.next_id = if id == 0x7fff_ffffu32 { 1u32 } else { id + 1u32 }
     let request = request_bytes(Message { body, sequences }, id, c.limits)?
+    // A request that could not be built left the transaction as it was.
+    if c.tx.live { c.tx.started = true }
     let deadline = deadline_after(c.timeout_ms)
     let answered: Result<mongo.bson.Document, Error> = try exchange(mut c.transport, request.view_of(), id, c.limits, deadline)
     match answered {
         .Ok(reply) => {
             note_reply(mut c, reply)
-            checked(reply.clone())?
+            let judged: Result<mongo.bson.Document, Error> = try checked(reply.clone())
+            match judged {
+                .Ok(d) => d.clone(),
+                .Err(error) => {
+                    note_failure(mut c, error.clone())
+                    fail error.clone()
+                }
+            }
         }
         .Err(error) => {
             c.broken = true
+            note_failure(mut c, error.clone())
             fail error.clone()
         }
     }
@@ -456,6 +517,6 @@ pub fn Connection.ping(mut c: Connection)
 
 /// Closes the connection.
 pub fn Connection.close(move c: Connection) needs { std.sys.Net } {
-    let Connection { transport, next_id, limits, server, timeout_ms, broken, stamp, cluster_time, labels, concern_code, stepped_down } = move c
+    let Connection { transport, next_id, limits, server, timeout_ms, broken, stamp, cluster_time, labels, concern_code, stepped_down, tx } = move c
     transport.close()
 }

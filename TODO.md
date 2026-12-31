@@ -23,7 +23,7 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] CRUD still missing: bypass of validation, a write
       concern and read preference per call, `bulkWrite`, database-level `aggregate`, `explain`.
       `command` covers them meanwhile.
-- [ ] Explicit sessions, transactions and causal consistency.
+- [ ] Explicit sessions, causal consistency and manual `commit` / `abort`.
 - [ ] A typed cursor, so each document decodes into a struct as it is read.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
@@ -35,8 +35,10 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] TLS follow-ups: client certificates (X.509), TLS 1.2 if a server needs it (`tls` has only
       1.3), and a test against MongoDB Atlas.
 - [ ] Wire compression (snappy, zstd) and OP_COMPRESSED.
-- [ ] Transactions, change streams, GridFS, aggregation helpers, index management.
-- [ ] Server selection and sharded clusters. Retries were only tested against a replica set.
+- [ ] Change streams, GridFS, aggregation helpers, index management.
+- [ ] Server selection and sharded clusters. Retries and transactions were only tested against a replica
+      set. Each attempt of a transaction keeps one connection, but a commit sent again may reach
+      another `mongos`.
 - [ ] A replica set in CI, to run the failover checks automatically.
 
 ## Project

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-30
+
+Transactions.
+
+### Added
+- `mongo`: `Client.with_transaction` and `TransactionOptions`, following the transactions and
+  convenient API specifications, with their retries of the whole function and of the commit.
+- `ClientError.CommitUnknown`.
+
+### Changed
+- `ClientError` has a new variant, so an exhaustive `match` on it needs a case for
+  `CommitUnknown`.
+
 ## [0.8.0] - 2026-12-30
 
 Sessions and retries.

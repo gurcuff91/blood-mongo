@@ -1,0 +1,293 @@
+/// Transactions against a scripted server that can drop connections.
+namespace mongo
+
+/// Like `script_server`, but writes down what a transaction adds to each command.
+priv fn tx_server(listener: std.os.Fd, sessions: Vec<Vec<str>>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let seen: Vec<str> = []
+    let ids: Vec<str> = []
+    let connection: u64 = 1u64
+    for replies in sessions {
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+        match move accepted {
+            .Some(fd) => {
+                let ready = try std.sys.Net.set_nonblocking(fd, true)
+                let t = Transport.plain(move fd)
+                defer t.close()
+                if ready is .Ok(_) {
+                    // One more answer than scripted, for the `endSessions` of a client closing.
+                    let script: Vec<str> = []
+                    for r in replies { script.push(r.clone()) }
+                    script.push(YES.clone())
+                    for reply in script {
+                        let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(2_000u64))
+                        let raw: Vec<u8> = got ?? break
+                        let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+                        let request = decoded ?? break
+                        let body = request.message.body
+                        if body.get_view("hello") is .None {
+                            seen.push("$connection ${in_transaction(body, mut ids)}")
+                        }
+                        if reply == "" { break }
+                        let m = Message { body: parse(reply) }
+                        let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+                        let _ = try t.send(out.view_of(), deadline_after(2_000u64))
+                    }
+                }
+            }
+            .None => {}
+        }
+        connection = connection + 1u64
+    }
+    seen
+}
+
+priv fn in_transaction(body: mongo.bson.Document, mut ids: Vec<str>) -> str {
+    let out: str = body.fields[0u64].0.clone()
+    if body.get_view("lsid") is .Some(id) { out.push(" ${letter(id.to_owned(), mut ids)}") }
+    if body.get_view("txnNumber") is .Some(found) { if found.to_owned() is .Int64(n) { out.push("$n") } }
+    if body.get_view("startTransaction") is .Some(_) { out.push(" start") }
+    if body.get_view("autocommit") is .Some(flag) && flag.to_owned() == mongo.bson.Value.Bool(false) { out.push(" tx") }
+    for key in ["readConcern", "writeConcern", "recoveryToken", "maxTimeMS"] {
+        if body.get_view(key) is .Some(found) {
+            let shown: str = mongo.bson.Document.new().with(key, found.to_owned()).to_relaxed_json()
+            out.push(" $shown")
+        }
+    }
+    out
+}
+
+/// The caller's own error type.
+priv enum Refusal {
+    Mine,
+    Driver { error: Error },
+}
+
+priv fn coll() -> Collection { Collection.of("db", "c") }
+
+priv fn add(mut tx: Connection) -> Result<(), Refusal>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
+{
+    let done: Result<mongo.bson.Value, Error> = try tx.insert_one(coll(), parse("{\"_id\":1}"))
+    match done {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(Refusal.Driver { error: e.clone() }),
+    }
+}
+
+/// What the function does with `tx`.
+priv fn body(mut tx: Connection, what: str) -> Result<u64, Refusal>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
+{
+    if what == "nothing" { return Result.Ok(7u64) }
+    if what == "refuse at once" { return Result.Err(Refusal.Mine) }
+    let first = add(mut tx)
+    if what == "ignore failure" { return Result.Ok(7u64) }
+    if first is .Err(e) { return Result.Err(e.clone()) }
+    if what == "refuse" { return Result.Err(Refusal.Mine) }
+    if what == "read too" {
+        let found: Result<Option<mongo.bson.Document>, Error> = try tx.find_one(coll(), parse("{}"))
+        if found is .Err(e) { return Result.Err(Refusal.Driver { error: e.clone() }) }
+    }
+    Result.Ok(7u64)
+}
+
+priv fn verdict(r: Result<Result<u64, Refusal>, ClientError>) -> str {
+    match r {
+        .Ok(done) => match done {
+            .Ok(n) => "ok $n",
+            .Err(e) => match e {
+                .Mine => "mine",
+                .Driver { error } => "mine $error",
+            },
+        },
+        .Err(e) => "$e",
+    }
+}
+
+/// Connects a client of one connection and runs one transaction. Returns what came of it, then
+/// what the server saw.
+priv fn tx_play(move sessions: Vec<Vec<str>>, what: str, options: TransactionOptions) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    let scripted = sessions.len()
+    scope {
+        let server = fork { tx_server(listener, sessions) }
+        let uri = "mongodb://127.0.0.1:${port}/?maxPoolSize=1&serverSelectionTimeoutMS=1000"
+        let connected: Result<Client, ClientError> = try Client.connect(uri, ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                provide { mongo.bson.ObjectIds.Sequential } {
+                    let done: Result<Result<u64, Refusal>, ClientError> = try client.with_transaction({ mut tx => body(mut tx, what) }, options)
+                    report.push(verdict(done))
+                }
+                client.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        for _ in 0..scripted {
+            let spare: Result<Transport, NetError> = try Transport.connect("127.0.0.1", port, deadline_after(1_000u64))
+            match move spare {
+                .Ok(t) => t.close(),
+                .Err(_) => {}
+            }
+        }
+        for line in server.join_ok() {
+            report.push("\n")
+            report.push(line)
+        }
+    }
+    report
+}
+
+priv fn run(move sessions: Vec<Vec<str>>, what: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    tx_play(move sessions, what, TransactionOptions {})?
+}
+
+priv const YES: str = "{\"ok\":1,\"n\":1}";
+priv const CONFLICT: str = "{\"ok\":0,\"code\":112,\"codeName\":\"WriteConflict\",\"errmsg\":\"conflict\",\"errorLabels\":[\"TransientTransactionError\"]}";
+priv const LOST: str = "{\"ok\":0,\"code\":189,\"codeName\":\"PrimarySteppedDown\",\"errmsg\":\"down\",\"errorLabels\":[\"RetryableWriteError\"]}";
+priv const DUPLICATE: str = "{\"ok\":1,\"n\":0,\"writeErrors\":[{\"index\":0,\"code\":11000,\"errmsg\":\"dup\"}]}";
+priv const MAJORITY: str = "{\"writeConcern\":{\"w\":\"majority\",\"wtimeout\":10000}}";
+
+test "transaction: the first command starts it and commit ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = run([[RS, YES, EMPTY, YES]], "read too")?
+        assert got == "ok 7\n1 insert A1 start tx\n1 find A1 tx\n1 commitTransaction A1 tx\n1 endSessions"
+    }
+}
+
+test "transaction: one without operations sends nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert run([[RS]], "nothing")? == "ok 7\n1 endSessions"
+        assert run([[RS]], "refuse at once")? == "mine\n1 endSessions"
+    }
+}
+
+test "transaction: the caller's error aborts and comes back as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = run([[RS, YES, YES]], "refuse")?
+        assert got == "mine\n1 insert A1 start tx\n1 abortTransaction A1 tx\n1 endSessions"
+    }
+}
+
+test "transaction: a rejected write aborts, and cannot be committed by ignoring it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = run([[RS, DUPLICATE, YES]], "add")?
+        assert got.starts_with("mine Error.Write")
+        assert got.ends_with("\n1 insert A1 start tx\n1 abortTransaction A1 tx\n1 endSessions")
+        let ignored = run([[RS, DUPLICATE, YES]], "ignore failure")?
+        assert ignored.starts_with("ClientError.Failed { error: Error.Command { code: 11000")
+        assert ignored.contains("abortTransaction")
+        assert !ignored.contains("commitTransaction")
+    }
+}
+
+test "transaction: a passing conflict runs the function again with a new number" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for what in ["add", "ignore failure"] {
+            let got = run([[RS, CONFLICT, YES, YES, YES]], what)?
+            assert got == "ok 7\n1 insert A1 start tx\n1 abortTransaction A1 tx\n1 insert A2 start tx\n1 commitTransaction A2 tx\n1 endSessions"
+        }
+    }
+}
+
+test "transaction: a lost connection runs it again on another one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = run([[RS, ""], [RS, YES, YES, YES]], "add")?
+        // The abort goes over a new connection, which the next attempt then uses. The session is
+        // dirty, so it is not ended.
+        assert got == "ok 7\n1 insert A1 start tx\n2 abortTransaction A1 tx\n2 insert A2 start tx\n2 commitTransaction A2 tx"
+    }
+}
+
+test "transaction: a commit without an answer is sent again, to a majority" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = run([[RS, YES, ""], [RS, YES]], "add")?
+        assert got == "ok 7\n1 insert A1 start tx\n1 commitTransaction A1 tx\n2 commitTransaction A1 tx ${MAJORITY}"
+        let labelled = run([[RS, YES, LOST], [RS, YES]], "add")?
+        assert labelled == "ok 7\n1 insert A1 start tx\n1 commitTransaction A1 tx\n2 commitTransaction A1 tx ${MAJORITY}\n2 endSessions"
+    }
+}
+
+test "transaction: a weak write concern on commit is retried or reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let slow = "{\"ok\":1,\"writeConcernError\":{\"code\":64,\"errmsg\":\"waited\"}}"
+        let got = run([[RS, YES, slow, YES]], "add")?
+        assert got == "ok 7\n1 insert A1 start tx\n1 commitTransaction A1 tx\n1 commitTransaction A1 tx ${MAJORITY}\n1 endSessions"
+        let impossible = "{\"ok\":1,\"writeConcernError\":{\"code\":100,\"errmsg\":\"never\"}}"
+        let refused = run([[RS, YES, impossible]], "add")?
+        assert refused == "ClientError.Failed { error: Error.WriteConcern { code: 100, message: never } }\n1 insert A1 start tx\n1 commitTransaction A1 tx\n1 endSessions"
+    }
+}
+
+test "transaction: a commit that cannot be settled is unknown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let none = TransactionOptions { timeout_ms: 0 }
+        let got = tx_play([[RS, YES, LOST], [RS, LOST]], "add", none)?
+        assert got.starts_with("ClientError.CommitUnknown { error: Error.Command { code: 189")
+        assert got.ends_with("\n1 commitTransaction A1 tx\n2 commitTransaction A1 tx ${MAJORITY}")
+        // A refusal after a lost answer does not say what the first request did.
+        let gone = "{\"ok\":0,\"code\":251,\"codeName\":\"NoSuchTransaction\",\"errmsg\":\"gone\"}"
+        let later = run([[RS, YES, LOST], [RS, gone]], "add")?
+        assert later.starts_with("ClientError.CommitUnknown { error: Error.Command { code: 189")
+        assert !later.contains("insert A2")
+        // Unless the server says the transaction never happened.
+        let never = "{\"ok\":0,\"code\":251,\"codeName\":\"NoSuchTransaction\",\"errmsg\":\"gone\",\"errorLabels\":[\"TransientTransactionError\"]}"
+        let again = run([[RS, YES, LOST], [RS, never, YES, YES]], "add")?
+        assert again.starts_with("ok 7")
+        assert again.contains("commitTransaction A1 tx ${MAJORITY}\n2 insert A2 start tx\n2 commitTransaction A2 tx")
+        let unread = tx_play([[RS, YES, "{\"ok\":0,\"code\":50,\"codeName\":\"MaxTimeMSExpired\",\"errmsg\":\"slow\"}"]], "add", TransactionOptions {})?
+        assert unread.starts_with("ClientError.CommitUnknown { error: Error.Command { code: 50")
+        assert unread.ends_with("\n1 commitTransaction A1 tx")
+    }
+}
+
+test "transaction: a commit the server says never happened runs the function again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = run([[RS, YES, CONFLICT, YES, YES]], "add")?
+        assert got == "ok 7\n1 insert A1 start tx\n1 commitTransaction A1 tx\n1 insert A2 start tx\n1 commitTransaction A2 tx\n1 endSessions"
+    }
+}
+
+test "transaction: no more attempts once the time is up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let none = TransactionOptions { timeout_ms: 0 }
+        let got = tx_play([[RS, CONFLICT, YES, YES, YES]], "add", none)?
+        assert got.starts_with("mine Error.Command { code: 112")
+        assert !got.contains("insert A2")
+    }
+}
+
+test "transaction: its options travel with the commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let options = TransactionOptions {
+            read_concern: .Some(parse("{\"level\":\"snapshot\"}")),
+            write_concern: .Some(parse("{\"w\":1}")),
+            max_commit_time_ms: 900,
+        }
+        let reply = "{\"ok\":1,\"n\":1,\"recoveryToken\":{\"r\":1}}"
+        let got = tx_play([[RS, reply, EMPTY, YES]], "read too", options)?
+        assert got == "ok 7\n1 insert A1 start tx {\"readConcern\":{\"level\":\"snapshot\"}}\n1 find A1 tx\n1 commitTransaction A1 tx {\"writeConcern\":{\"w\":1}} {\"recoveryToken\":{\"r\":1}} {\"maxTimeMS\":900}\n1 endSessions"
+        let aborted = tx_play([[RS, YES, YES]], "refuse", options)?
+        assert aborted.contains("abortTransaction A1 tx {\"writeConcern\":{\"w\":1}}\n")
+    }
+}
+
+test "transaction: refused without a replica set or with no acknowledgement" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let alone = run([[STANDALONE]], "add")?
+        assert alone == "ClientError.Failed { error: Error.Unexpected { reason: transactions need a replica set or a sharded cluster } }"
+        let quiet = tx_play([[RS]], "add", TransactionOptions { write_concern: .Some(parse("{\"w\":0}")) })?
+        assert quiet.starts_with("ClientError.Failed { error: Error.InvalidArgument")
+    }
+}
