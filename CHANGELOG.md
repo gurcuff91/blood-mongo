@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+Change a document and get it back. `mongo.bson` has no API changes since 0.1.0.
+
 ### Added
 - `mongo`: `find_one_and_update`, `find_one_and_replace` and `find_one_and_delete`, with `sort`,
   `projection`, `upsert`, `return_document` and `array_filters`.
