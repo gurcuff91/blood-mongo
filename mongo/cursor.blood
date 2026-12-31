@@ -11,6 +11,8 @@ pub linear struct Cursor {
     priv batch: Vec<mongo.bson.Document>,
     priv at: u64,
     priv batch_size: u64,
+    /// Repeated on every `getMore`, so the server's logs can tie them to the query.
+    priv comment: Option<mongo.bson.Value>,
 }
 
 priv struct Batch {
@@ -45,7 +47,7 @@ priv fn read_batch(reply: mongo.bson.Document, key: str) -> Batch fails { Error 
     Batch { id, collection: namespace_name[(dot + 1u64)..namespace_name.len()].clone(), documents }
 }
 
-priv fn open_cursor(reply: mongo.bson.Document, database: str, batch_size: u64) -> Cursor fails { Error } {
+fn open_cursor(reply: mongo.bson.Document, database: str, batch_size: u64, comment: Option<mongo.bson.Value>) -> Cursor fails { Error } {
     let batch = read_batch(reply, "firstBatch")?
     Cursor {
         database: database.clone(),
@@ -54,6 +56,7 @@ priv fn open_cursor(reply: mongo.bson.Document, database: str, batch_size: u64) 
         batch: batch.documents.clone(),
         at: 0u64,
         batch_size,
+        comment: comment.clone(),
     }
 }
 
@@ -69,6 +72,8 @@ pub fn Cursor.next(mut cur: Cursor, mut c: Connection) -> Option<mongo.bson.Docu
             .with("getMore", mongo.bson.Value.Int64(cur.id))
             .with("collection", mongo.bson.Value.String(cur.collection.clone()))
         if cur.batch_size > 0u64 { command = command.with("batchSize", mongo.bson.Value.Int64(cur.batch_size.to_i64())) }
+        // `getMore` takes a comment from MongoDB 4.4 (wire version 9).
+        if cur.comment is .Some(value) && c.server.max_wire_version >= 9i32 { command = command.with("comment", value.clone()) }
         let reply = run_command(mut c, cur.database, command, [])?
         let batch = read_batch(reply, "nextBatch")?
         cur.id = batch.id
@@ -97,7 +102,7 @@ pub fn Cursor.all(mut cur: Cursor, mut c: Connection) -> Vec<mongo.bson.Document
 pub fn Cursor.close(move cur: Cursor, mut c: Connection)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let Cursor { database, collection, id, batch, at, batch_size } = move cur
+    let Cursor { database, collection, id, batch, at, batch_size, comment } = move cur
     if id == 0i64 { return }
     let command = mongo.bson.Document.new()
         .with("killCursors", mongo.bson.Value.String(collection.clone()))

@@ -1,0 +1,244 @@
+/// What each operation accepts, and how it goes into the command.
+///
+/// Every options parameter may be left out. A field left at its default is not sent, so the server
+/// decides. An option the server's version does not support is refused by the server.
+namespace mongo
+
+/// The index to use: by its name, or by its keys such as `{ "city": 1 }`.
+pub enum Hint {
+    Name { name: str },
+    Keys { keys: mongo.bson.Document },
+}
+
+/// Which version of the document `find_one_and_update` and `find_one_and_replace` return.
+@derive(Copy, Eq)
+pub enum ReturnDocument {
+    Before,
+    After,
+}
+
+/// Options of `find`. A zero means "not set".
+pub struct FindOptions {
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+    pub skip: u64 = 0,
+    pub limit: u64 = 0,
+    /// Documents per round trip.
+    pub batch_size: u64 = 0,
+    /// Language rules for comparing strings, such as `{ "locale": "es", "strength": 2 }`.
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    /// Variables the filter reads as `$$$$name` inside `$$expr`. The server calls this `let`.
+    pub variables: Option<mongo.bson.Document> = .None,
+    /// Shown in the server's logs and profiler.
+    pub comment: Option<mongo.bson.Value> = .None,
+    /// The server gives up after this long (`Error.Command`, code 50). `0` does not limit it.
+    pub max_time_ms: u64 = 0,
+}
+
+/// Options of `find_one`.
+pub struct FindOneOptions {
+    /// Which match is returned when there are several.
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+/// Options of `aggregate`.
+pub struct AggregateOptions {
+    pub batch_size: u64 = 0,
+    /// Let large sorts and groups spill to disk.
+    pub allow_disk_use: bool = false,
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+/// Options of `count_documents`.
+pub struct CountOptions {
+    /// Matches left out of the count.
+    pub skip: u64 = 0,
+    /// Stop counting here. `0` does not limit it.
+    pub limit: u64 = 0,
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+/// Options of `estimated_document_count`.
+pub struct EstimatedCountOptions {
+    pub comment: Option<mongo.bson.Value> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+/// Options of `distinct`.
+pub struct DistinctOptions {
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+/// Options of `insert_one`.
+pub struct InsertOneOptions {
+    pub comment: Option<mongo.bson.Value> = .None,
+}
+
+/// Options of `insert_many`.
+pub struct InsertManyOptions {
+    /// Stop at the first rejected document. Otherwise the rest are still tried.
+    pub ordered: bool = true,
+    pub comment: Option<mongo.bson.Value> = .None,
+}
+
+/// Options of `update_one`.
+pub struct UpdateOneOptions {
+    /// Insert a document if nothing matches.
+    pub upsert: bool = false,
+    /// Which match is changed when there are several. MongoDB 8.0 or later.
+    pub sort: Option<mongo.bson.Document> = .None,
+    /// Which array elements `$$[name]` in the update applies to.
+    pub array_filters: Vec<mongo.bson.Document> = [],
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+}
+
+/// Options of `update_many`.
+pub struct UpdateManyOptions {
+    pub upsert: bool = false,
+    pub array_filters: Vec<mongo.bson.Document> = [],
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+}
+
+/// Options of `replace_one`.
+pub struct ReplaceOneOptions {
+    pub upsert: bool = false,
+    /// Which match is replaced when there are several. MongoDB 8.0 or later.
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+}
+
+/// Options of `delete_one`.
+pub struct DeleteOneOptions {
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+}
+
+/// Options of `delete_many`.
+pub struct DeleteManyOptions {
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+}
+
+/// Options of `find_one_and_update`.
+pub struct FindOneAndUpdateOptions {
+    /// Which match is changed when there are several.
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+    pub upsert: bool = false,
+    pub return_document: ReturnDocument = .Before,
+    pub array_filters: Vec<mongo.bson.Document> = [],
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+/// Options of `find_one_and_replace`.
+pub struct FindOneAndReplaceOptions {
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+    pub upsert: bool = false,
+    pub return_document: ReturnDocument = .Before,
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+/// Options of `find_one_and_delete`.
+pub struct FindOneAndDeleteOptions {
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+    pub collation: Option<mongo.bson.Document> = .None,
+    pub hint: Option<Hint> = .None,
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+// ---- Into the command ----
+
+fn with_document(move to: mongo.bson.Document, key: str, value: Option<mongo.bson.Document>) -> mongo.bson.Document {
+    if value is .Some(d) { return to.with(key, mongo.bson.Value.Document(d.clone())) }
+    to
+}
+
+/// `collation` and `hint`: on the command for reads, on each statement for updates and deletes.
+fn with_matching(move to: mongo.bson.Document, collation: Option<mongo.bson.Document>, hint: Option<Hint>) -> mongo.bson.Document {
+    let out = with_document(move to, "collation", collation)
+    if hint is .Some(h) {
+        out = out.with("hint", match h {
+            .Name { name } => mongo.bson.Value.String(name.clone()),
+            .Keys { keys } => mongo.bson.Value.Document(keys.clone()),
+        })
+    }
+    out
+}
+
+/// `let` and `comment`, which always go on the command itself.
+fn with_context(move to: mongo.bson.Document, variables: Option<mongo.bson.Document>, comment: Option<mongo.bson.Value>) -> mongo.bson.Document {
+    let out = with_document(move to, "let", variables)
+    if comment is .Some(value) { out = out.with("comment", value.clone()) }
+    out
+}
+
+fn with_time_limit(move to: mongo.bson.Document, max_time_ms: u64) -> mongo.bson.Document {
+    if max_time_ms > 0u64 { return to.with("maxTimeMS", mongo.bson.Value.Int64(max_time_ms.to_i64())) }
+    to
+}
+
+// ---- Updates ----
+
+/// What an update applies: a document of operators such as `$$set`, or an aggregation pipeline
+/// with one document per stage. Declare a pipeline as `Vec<mongo.bson.Document>`: an array literal
+/// is a different type.
+pub trait Update {
+    /// The value sent to the server, refused here if it cannot be an update.
+    fn to_update(change: Self) -> mongo.bson.Value fails { Error }
+}
+
+impl Update for mongo.bson.Document {
+    fn to_update(change: mongo.bson.Document) -> mongo.bson.Value fails { Error } {
+        check_update(change, true)?
+        mongo.bson.Value.Document(change.clone())
+    }
+}
+
+impl Update for Vec<mongo.bson.Document> {
+    fn to_update(change: Vec<mongo.bson.Document>) -> mongo.bson.Value fails { Error } {
+        if change.len() == 0u64 { fail Error.InvalidArgument { reason: "the update is empty" } }
+        array_of_documents(change)
+    }
+}

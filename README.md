@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.6.1", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.7.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.6.1 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.7.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
@@ -194,6 +194,40 @@ let job = c.find_one_and_update(jobs, waiting, take, mongo.FindOneAndUpdateOptio
     sort: .Some(oldest_first),
     return_document: .After,
 })?
+```
+
+### Options
+
+Every operation takes its options as a last argument that can be left out. Each has its own struct,
+so the compiler rejects an option that does not apply:
+
+```blood
+let people = mongo.Collection.of("shop", "people")
+let caseless = mongo.bson.Document.from_json("{\"locale\":\"en\",\"strength\":2}")?
+let ana = mongo.bson.Document.from_json("{\"name\":\"ana\"}")?
+let seen = mongo.bson.Document.from_json("{\"$$set\":{\"seen\":true}}")?
+
+let total = c.count_documents(people, ana, mongo.CountOptions { collation: .Some(caseless) })?
+let found = c.find_one(people, ana, mongo.FindOneOptions {
+    hint: .Some(mongo.Hint.Name { name: "by_name" }),
+    max_time_ms: 500,
+})?
+let changed = c.update_one(people, ana, seen, mongo.UpdateOneOptions { upsert: true })?
+```
+
+Most operations accept `collation`, `hint`, `comment` and `variables` (the server's `let`, which is a
+keyword in Blood). Reads and `find_one_and_*` also take `max_time_ms`. A field left at its default is
+not sent, and the server refuses what its version does not support: `sort` on `update_one` and
+`replace_one` needs MongoDB 8.0.
+
+`update_one`, `update_many` and `find_one_and_update` also take an aggregation pipeline, so the new
+values can be computed from the document. Declare it as a `Vec`:
+
+```blood
+let stages: Vec<mongo.bson.Document> = [
+    mongo.bson.Document.from_json("{\"$$set\":{\"total\":{\"$$multiply\":[\"$$price\",\"$$quantity\"]}}}")?,
+]
+let priced = c.update_many(mongo.Collection.of("shop", "orders"), mongo.bson.Document.new(), stages)?
 ```
 
 To try it against a local server:

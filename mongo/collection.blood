@@ -1,4 +1,4 @@
-/// The names, options and results the CRUD operations use.
+/// The names and results of the CRUD operations. Their options are in `options.blood`.
 namespace mongo
 
 /// A collection in a database. It is only a name: nothing is opened or created.
@@ -11,24 +11,6 @@ pub struct Collection {
 /// `Collection.of("shop", "orders")`.
 pub fn Collection.of(database: str, name: str) -> Collection {
     Collection { database: database.clone(), name: name.clone() }
-}
-
-/// Options of `find`. A zero means "not set".
-pub struct FindOptions {
-    pub sort: Option<mongo.bson.Document> = .None,
-    pub projection: Option<mongo.bson.Document> = .None,
-    pub skip: u64 = 0,
-    pub limit: u64 = 0,
-    /// Documents per round trip.
-    pub batch_size: u64 = 0,
-}
-
-/// Options of `aggregate`.
-@derive(Copy)
-pub struct AggregateOptions {
-    pub batch_size: u64 = 0,
-    /// Let large sorts and groups spill to disk.
-    pub allow_disk_use: bool = false,
 }
 
 /// One rejected write. `index` counts from the start of the call, across batches.
@@ -52,37 +34,4 @@ pub struct WriteResult {
     pub deleted: u64 = 0,
     /// The `_id` created by an upsert.
     pub upserted_id: Option<mongo.bson.Value> = .None,
-}
-
-/// Which version of the document `find_one_and_update` and `find_one_and_replace` return.
-@derive(Copy, Eq)
-pub enum ReturnDocument {
-    Before,
-    After,
-}
-
-/// Options of `find_one_and_update`.
-pub struct FindOneAndUpdateOptions {
-    /// Which match is changed when there are several.
-    pub sort: Option<mongo.bson.Document> = .None,
-    pub projection: Option<mongo.bson.Document> = .None,
-    /// Insert a document if nothing matches.
-    pub upsert: bool = false,
-    pub return_document: ReturnDocument = .Before,
-    /// Which array elements `$$[name]` in the update applies to.
-    pub array_filters: Vec<mongo.bson.Document> = [],
-}
-
-/// Options of `find_one_and_replace`.
-pub struct FindOneAndReplaceOptions {
-    pub sort: Option<mongo.bson.Document> = .None,
-    pub projection: Option<mongo.bson.Document> = .None,
-    pub upsert: bool = false,
-    pub return_document: ReturnDocument = .Before,
-}
-
-/// Options of `find_one_and_delete`.
-pub struct FindOneAndDeleteOptions {
-    pub sort: Option<mongo.bson.Document> = .None,
-    pub projection: Option<mongo.bson.Document> = .None,
 }

@@ -1,0 +1,223 @@
+/// The exact command each operation sends with its options, against a scripted server.
+namespace mongo
+
+/// Like `record`, but writes out the documents of a sequence, where updates and deletes travel.
+priv fn record_all(listener: std.os.Fd, replies: Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let seen: Vec<str> = []
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    match move accepted {
+        .Some(fd) => {
+            let ready = try std.sys.Net.set_nonblocking(fd, true)
+            let t = Transport.plain(move fd)
+            defer t.close()
+            if ready is .Ok(_) {
+                for reply in replies {
+                    let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(2_000u64))
+                    let raw: Vec<u8> = got ?? break
+                    let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+                    let request = decoded ?? break
+                    let line = request.message.body.to_relaxed_json()
+                    for s in request.message.sequences {
+                        for d in s.documents { line.push(" ${d.to_relaxed_json()}") }
+                    }
+                    seen.push(line)
+                    let m = Message { body: parse(reply) }
+                    let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+                    let _ = try t.send(out.view_of(), deadline_after(2_000u64))
+                }
+            }
+        }
+        .None => {}
+    }
+    seen
+}
+
+priv fn spanish() -> Option<mongo.bson.Document> { Option.Some(parse("{\"locale\":\"es\"}")) }
+priv fn by_name() -> Option<Hint> { Option.Some(Hint.Name { name: "by_n" }) }
+priv fn by_keys() -> Option<Hint> { Option.Some(Hint.Keys { keys: parse("{\"n\":1}") }) }
+priv fn vars() -> Option<mongo.bson.Document> { Option.Some(parse("{\"min\":1}")) }
+priv fn note() -> Option<mongo.bson.Value> { Option.Some(mongo.bson.Value.String("why")) }
+
+priv fn failure<T>(r: Result<T, Error>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+priv fn drain(move r: Result<Cursor, Error>, mut c: Connection) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match move r {
+        .Ok(cur) => {
+            let all: Result<Vec<mongo.bson.Document>, Error> = try cur.all(mut c)
+            cur.close(mut c)
+            failure(all)
+        }
+        .Err(e) => "$e",
+    }
+}
+
+priv fn run_case(mut c: Connection, what: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
+{
+    let coll = Collection.of("db", "c")
+    let filter = parse("{\"a\":1}")
+    let set = parse("{\"$$set\":{\"n\":1}}")
+    let stages: Vec<mongo.bson.Document> = [parse("{\"$$set\":{\"n\":1}}"), parse("{\"$$unset\":\"m\"}")]
+    if what == "find" {
+        drain(try c.find(coll, filter, FindOptions { collation: spanish(), hint: by_name(), variables: vars(), comment: note(), max_time_ms: 50 }), mut c)
+    } else if what == "find one" {
+        failure(try c.find_one(coll, filter, FindOneOptions { sort: .Some(parse("{\"n\":-1}")), projection: .Some(parse("{\"n\":1}")), collation: spanish(), hint: by_keys(), variables: vars(), comment: note(), max_time_ms: 50 }))
+    } else if what == "aggregate" {
+        drain(try c.aggregate(coll, [parse("{\"$$match\":{}}")], AggregateOptions { collation: spanish(), hint: by_keys(), variables: vars(), comment: note(), max_time_ms: 50 }), mut c)
+    } else if what == "count" {
+        failure(try c.count_documents(coll, filter, CountOptions { skip: 2, limit: 9, collation: spanish(), hint: by_name(), comment: note(), max_time_ms: 50 }))
+    } else if what == "estimated" {
+        failure(try c.estimated_document_count(coll, EstimatedCountOptions { comment: note(), max_time_ms: 50 }))
+    } else if what == "distinct" {
+        failure(try c.distinct(coll, "city", filter, DistinctOptions { collation: spanish(), hint: by_name(), comment: note(), max_time_ms: 50 }))
+    } else if what == "insert one" {
+        failure(try c.insert_one(coll, parse("{\"_id\":1}"), InsertOneOptions { comment: note() }))
+    } else if what == "insert many" {
+        failure(try c.insert_many(coll, [parse("{\"_id\":1}")], InsertManyOptions { ordered: false, comment: note() }))
+    } else if what == "update one" {
+        failure(try c.update_one(coll, filter, set, UpdateOneOptions { upsert: true, sort: .Some(parse("{\"n\":-1}")), array_filters: [parse("{\"x\":2}")], collation: spanish(), hint: by_name(), variables: vars(), comment: note() }))
+    } else if what == "update many" {
+        failure(try c.update_many(coll, filter, set, UpdateManyOptions { upsert: true, array_filters: [parse("{\"x\":2}")], collation: spanish(), hint: by_keys(), variables: vars(), comment: note() }))
+    } else if what == "replace" {
+        failure(try c.replace_one(coll, filter, parse("{\"b\":2}"), ReplaceOneOptions { upsert: true, sort: .Some(parse("{\"n\":-1}")), collation: spanish(), hint: by_name(), variables: vars(), comment: note() }))
+    } else if what == "delete one" {
+        failure(try c.delete_one(coll, filter, DeleteOneOptions { collation: spanish(), hint: by_name(), variables: vars(), comment: note() }))
+    } else if what == "delete many" {
+        failure(try c.delete_many(coll, filter, DeleteManyOptions { collation: spanish(), hint: by_keys(), variables: vars(), comment: note() }))
+    } else if what == "find and update" {
+        failure(try c.find_one_and_update(coll, filter, set, FindOneAndUpdateOptions { collation: spanish(), hint: by_name(), variables: vars(), comment: note(), max_time_ms: 50 }))
+    } else if what == "find and replace" {
+        failure(try c.find_one_and_replace(coll, filter, parse("{\"b\":2}"), FindOneAndReplaceOptions { collation: spanish(), hint: by_name(), variables: vars(), comment: note(), max_time_ms: 50 }))
+    } else if what == "find and delete" {
+        failure(try c.find_one_and_delete(coll, filter, FindOneAndDeleteOptions { collation: spanish(), hint: by_keys(), variables: vars(), comment: note(), max_time_ms: 50 }))
+    } else if what == "pipeline one" {
+        failure(try c.update_one(coll, filter, stages))
+    } else if what == "pipeline many" {
+        failure(try c.update_many(coll, filter, stages))
+    } else if what == "pipeline and return" {
+        failure(try c.find_one_and_update(coll, filter, stages))
+    } else if what == "empty pipeline" {
+        let none: Vec<mongo.bson.Document> = []
+        failure(try c.update_many(coll, filter, none))
+    } else {
+        "unknown"
+    }
+}
+
+/// Runs one operation with the server's `wire` version. Returns any failure and then every
+/// request after `hello`.
+priv fn option_session(what: str, wire: i64, move replies: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    let script: Vec<str> = ["{\"ok\":1,\"maxWireVersion\":${wire}}"]
+    for r in replies { script.push(r.clone()) }
+    scope {
+        let server = fork { record_all(listener, script) }
+        let opened: Result<Connection, Error> = try connect(port)
+        match move opened {
+            .Ok(c) => {
+                provide { mongo.bson.ObjectIds.Sequential } {
+                    report.push(run_case(mut c, what))
+                }
+                c.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        let seen = server.join_ok()
+        for i in 1..seen.len() {
+            report.push("\n")
+            report.push(seen[i])
+        }
+    }
+    report
+}
+
+priv fn sent(what: str, reply: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    option_session(what, 21i64, [reply.clone()])?
+}
+
+priv const EMPTY_CURSOR: str = "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[]}}";
+priv const DONE: str = "{\"ok\":1,\"n\":1}";
+priv const VALUE: str = "{\"ok\":1,\"value\":null}";
+priv const MATCHING: str = "\"collation\":{\"locale\":\"es\"},\"hint\":\"by_n\"";
+priv const KEYED: str = "\"collation\":{\"locale\":\"es\"},\"hint\":{\"n\":1}";
+priv const CONTEXT: str = "\"let\":{\"min\":1},\"comment\":\"why\"";
+priv const DB: str = "\"$$db\":\"db\"}";
+
+test "options: reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert sent("find", EMPTY_CURSOR)? == "\n{\"find\":\"c\",\"filter\":{\"a\":1},${MATCHING},${CONTEXT},\"maxTimeMS\":50,${DB}"
+        assert sent("find one", EMPTY_CURSOR)? == "\n{\"find\":\"c\",\"filter\":{\"a\":1},\"sort\":{\"n\":-1},\"projection\":{\"n\":1},\"limit\":1,\"singleBatch\":true,${KEYED},${CONTEXT},\"maxTimeMS\":50,${DB}"
+        assert sent("aggregate", EMPTY_CURSOR)? == "\n{\"aggregate\":\"c\",\"pipeline\":[{\"$$match\":{}}],\"cursor\":{},${KEYED},${CONTEXT},\"maxTimeMS\":50,${DB}"
+        assert sent("count", EMPTY_CURSOR)? == "\n{\"aggregate\":\"c\",\"pipeline\":[{\"$$match\":{\"a\":1}},{\"$$skip\":2},{\"$$limit\":9},{\"$$group\":{\"_id\":1,\"n\":{\"$$sum\":1}}}],\"cursor\":{},${MATCHING},\"comment\":\"why\",\"maxTimeMS\":50,${DB}"
+        assert sent("estimated", DONE)? == "\n{\"count\":\"c\",\"comment\":\"why\",\"maxTimeMS\":50,${DB}"
+        assert sent("distinct", "{\"ok\":1,\"values\":[]}")? == "\n{\"distinct\":\"c\",\"key\":\"city\",\"query\":{\"a\":1},${MATCHING},\"comment\":\"why\",\"maxTimeMS\":50,${DB}"
+    }
+}
+
+test "options: inserts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert sent("insert one", DONE)? == "\n{\"insert\":\"c\",\"ordered\":true,\"comment\":\"why\",${DB} {\"_id\":1}"
+        assert sent("insert many", DONE)? == "\n{\"insert\":\"c\",\"ordered\":false,\"comment\":\"why\",${DB} {\"_id\":1}"
+    }
+}
+
+test "options: updates and deletes put matching in the statement and context on the command" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let update = "\n{\"update\":\"c\",\"ordered\":true,${CONTEXT},${DB} {\"q\":{\"a\":1},\"u\":{\"$$set\":{\"n\":1}}"
+        assert sent("update one", DONE)? == "${update},\"multi\":false,\"upsert\":true,\"sort\":{\"n\":-1},\"arrayFilters\":[{\"x\":2}],${MATCHING}}"
+        assert sent("update many", DONE)? == "${update},\"multi\":true,\"upsert\":true,\"arrayFilters\":[{\"x\":2}],${KEYED}}"
+        assert sent("replace", DONE)? == "\n{\"update\":\"c\",\"ordered\":true,${CONTEXT},${DB} {\"q\":{\"a\":1},\"u\":{\"b\":2},\"multi\":false,\"upsert\":true,\"sort\":{\"n\":-1},${MATCHING}}"
+        let delete = "\n{\"delete\":\"c\",\"ordered\":true,${CONTEXT},${DB} {\"q\":{\"a\":1}"
+        assert sent("delete one", DONE)? == "${delete},\"limit\":1,${MATCHING}}"
+        assert sent("delete many", DONE)? == "${delete},\"limit\":0,${KEYED}}"
+    }
+}
+
+test "options: find and modify" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let head = "\n{\"findAndModify\":\"c\",\"query\":{\"a\":1}"
+        assert sent("find and update", VALUE)? == "${head},\"update\":{\"$$set\":{\"n\":1}},${MATCHING},${CONTEXT},\"maxTimeMS\":50,${DB}"
+        assert sent("find and replace", VALUE)? == "${head},\"update\":{\"b\":2},${MATCHING},${CONTEXT},\"maxTimeMS\":50,${DB}"
+        assert sent("find and delete", VALUE)? == "${head},\"remove\":true,${KEYED},${CONTEXT},\"maxTimeMS\":50,${DB}"
+    }
+}
+
+test "options: an update may be a pipeline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stages = "[{\"$$set\":{\"n\":1}},{\"$$unset\":\"m\"}]"
+        let head = "\n{\"update\":\"c\",\"ordered\":true,${DB} {\"q\":{\"a\":1},\"u\":${stages}"
+        assert sent("pipeline one", DONE)? == "${head},\"multi\":false,\"upsert\":false}"
+        assert sent("pipeline many", DONE)? == "${head},\"multi\":true,\"upsert\":false}"
+        assert sent("pipeline and return", VALUE)? == "\n{\"findAndModify\":\"c\",\"query\":{\"a\":1},\"update\":${stages},${DB}"
+        assert sent("empty pipeline", DONE)? == "Error.InvalidArgument { reason: the update is empty }"
+    }
+}
+
+test "options: a cursor repeats its comment on getMore, from wire version 9" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = "{\"ok\":1,\"cursor\":{\"id\":5,\"ns\":\"db.c\",\"firstBatch\":[]}}"
+        let last = "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"nextBatch\":[]}}"
+        let modern = option_session("find", 9i64, [first.clone(), last.clone()])?
+        assert modern.ends_with("\n{\"getMore\":5,\"collection\":\"c\",\"comment\":\"why\",${DB}")
+        let old = option_session("find", 8i64, [first, last])?
+        assert old.ends_with("\n{\"getMore\":5,\"collection\":\"c\",${DB}")
+    }
+}

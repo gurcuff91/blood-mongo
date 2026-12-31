@@ -31,7 +31,7 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
     for i in 1..=250i32 {
         documents.push(mongo.to_document(User { id: i, name: "user$i", age: 20 + i % 30, city: if i % 2 == 0 { "Lima" } else { "Quito" } })?)
     }
-    let inserted = c.insert_many(users, move documents, true)?
+    let inserted = c.insert_many(users, move documents)?
     expect(inserted.inserted == 250u64, "insert_many inserted 250")
     let id = c.insert_one(users, doc("{\"name\":\"no id\",\"age\":1,\"city\":\"Lima\"}")?)?
     expect(id is .ObjectId(_), "insert_one generated an ObjectId")
@@ -85,13 +85,13 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
     expect(c.count_documents(mongo.Collection.of("blood_examples", "quito"), doc("{}")?)? == 125u64, "$$out wrote the collection")
 
     // ---- update ----
-    let one_updated = c.update_one(users, doc("{\"_id\":1}")?, doc("{\"$$set\":{\"age\":99}}")?, false)?
+    let one_updated = c.update_one(users, doc("{\"_id\":1}")?, doc("{\"$$set\":{\"age\":99}}")?)?
     expect(one_updated.matched == 1u64 && one_updated.modified == 1u64, "update_one")
-    let many = c.update_many(users, doc("{\"city\":\"Lima\"}")?, doc("{\"$$inc\":{\"age\":1}}")?, false)?
+    let many = c.update_many(users, doc("{\"city\":\"Lima\"}")?, doc("{\"$$inc\":{\"age\":1}}")?)?
     expect(many.matched == 126u64 && many.modified == 126u64, "update_many")
-    let upsert = c.update_one(users, doc("{\"_id\":1000}")?, doc("{\"$$set\":{\"name\":\"new\"}}")?, true)?
+    let upsert = c.update_one(users, doc("{\"_id\":1000}")?, doc("{\"$$set\":{\"name\":\"new\"}}")?, mongo.UpdateOneOptions { upsert: true })?
     expect(upsert.matched == 0u64 && upsert.upserted_id is .Some(v) && v == mongo.bson.Value.Int32(1000), "upsert")
-    let replaced = c.replace_one(users, doc("{\"_id\":1000}")?, doc("{\"name\":\"replaced\"}")?, false)?
+    let replaced = c.replace_one(users, doc("{\"_id\":1000}")?, doc("{\"name\":\"replaced\"}")?)?
     expect(replaced.modified == 1u64, "replace_one")
     expect(c.find_one(users, doc("{\"_id\":1000}")?)? is .Some(d) && d == doc("{\"_id\":1000,\"name\":\"replaced\"}")?, "replace_one kept _id")
 
@@ -101,12 +101,12 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
 
     // ---- errors ----
     let dup: Vec<mongo.bson.Document> = [doc("{\"_id\":2}")?, doc("{\"_id\":5000}")?, doc("{\"_id\":4}")?]
-    let rejected = try c.insert_many(users, move dup, false)
+    let rejected = try c.insert_many(users, move dup, mongo.InsertManyOptions { ordered: false })
     if rejected is .Err(e) {
         std.sys.Stdio.eprintln("     $e")
         expect(e is .Write { errors, result } && errors.len() == 2u64 && errors[0].index == 0u64 && errors[1].index == 2u64 && errors[0].code == 11000i32 && result.inserted == 1u64, "unordered insert reports each duplicate")
     } else { expect(false, "duplicates were accepted") }
-    let bad_update = try c.update_one(users, doc("{}")?, doc("{\"name\":\"x\"}")?, false)
+    let bad_update = try c.update_one(users, doc("{}")?, doc("{\"name\":\"x\"}")?)
     expect(bad_update is .Err(e) && e is .InvalidArgument { .. }, "an update without operators is refused")
     let bad_query = try c.find(users, doc("{\"$$nope\":1}")?, mongo.FindOptions {})
     match move bad_query {
@@ -118,7 +118,7 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
     let queue = mongo.Collection.of("blood_examples", "queue")
     let _ = c.delete_many(queue, doc("{}")?)?
     let tasks: Vec<mongo.bson.Document> = [doc("{\"_id\":1,\"state\":\"new\",\"tags\":[1,5,9]}")?, doc("{\"_id\":2,\"state\":\"new\",\"tags\":[]}")?]
-    let _ = c.insert_many(queue, move tasks, true)?
+    let _ = c.insert_many(queue, move tasks)?
     let newest = c.find_one_and_update(queue, doc("{\"state\":\"new\"}")?, doc("{\"$$set\":{\"state\":\"taken\"}}")?, mongo.FindOneAndUpdateOptions { sort: .Some(doc("{\"_id\":-1}")?) })?
     expect(newest is .Some(d) && d == doc("{\"_id\":2,\"state\":\"new\",\"tags\":[]}")?, "find_one_and_update returns the document before")
     let filtered = c.find_one_and_update(queue, doc("{\"_id\":1}")?, doc("{\"$$set\":{\"tags.$$[big]\":0}}")?, mongo.FindOneAndUpdateOptions { return_document: .After, array_filters: [doc("{\"big\":{\"$$gt\":4}}")?], projection: .Some(doc("{\"tags\":1,\"_id\":0}")?) })?
@@ -135,6 +135,50 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
     expect(c.find_one_and_delete(queue, doc("{\"_id\":1}")?, mongo.FindOneAndDeleteOptions {})? is .None, "and nothing the second time")
     let clash = try c.find_one_and_update(queue, doc("{\"state\":\"nope\"}")?, doc("{\"$$set\":{\"_id\":2}}")?, mongo.FindOneAndUpdateOptions { upsert: true })
     expect(clash is .Err(e) && e is .Command { code, .. } && code == 11000i32, "a duplicate key is a command error")
+
+    // ---- options ----
+    let places = mongo.Collection.of("blood_examples", "places")
+    let _ = c.command("blood_examples", doc("{\"drop\":\"places\"}")?)?
+    let rows: Vec<mongo.bson.Document> = [doc("{\"_id\":1,\"name\":\"ana\",\"n\":5}")?, doc("{\"_id\":2,\"name\":\"ANA\",\"n\":7}")?, doc("{\"_id\":3,\"name\":\"bob\",\"n\":9}")?]
+    let _ = c.insert_many(places, move rows, mongo.InsertManyOptions { comment: .Some(mongo.bson.Value.String("c-insert")) })?
+    let _ = c.command("blood_examples", doc("{\"createIndexes\":\"places\",\"indexes\":[{\"key\":{\"n\":1},\"name\":\"by_n\"}]}")?)?
+    let caseless: Option<mongo.bson.Document> = .Some(doc("{\"locale\":\"en\",\"strength\":2}")?)
+    let ana = doc("{\"name\":\"ana\"}")?
+    expect(c.count_documents(places, ana)? == 1u64 && c.count_documents(places, ana, mongo.CountOptions { collation: caseless.clone() })? == 2u64, "collation on count_documents")
+    expect(c.count_documents(places, doc("{}")?, mongo.CountOptions { skip: 1, limit: 1 })? == 1u64, "skip and limit on count_documents")
+    expect(c.distinct(places, "name", doc("{}")?, mongo.DistinctOptions { collation: caseless.clone(), hint: .Some(mongo.Hint.Keys { keys: doc("{\"n\":1}")? }) })?.len() == 2u64, "collation and hint on distinct")
+
+    // Start the profiler empty, so a second run finds only its own entries.
+    let _ = c.command("blood_examples", doc("{\"profile\":0}")?)?
+    let _ = c.command("blood_examples", doc("{\"drop\":\"system.profile\"}")?)?
+    let _ = c.command("blood_examples", doc("{\"profile\":2}")?)?
+    let above: Option<mongo.bson.Document> = .Some(doc("{\"min\":6}")?)
+    let filter = doc("{\"$$expr\":{\"$$gt\":[\"$$n\",\"$$$$min\"]}}")?
+    let walk = c.find(places, filter, mongo.FindOptions { variables: above.clone(), comment: .Some(mongo.bson.Value.String("c-find")), hint: .Some(mongo.Hint.Name { name: "by_n" }), batch_size: 1, max_time_ms: 5000 })?
+    defer walk.close(mut c)
+    expect(walk.all(mut c)?.len() == 2u64, "variables, hint and batches on find")
+    let seen = c.count_documents(mongo.Collection.of("blood_examples", "system.profile"), doc("{\"command.comment\":\"c-find\",\"op\":\"query\",\"planSummary\":\"IXSCAN { n: 1 }\"}")?)?
+    expect(seen == 1u64, "the server used the hinted index")
+    let more = c.count_documents(mongo.Collection.of("blood_examples", "system.profile"), doc("{\"command.comment\":\"c-find\",\"op\":\"getmore\"}")?)?
+    expect(more >= 1u64, "getMore carries the comment")
+    let _ = c.command("blood_examples", doc("{\"profile\":0}")?)?
+
+    let one_of = c.find_one(places, doc("{}")?, mongo.FindOneOptions { sort: .Some(doc("{\"n\":-1}")?), projection: .Some(doc("{\"_id\":0,\"name\":1}")?) })?
+    expect(one_of is .Some(d) && d == doc("{\"name\":\"bob\"}")?, "sort and projection on find_one")
+
+    let step: Vec<mongo.bson.Document> = [doc("{\"$$set\":{\"twice\":{\"$$multiply\":[\"$$n\",2]}}}")?]
+    expect(c.update_many(places, doc("{}")?, step)?.modified == 3u64, "a pipeline update")
+    expect(c.find_one(places, doc("{\"_id\":3,\"twice\":18}")?)? is .Some(_), "the pipeline computed from the document")
+    let bumped = c.update_one(places, doc("{}")?, doc("{\"$$set\":{\"top\":true}}")?, mongo.UpdateOneOptions { sort: .Some(doc("{\"n\":-1}")?) })?
+    expect(bumped.modified == 1u64 && c.find_one(places, doc("{\"_id\":3,\"top\":true}")?)? is .Some(_), "sort on update_one")
+    let taken = c.find_one_and_update(places, filter.clone(), doc("{\"$$inc\":{\"n\":100}}")?, mongo.FindOneAndUpdateOptions { variables: above.clone(), sort: .Some(doc("{\"n\":1}")?), hint: .Some(mongo.Hint.Name { name: "by_n" }), return_document: .After, max_time_ms: 5000 })?
+    expect(taken is .Some(d) && d.get_view("_id") is .Some(id) && id.to_owned() == mongo.bson.Value.Int32(2), "variables, sort and hint on find_one_and_update")
+    expect(c.delete_many(places, ana, mongo.DeleteManyOptions { collation: caseless.clone() })?.deleted == 2u64, "collation on delete_many")
+    let missing = try c.find_one(places, doc("{}")?, mongo.FindOneOptions { hint: .Some(mongo.Hint.Name { name: "no_such_index" }) })
+    expect(missing is .Err(e) && e is .Command { .. }, "an unknown hint is refused by the server")
+    let slow = try c.find_one(places, doc("{\"$$where\":\"sleep(200) || true\"}")?, mongo.FindOneOptions { max_time_ms: 10 })
+    if slow is .Err(e) { std.sys.Stdio.eprintln("     $e") }
+    expect(slow is .Err(e) && e is .Command { code, .. } && code == 50i32, "a query over max_time_ms fails with code 50")
 
     c.ping()?
     expect(true, "the connection is still usable")

@@ -20,9 +20,7 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] Connection follow-ups: integration tests against a real server in CI, and investigate reads of
       very large replies: 116 MB from Atlas took 20.6 s against 15.7 s for `mongosh` (one sample). A
       poller is opened for every wait, which may be why.
-- [ ] CRUD options still missing, next up: collation, hint, `let`, comment, `maxTimeMS` and pipeline
-      updates, across all operations.
-- [ ] CRUD still missing: array filters on `update_one`/`update_many`, bypass of validation, a write
+- [ ] CRUD still missing: bypass of validation, a write
       concern and read preference per call, `bulkWrite`, database-level `aggregate`, `explain`.
       `command` covers them meanwhile.
 - [ ] Logical sessions (`lsid`): needed for transactions and retryable writes.

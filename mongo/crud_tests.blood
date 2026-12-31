@@ -95,7 +95,7 @@ priv fn insert_session(n: u64, ordered: bool, move replies: Vec<str>) -> str
         match move opened {
             .Ok(c) => {
                 provide { mongo.bson.ObjectIds.Sequential } {
-                    let r = try c.insert_many(Collection.of("db", "c"), docs(n), ordered)
+                    let r = try c.insert_many(Collection.of("db", "c"), docs(n), InsertManyOptions { ordered })
                     report.push(inserted(r))
                 }
                 c.close()
@@ -237,10 +237,10 @@ test "crud: invalid writes are refused before anything is sent" {
             match move opened {
                 .Ok(c) => {
                     let coll = Collection.of("db", "c")
-                    let a = try c.insert_many(coll, [], true)
-                    let b = try c.update_one(coll, parse("{}"), parse("{\"name\":1}"), false)
-                    let d = try c.update_one(coll, parse("{}"), parse("{}"), false)
-                    let e = try c.replace_one(coll, parse("{}"), parse("{\"$$set\":{}}"), false)
+                    let a = try c.insert_many(coll, [])
+                    let b = try c.update_one(coll, parse("{}"), parse("{\"name\":1}"))
+                    let d = try c.update_one(coll, parse("{}"), parse("{}"))
+                    let e = try c.replace_one(coll, parse("{}"), parse("{\"$$set\":{}}"))
                     if a is .Err(x) && x is .InvalidArgument { .. } { report.push("a") }
                     if b is .Err(x) && x is .InvalidArgument { .. } { report.push("b") }
                     if d is .Err(x) && x is .InvalidArgument { .. } { report.push("d") }
@@ -250,7 +250,7 @@ test "crud: invalid writes are refused before anything is sent" {
                     for _ in 0..25u64 { let copy = huge.clone()
                                         huge.push(copy) }
                     let big = mongo.bson.Document.new().with("s", mongo.bson.Value.String(huge))
-                    let h = try c.insert_many(coll, [parse("{}"), big], true)
+                    let h = try c.insert_many(coll, [parse("{}"), big])
                     if h is .Err(x) && x is .Wire { .. } { report.push("h") }
                     c.close()
                 }

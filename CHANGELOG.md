@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+Options on every operation.
+
+### Changed (breaking)
+- `update_one`, `update_many` and `replace_one` no longer take `upsert` as an argument, nor
+  `insert_many` `ordered`. Both moved into the options:
+
+  | Before | Now |
+  |---|---|
+  | `c.update_one(coll, filter, change, false)` | `c.update_one(coll, filter, change)` |
+  | `c.update_one(coll, filter, change, true)` | `c.update_one(coll, filter, change, mongo.UpdateOneOptions { upsert: true })` |
+  | `c.insert_many(coll, documents, true)` | `c.insert_many(coll, documents)` |
+  | `c.insert_many(coll, documents, false)` | `c.insert_many(coll, documents, mongo.InsertManyOptions { ordered: false })` |
+
+- `AggregateOptions` is no longer `Copy`.
+
+### Added
+- `mongo`: an optional options argument on every CRUD operation, with `collation`, `hint`,
+  `variables` (the server's `let`), `comment` and `max_time_ms` where the server accepts them.
+- `mongo`: `sort` and `array_filters` on updates, `skip` and `limit` on `count_documents`.
+- `mongo`: `update_one`, `update_many` and `find_one_and_update` accept an aggregation pipeline.
+- A cursor repeats its `comment` on every `getMore`.
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed
