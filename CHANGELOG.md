@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-31
+
+Change streams.
+
+### Added
+- `mongo`: change streams. `watch` on `Collection`, `Database` and `Client`, with `ChangeStream`,
+  `ChangeEvent`, `WatchOptions` and `FullDocument`, resuming by itself after a passing failure.
+
 ## [0.11.0] - 2026-12-31
 
 Several writes at once, and read and write concerns.

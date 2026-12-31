@@ -1,0 +1,440 @@
+/// Change streams: being told of the writes to a collection, a database or the whole deployment as
+/// they happen. They need a replica set or a sharded cluster, MongoDB 4.0 or later.
+namespace mongo
+
+/// What the event of an update carries besides the fields that changed.
+@derive(Copy, Eq)
+pub enum FullDocument {
+    /// Only inserts and replacements carry the document.
+    Default,
+    /// Read the document again for updates: it may already hold later changes.
+    UpdateLookup,
+    /// The document as the update left it, if the collection keeps post-images.
+    WhenAvailable,
+    /// The same, failing the stream if it is not there.
+    Required,
+}
+
+/// Options of `watch`.
+pub struct WatchOptions {
+    /// Stages applied to the events on the server, such as `$$match` on `operationType`. They must
+    /// keep `_id`, which is what the stream resumes from.
+    pub pipeline: Vec<mongo.bson.Document> = [],
+    pub full_document: FullDocument = .Default,
+    /// Go on after the event of this token, from [[ChangeStream.resume_token]].
+    pub resume_after: Option<mongo.bson.Document> = .None,
+    /// The same, also for the token of the event that ended an earlier stream.
+    pub start_after: Option<mongo.bson.Document> = .None,
+    /// How long the server waits for a change before answering that there is none. `0` leaves it to
+    /// the server, about a second.
+    pub max_await_time_ms: u64 = 0,
+}
+
+/// One change. `T` is the type of the collection watched.
+pub struct ChangeEvent<T> {
+    /// `insert`, `update`, `replace`, `delete`, `drop`, `invalidate` and so on.
+    pub operation: str,
+    pub database: str,
+    pub collection: str,
+    /// The `_id`, and the shard key, of the document changed.
+    pub document_key: Option<mongo.bson.Document>,
+    /// The document after the change, when the event carries it: see [[FullDocument]].
+    pub full_document: Option<T>,
+    /// The fields an update set, and those it removed.
+    pub updated_fields: Option<mongo.bson.Document>,
+    pub removed_fields: Vec<str>,
+    /// The whole event as the server sent it.
+    pub raw: mongo.bson.Document,
+}
+
+/// Changes as they happen. `linear`: close it. It keeps a connection of the pool until then.
+pub linear struct ChangeStream<T> {
+    priv client: view Client,
+    /// What is watched: its database, the collection or `""`, and the concern to read with.
+    priv names: Namespace,
+    priv everything: bool,
+    priv pipeline: Vec<mongo.bson.Document>,
+    priv full_document: FullDocument,
+    priv max_await_time_ms: u64,
+    /// Holds the connection and session of the cursor. It is empty once the stream has failed.
+    priv own: std.sync.Channel<Kept>,
+    priv id: i64,
+    /// The collection `getMore` names, as the server told it.
+    priv cursor_name: str,
+    priv batch: Vec<mongo.bson.Document>,
+    priv at: u64,
+    /// The token after the whole batch.
+    priv after_batch: Option<mongo.bson.Document>,
+    priv token: Option<mongo.bson.Document>,
+    /// Started with `start_after` and no event seen yet.
+    priv after_start: bool,
+    /// Where to start again when there is no token.
+    priv operation_time: Option<mongo.bson.Value>,
+    priv dead: bool,
+}
+
+priv const CURSOR_NOT_FOUND: i32 = 43i32;
+
+priv fn full_document_name(wanted: FullDocument) -> str {
+    match wanted {
+        .Default => "",
+        .UpdateLookup => "updateLookup",
+        .WhenAvailable => "whenAvailable",
+        .Required => "required",
+    }
+}
+
+/// The codes worth opening the stream again for, before the server labelled them (MongoDB 4.4).
+priv fn old_resumable(code: i32) -> bool {
+    lost_primary(code.to_i64()) || code == 6i32 || code == 7i32 || code == 63i32 || code == 89i32
+        || code == 133i32 || code == 150i32 || code == 234i32 || code == 262i32 || code == 9001i32
+        || code == 13388i32
+}
+
+priv fn resumable(error: Error, labels: Vec<str>, wire_version: i32) -> bool {
+    match error {
+        .Net { .. } => true,
+        .Broken => true,
+        .Command { code, .. } => code == CURSOR_NOT_FOUND
+            || (if wire_version >= 9i32 { has_label(labels, "ResumableChangeStreamError") } else { old_resumable(code) }),
+        _ => false,
+    }
+}
+
+priv fn subdocument(d: mongo.bson.Document, key: str) -> Option<mongo.bson.Document> {
+    if d.get_view(key) is .Some(found) {
+        if found.to_owned() is .Document(inner) { return Option.Some(inner.clone()) }
+    }
+    Option.None
+}
+
+/// The stage that opens the stream, from the start or from where it was.
+priv fn stage(s_full: FullDocument, everything: bool, start_after: Option<mongo.bson.Document>, resume_after: Option<mongo.bson.Document>, operation_time: Option<mongo.bson.Value>) -> mongo.bson.Document {
+    let options = mongo.bson.Document.new()
+    if s_full != FullDocument.Default { options = options.with("fullDocument", mongo.bson.Value.String(full_document_name(s_full))) }
+    options = with_document(move options, "resumeAfter", resume_after)
+    options = with_document(move options, "startAfter", start_after)
+    if operation_time is .Some(time) { options = options.with("startAtOperationTime", time.clone()) }
+    if everything { options = options.with("allChangesForCluster", mongo.bson.Value.Bool(true)) }
+    mongo.bson.Document.new().with("$$changeStream", mongo.bson.Value.Document(options))
+}
+
+priv fn watch_command(names: Namespace, first: mongo.bson.Document, pipeline: Vec<mongo.bson.Document>) -> mongo.bson.Document {
+    let stages: Vec<mongo.bson.Document> = [first.clone()]
+    for s in pipeline { stages.push(s.clone()) }
+    let target: mongo.bson.Value = if names.name == "" { mongo.bson.Value.Int32(1) } else { mongo.bson.Value.String(names.name.clone()) }
+    mongo.bson.Document.new()
+        .with("aggregate", target)
+        .with("pipeline", array_of_documents(stages))
+        .with("cursor", mongo.bson.Value.Document(mongo.bson.Document.new()))
+}
+
+/// Takes in the batch under `key` of a reply.
+priv fn ChangeStream.load<T: mongo.bson.Bson>(mut s: ChangeStream<T>, reply: mongo.bson.Document, key: str) -> () fails { Error } {
+    let cursor = subdocument(reply, "cursor") ?? fail Error.Unexpected { reason: "the reply has no cursor" }
+    let id = number(cursor, "id") ?? fail Error.Unexpected { reason: "the cursor has no id" }
+    let found = cursor.get_view(key) ?? fail Error.Unexpected { reason: "the cursor has no batch" }
+    let events: Vec<mongo.bson.Document> = []
+    match found.to_owned() {
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Document(d) => events.push(d.clone()),
+                    _ => fail Error.Unexpected { reason: "a batch item is not a document" },
+                }
+            }
+        }
+        _ => fail Error.Unexpected { reason: "the batch is not an array" },
+    }
+    let full: str = text(cursor, "ns")
+    let dot: Option<u64> = try full.find(".")
+    if dot is .Some(at) { s.cursor_name = full[(at + 1u64)..full.len()].clone() }
+    s.id = id
+    s.after_batch = subdocument(cursor, "postBatchResumeToken")
+    s.batch = events
+    s.at = 0u64
+    if s.batch.len() == 0u64 && s.after_batch is .Some(_) { s.token = s.after_batch.clone() }
+}
+
+/// Sends the `aggregate` that opens the cursor, on a connection and session the stream keeps.
+priv fn ChangeStream.open<T: mongo.bson.Bson>(mut s: ChangeStream<T>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let start_after: Option<mongo.bson.Document> = if s.after_start { s.token.clone() } else { Option.None }
+    let resume_after: Option<mongo.bson.Document> = if s.after_start { Option.None } else { s.token.clone() }
+    let operation_time: Option<mongo.bson.Value> = if s.token is .Some(_) { Option.None } else { s.operation_time.clone() }
+    let first = stage(s.full_document, s.everything, start_after, resume_after, operation_time)
+    let command = watch_command(s.names, first, s.pipeline)
+    let names = s.names.clone()
+    let held: Held<mongo.bson.Document> = s.client.run_held(Kind.Read, { mut x => try run_command(mut x, names.database, with_read_concern(x, command.clone(), names), []) })?
+    let Held { value: reply, lease, session } = move held
+    keep(s.own, Kept { lease, session })
+    let loaded: Result<(), Error> = try s.load(reply, "firstBatch")
+    if loaded is .Err(e) { fail ClientError.Failed { error: e.clone() } }
+    // With no token to go on from, the time the stream started is what keeps it from missing events.
+    if s.token is .None && s.operation_time is .None && s.batch.len() == 0u64 {
+        if reply.get_view("operationTime") is .Some(time) { s.operation_time = Option.Some(time.to_owned()) }
+    }
+}
+
+/// Tells the server to drop the cursor, if it may still have it, and gives the connection back.
+priv fn ChangeStream.release<T: mongo.bson.Bson>(mut s: ChangeStream<T>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let held: Result<Kept, std.sync.TryRecvError> = s.own.try_recv()
+    match move held {
+        .Ok(kept) => {
+            let Kept { lease, session } = move kept
+            let Lease { connection, generation } = move lease
+            if s.id != 0i64 {
+                let command = mongo.bson.Document.new()
+                    .with("killCursors", mongo.bson.Value.String(s.cursor_name.clone()))
+                    .with("cursors", mongo.bson.Value.Array([mongo.bson.Value.Int64(s.id)]))
+                // A failure does not matter: the server drops idle cursors itself.
+                let _killed: Result<mongo.bson.Document, Error> = try run_command(mut connection, s.names.database, command, [])
+            }
+            s.client.learn_cluster_time(connection.cluster_time)
+            connection.stamp = Option.None
+            s.client.check_in(Lease { connection, generation })
+            put_session(s.client.sessions, move session)
+        }
+        .Err(_) => {}
+    }
+    s.id = 0i64
+}
+
+/// What one `getMore` found.
+priv struct Fetch {
+    error: Option<Error>,
+    again: bool,
+}
+
+/// Asks the server for the next batch on the stream's connection.
+priv fn ChangeStream.get_more<T: mongo.bson.Bson>(mut s: ChangeStream<T>, mut x: Connection) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let command = mongo.bson.Document.new()
+        .with("getMore", mongo.bson.Value.Int64(s.id))
+        .with("collection", mongo.bson.Value.String(s.cursor_name.clone()))
+    command = with_time_limit(move command, s.max_await_time_ms)
+    // The server may hold the answer that long, on top of the time any command is given.
+    let patience = x.timeout_ms
+    if patience > 0u64 { x.timeout_ms = std.u64.saturating_add(patience, s.max_await_time_ms) }
+    let answered: Result<mongo.bson.Document, Error> = try run_command(mut x, s.names.database, command, [])
+    x.timeout_ms = patience
+    match answered {
+        .Ok(reply) => s.load(reply, "nextBatch")?,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn ChangeStream.fetch<T: mongo.bson.Bson>(mut s: ChangeStream<T>) -> Fetch
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let held: Result<Kept, std.sync.TryRecvError> = s.own.try_recv()
+    match move held {
+        .Ok(kept) => {
+            let Kept { lease, session } = move kept
+            let got: Result<(), Error> = try s.get_more(mut lease.connection)
+            let out: Fetch = match got {
+                .Ok(_) => Fetch { error: Option.None, again: false },
+                .Err(e) => {
+                    if e is .Net { error } {
+                        session.dirty = true
+                        if error != NetError.TimedOut { s.client.forget_connections() }
+                    }
+                    Fetch { error: Option.Some(e.clone()), again: resumable(e, lease.connection.labels, lease.connection.server.max_wire_version) }
+                }
+            }
+            keep(s.own, Kept { lease, session })
+            out
+        }
+        .Err(_) => Fetch { error: Option.Some(Error.InvalidArgument { reason: "the stream has no connection" }), again: false },
+    }
+}
+
+/// The next buffered event, moving the resume token to it.
+priv fn ChangeStream.pop<T: mongo.bson.Bson>(mut s: ChangeStream<T>) -> Option<mongo.bson.Document> fails { ClientError } {
+    if s.at >= s.batch.len() { return Option.None }
+    let event = s.batch[s.at].clone()
+    s.at = s.at + 1u64
+    let own: Option<mongo.bson.Document> = subdocument(event, "_id")
+    if own is .None {
+        s.dead = true
+        fail ClientError.Failed { error: Error.Unexpected { reason: "an event has no resume token: the pipeline must keep _id" } }
+    }
+    s.token = if s.at == s.batch.len() && s.after_batch is .Some(_) { s.after_batch.clone() } else { own }
+    s.after_start = false
+    Option.Some(event)
+}
+
+/// One event if it is already here or one request brings it, opening the stream again if the last
+/// request failed for a passing reason.
+priv fn ChangeStream.advance<T: mongo.bson.Bson>(mut s: ChangeStream<T>) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    if s.dead { return Option.None }
+    if s.at < s.batch.len() { return s.pop()? }
+    // The server closed it, as after the collection is dropped.
+    if s.id == 0i64 { return Option.None }
+    let found = s.fetch()
+    if found.error is .Some(error) {
+        if !found.again {
+            s.dead = true
+            fail ClientError.Failed { error: error.clone() }
+        }
+        s.release()
+        let reopened: Result<(), ClientError> = try s.open()
+        if reopened is .Err(e) {
+            s.dead = true
+            fail e.clone()
+        }
+    }
+    s.pop()?
+}
+
+priv fn name_in(event: mongo.bson.Document, key: str) -> str {
+    let ns = subdocument(event, "ns") ?? return ""
+    text(ns, key)
+}
+
+priv fn event_of<T: mongo.bson.Bson>(raw: mongo.bson.Document) -> ChangeEvent<T> fails { ClientError } {
+    let full: Option<T> = Option.None
+    if subdocument(raw, "fullDocument") is .Some(document) { full = Option.Some(decoded<T>(document)?) }
+    let updated: Option<mongo.bson.Document> = Option.None
+    let removed: Vec<str> = []
+    if subdocument(raw, "updateDescription") is .Some(change) {
+        updated = subdocument(change, "updatedFields")
+        if change.get_view("removedFields") is .Some(found) {
+            if found.to_owned() is .Array(items) {
+                for item in items { if item is .String(name) { removed.push(name.clone()) } }
+            }
+        }
+    }
+    ChangeEvent {
+        operation: text(raw, "operationType"),
+        database: name_in(raw, "db"),
+        collection: name_in(raw, "coll"),
+        document_key: subdocument(raw, "documentKey"),
+        full_document: move full,
+        updated_fields: updated,
+        removed_fields: removed,
+        raw: raw.clone(),
+    }
+}
+
+/// The next change, waiting for one as long as it takes. `None` once the server has closed the
+/// stream, as after the collection is dropped.
+///
+/// A network failure or a change of primary opens the stream again from the last change seen. An
+/// event that cannot be read as `T` fails the call, and the stream goes on with the one after it.
+pub fn ChangeStream.next<T: mongo.bson.Bson>(mut s: ChangeStream<T>) -> Option<ChangeEvent<T>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    while true {
+        let found: Option<mongo.bson.Document> = s.advance()?
+        if found is .Some(raw) { return Option.Some(event_of<T>(raw)?) }
+        if s.dead || s.id == 0i64 { break }
+    }
+    Option.None
+}
+
+/// The next change if there is one, asking the server at most once. `None` also means there is
+/// none yet: see [[ChangeStream.alive]].
+pub fn ChangeStream.try_next<T: mongo.bson.Bson>(mut s: ChangeStream<T>) -> Option<ChangeEvent<T>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let found: Option<mongo.bson.Document> = s.advance()?
+    if found is .Some(raw) { return Option.Some(event_of<T>(raw)?) }
+    Option.None
+}
+
+/// Whether more changes can still come.
+pub fn ChangeStream.alive<T: mongo.bson.Bson>(s: ChangeStream<T>) -> bool {
+    !s.dead && (s.id != 0i64 || s.at < s.batch.len())
+}
+
+/// Where the stream is: give it to `WatchOptions.resume_after` to go on from there, even from
+/// another run of the program. Store it after handling an event, and be ready to see that event
+/// again.
+pub fn ChangeStream.resume_token<T: mongo.bson.Bson>(s: ChangeStream<T>) -> Option<mongo.bson.Document> {
+    s.token.clone()
+}
+
+/// Releases the cursor and its connection.
+pub fn ChangeStream.close<T: mongo.bson.Bson>(move s: ChangeStream<T>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    s.release()
+    let ChangeStream { client, names, everything, pipeline, full_document, max_await_time_ms, own, id, cursor_name, batch, at, after_batch, token, after_start, operation_time, dead } = move s
+    std.sync.Channel.close(own)
+    std.sync.Channel.close_drain(move own) { move kept => discard_kept(move kept) }
+}
+
+priv fn Client.start_watch<T: mongo.bson.Bson>(c: Client, names: Namespace, everything: bool, options: WatchOptions) -> ChangeStream<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    if c.in_transaction() {
+        fail ClientError.Failed { error: Error.InvalidArgument { reason: "a change stream cannot be opened in a transaction" } }
+    }
+    let pipeline: Vec<mongo.bson.Document> = []
+    for p in options.pipeline { pipeline.push(p.clone()) }
+    let after_start: bool = options.start_after is .Some(_)
+    let token: Option<mongo.bson.Document> = if after_start { options.start_after.clone() } else { options.resume_after.clone() }
+    let s: ChangeStream<T> = ChangeStream {
+        client: c,
+        names: names.clone(),
+        everything,
+        pipeline,
+        full_document: options.full_document,
+        max_await_time_ms: options.max_await_time_ms,
+        own: std.sync.Channel.new(1u64),
+        id: 0i64,
+        cursor_name: "",
+        batch: [],
+        at: 0u64,
+        after_batch: Option.None,
+        token,
+        after_start,
+        operation_time: Option.None,
+        dead: false,
+    }
+    let opened: Result<(), ClientError> = try s.open()
+    if opened is .Err(e) {
+        s.close()
+        fail e.clone()
+    }
+    move s
+}
+
+/// The changes to this collection from now on.
+pub fn Collection.watch<T: mongo.bson.Bson>(coll: Collection<T>, options: WatchOptions = WatchOptions {}) -> ChangeStream<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.client.start_watch(coll.names.clone(), false, options)?
+}
+
+/// The changes to every collection of the database.
+pub fn Database.watch(d: Database, options: WatchOptions = WatchOptions {}) -> ChangeStream<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let names = Namespace { database: d.name.clone(), name: "", read_concern: d.read_concern.clone() }
+    d.client.start_watch(names, false, options)?
+}
+
+/// The changes to every database but `admin`, `local` and `config`.
+pub fn Client.watch(c: Client, options: WatchOptions = WatchOptions {}) -> ChangeStream<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let names = Namespace { database: "admin", name: "", read_concern: c.read_concern.clone() }
+    c.start_watch(names, true, options)?
+}

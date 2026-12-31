@@ -24,7 +24,8 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       database-level `aggregate`, `explain`.
       `command` covers them meanwhile.
 - [ ] Explicit sessions, causal consistency and manual `commit` / `abort`.
-- [ ] Change streams (`watch`).
+- [ ] Change streams: `full_document_before_change`, `start_at_operation_time`,
+      `show_expanded_events`, and a way to cancel a waiting `next` from another task.
 - [ ] Read preference in `with_options`: reading from secondaries needs server selection and
       connections to several members.
 - [ ] `bulk_write`: update pipelines.
@@ -40,7 +41,7 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] TLS follow-ups: client certificates (X.509), TLS 1.2 if a server needs it (`tls` has only
       1.3), and a test against MongoDB Atlas.
 - [ ] Wire compression (snappy, zstd) and OP_COMPRESSED.
-- [ ] Change streams, GridFS, aggregation helpers, index management.
+- [ ] GridFS and aggregation helpers.
 - [ ] Server selection and sharded clusters. Retries and transactions were only tested against a replica
       set. Each attempt of a transaction keeps one connection, but a commit sent again may reach
       another `mongos`.

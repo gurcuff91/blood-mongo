@@ -1,0 +1,345 @@
+/// Change streams against a scripted server that can drop connections.
+namespace mongo
+
+/// Plays one list of replies per connection, `""` dropping it, and returns every command in full,
+/// after the number of its connection.
+priv fn stream_server(listener: std.os.Fd, sessions: Vec<Vec<str>>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let seen: Vec<str> = []
+    let connection: u64 = 1u64
+    for replies in sessions {
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+        match move accepted {
+            .Some(fd) => {
+                let ready = try std.sys.Net.set_nonblocking(fd, true)
+                let t = Transport.plain(move fd)
+                defer t.close()
+                if ready is .Ok(_) {
+                    // Spare answers for `killCursors` and `endSessions`.
+                    let script: Vec<str> = []
+                    for r in replies { script.push(r.clone()) }
+                    script.push("{\"ok\":1}")
+                    script.push("{\"ok\":1}")
+                    for reply in script {
+                        let got: Option<Vec<u8>> = try t.receive(WireLimits.standard(), deadline_after(2_000u64))
+                        let raw: Vec<u8> = got ?? break
+                        let decoded: Option<Received> = try Received.decode(raw.view_of(), WireLimits.standard())
+                        let request = decoded ?? break
+                        if request.message.body.get_view("hello") is .None {
+                            seen.push("$connection ${request.message.body.to_relaxed_json()}")
+                        }
+                        if reply == "" { break }
+                        let m = Message { body: parse(reply) }
+                        let out: Vec<u8> = m.encode(1u32, request.header.request_id, WireLimits.standard()) ?? []
+                        let _ = try t.send(out.view_of(), deadline_after(2_000u64))
+                    }
+                }
+            }
+            .None => {}
+        }
+        connection = connection + 1u64
+    }
+    seen
+}
+
+@derive(mongo.bson.Bson)
+priv struct Pet {
+    @mongo.bson.Bson(rename: "_id")
+    id: i32,
+    name: str,
+}
+
+priv fn pets(client: Client) -> Collection<Pet> { client.db("db").collection("c") }
+
+/// An insert of the pet `id`, whose token is `{ "t": id }`.
+priv fn insert_event(id: u64) -> str {
+    "{\"_id\":{\"t\":${id}},\"operationType\":\"insert\",\"ns\":{\"db\":\"db\",\"coll\":\"c\"},\"documentKey\":{\"_id\":${id}},\"fullDocument\":{\"_id\":${id},\"name\":\"p${id}\"}}"
+}
+
+priv fn batch_reply(id: u64, key: str, items: str, extra: str) -> str {
+    "{\"ok\":1,\"cursor\":{\"id\":${id},\"ns\":\"db.c\",\"${key}\":[${items}]${extra}}}"
+}
+
+priv fn opened(items: str) -> str { batch_reply(5u64, "firstBatch", items, "") }
+
+priv fn more(items: str) -> str { batch_reply(5u64, "nextBatch", items, "") }
+
+priv fn after(token: u64) -> str { ",\"postBatchResumeToken\":{\"p\":${token}}" }
+
+priv fn event_line(event: Option<ChangeEvent<Pet>>) -> str {
+    if event is .Some(e) {
+        let name: str = if e.full_document is .Some(p) { p.name.clone() } else { "-" }
+        return "${e.operation}:${name}"
+    }
+    "none"
+}
+
+priv fn token_line(s: ChangeStream<Pet>) -> str {
+    if s.resume_token() is .Some(t) { return t.to_relaxed_json() }
+    "no token"
+}
+
+priv fn failure_line<T>(r: Result<T, ClientError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => "$e",
+    }
+}
+
+/// `n` calls to `next`, each written with the token after it.
+priv fn read_events(mut s: ChangeStream<Pet>, n: u64, mut out: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    for _ in 0..n {
+        let got: Result<Option<ChangeEvent<Pet>>, ClientError> = try s.next()
+        match move got {
+            .Ok(event) => out.push("${event_line(event)} ${token_line(s)}; "),
+            .Err(e) => out.push("$e; "),
+        }
+    }
+}
+
+priv fn watch_case(client: Client, what: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let out: str = ""
+    let all = pets(client)
+    if what == "database" {
+        let s = client.db("db").watch()?
+        s.close()
+        let w = client.watch()?
+        w.close()
+        return out
+    }
+    if what == "transaction" {
+        let done: Result<u64, ClientError> = try client.with_transaction({ => try {
+            let s = pets(client).watch()?
+            s.close()
+            1u64
+        } })
+        return failure_line(done)
+    }
+    let options = if what == "options" {
+        WatchOptions {
+            pipeline: [parse("{\"$$match\":{\"operationType\":\"insert\"}}")], full_document: .UpdateLookup,
+            resume_after: .Some(parse("{\"t\":0}")), max_await_time_ms: 250,
+        }
+    } else if what == "start after" {
+        WatchOptions { start_after: .Some(parse("{\"t\":0}")) }
+    } else {
+        WatchOptions {}
+    }
+    let s = all.watch(options)?
+    defer s.close()
+    if what == "try" {
+        for _ in 0..2u64 {
+            let got: Result<Option<ChangeEvent<Pet>>, ClientError> = try s.try_next()
+            match move got {
+                .Ok(event) => {
+                    let alive = s.alive()
+                    out.push("${event_line(event)} $alive ${token_line(s)}; ")
+                }
+                .Err(e) => out.push("$e; "),
+            }
+        }
+    } else if what == "fields" {
+        let got: Result<Option<ChangeEvent<Pet>>, ClientError> = try s.next()
+        match move got {
+            .Ok(event) => {
+                if event is .Some(e) {
+                    out.push("${e.operation} ${e.database}.${e.collection}")
+                    if e.document_key is .Some(k) { out.push(" ${k.to_relaxed_json()}") }
+                    if e.updated_fields is .Some(u) { out.push(" ${u.to_relaxed_json()}") }
+                    for name in e.removed_fields { out.push(" -$name") }
+                    if e.full_document is .None { out.push(" no document") }
+                }
+            }
+            .Err(e) => out.push("$e"),
+        }
+    } else {
+        let n: u64 = if what == "one" { 1u64 } else if what == "three" || what == "options" || what == "start after" { 3u64 } else { 2u64 }
+        read_events(mut s, n, mut out)
+    }
+    out
+}
+
+/// Runs one case on a client of one connection. Returns what it said, then what the server saw.
+priv fn watch_play(what: str, query: str, move sessions: Vec<Vec<str>>) -> (str, Vec<str>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let said: str = ""
+    let sent: Vec<str> = []
+    let scripted = sessions.len()
+    scope {
+        let server = fork { stream_server(listener, sessions) }
+        let uri = "mongodb://127.0.0.1:${port}/?maxPoolSize=1&serverSelectionTimeoutMS=1000${query}"
+        let connected: Result<Client, ClientError> = try Client.connect(uri, ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                let done: Result<str, ClientError> = try watch_case(client, what)
+                match done {
+                    .Ok(s) => said.push(s),
+                    .Err(e) => said.push("$e"),
+                }
+                client.close()
+            }
+            .Err(e) => { said.push("$e") }
+        }
+        for _ in 0..scripted {
+            let spare: Result<Transport, NetError> = try Transport.connect("127.0.0.1", port, deadline_after(1_000u64))
+            match move spare {
+                .Ok(t) => t.close(),
+                .Err(_) => {}
+            }
+        }
+        for line in server.join_ok() { sent.push(line.clone()) }
+    }
+    (said, sent)
+}
+
+priv fn has(sent: Vec<str>, at: u64, what: str) -> bool {
+    at < sent.len() && sent[at].contains(what)
+}
+
+test "watch: events come typed, and the token follows them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = batch_reply(5u64, "firstBatch", "", after(1u64))
+        let second = batch_reply(5u64, "nextBatch", "${insert_event(1u64)},${insert_event(2u64)}", after(9u64))
+        let (said, sent) = watch_play("three", "", [[RS, first, second, more(insert_event(3u64))]])?
+        // Inside a batch the token is the event's own, at its end the batch's.
+        assert said == "insert:p1 {\"t\":1}; insert:p2 {\"p\":9}; insert:p3 {\"t\":3}; "
+        assert has(sent, 0u64, "{\"aggregate\":\"c\",\"pipeline\":[{\"$$changeStream\":{}}],\"cursor\":{}")
+        assert has(sent, 1u64, "{\"getMore\":5,\"collection\":\"c\"") && !sent[1u64].contains("maxTimeMS")
+        assert has(sent, 3u64, "{\"killCursors\":\"c\",\"cursors\":[5]")
+    }
+}
+
+test "watch: its options go in the stage and on getMore" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (_, sent) = watch_play("options", "&readConcernLevel=majority", [[RS, opened(""), more("${insert_event(1u64)},${insert_event(2u64)},${insert_event(3u64)}")]])?
+        assert has(sent, 0u64, "[{\"$$changeStream\":{\"fullDocument\":\"updateLookup\",\"resumeAfter\":{\"t\":0}}},{\"$$match\":{\"operationType\":\"insert\"}}]")
+        assert has(sent, 0u64, "\"readConcern\":{\"level\":\"majority\"}") && !sent[0u64].contains("maxTimeMS")
+        assert has(sent, 1u64, "\"maxTimeMS\":250") && !sent[1u64].contains("readConcern")
+    }
+}
+
+test "watch: a lost connection opens it again after the last event seen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, sent) = watch_play("three", "", [
+            [RS, opened(""), more(insert_event(1u64)), ""],
+            [RS, opened(insert_event(2u64)), more(insert_event(3u64))],
+        ])?
+        assert said == "insert:p1 {\"t\":1}; insert:p2 {\"t\":2}; insert:p3 {\"t\":3}; "
+        assert has(sent, 3u64, "2 {\"aggregate\":\"c\",\"pipeline\":[{\"$$changeStream\":{\"resumeAfter\":{\"t\":1}}}]")
+        assert has(sent, 4u64, "2 {\"getMore\"")
+    }
+}
+
+test "watch: with no event yet it opens again from the time it started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let started = "{\"ok\":1,\"operationTime\":{\"$$timestamp\":{\"t\":7,\"i\":2}},\"cursor\":{\"id\":5,\"ns\":\"db.c\",\"firstBatch\":[]}}"
+        let (said, sent) = watch_play("one", "", [[RS, started, ""], [RS, opened(insert_event(1u64))]])?
+        assert said == "insert:p1 {\"t\":1}; "
+        assert has(sent, 2u64, "{\"$$changeStream\":{\"startAtOperationTime\":{\"$$timestamp\":{\"t\":7,\"i\":2}}}}")
+    }
+}
+
+test "watch: start_after is kept until an event is seen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, sent) = watch_play("start after", "", [
+            [RS, opened(""), ""],
+            [RS, opened(""), more(insert_event(1u64)), ""],
+            [RS, opened("${insert_event(2u64)},${insert_event(3u64)}")],
+        ])?
+        assert said == "insert:p1 {\"t\":1}; insert:p2 {\"t\":2}; insert:p3 {\"t\":3}; "
+        assert has(sent, 0u64, "{\"startAfter\":{\"t\":0}}")
+        assert has(sent, 2u64, "{\"startAfter\":{\"t\":0}}")
+        assert has(sent, 5u64, "{\"resumeAfter\":{\"t\":1}}") && !sent[5u64].contains("startAfter")
+    }
+}
+
+test "watch: which failures open it again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let labelled = "{\"ok\":0,\"code\":1,\"codeName\":\"X\",\"errmsg\":\"x\",\"errorLabels\":[\"ResumableChangeStreamError\"]}"
+        let gone = "{\"ok\":0,\"code\":43,\"codeName\":\"CursorNotFound\",\"errmsg\":\"x\"}"
+        for failure in [labelled, gone] {
+            // The cursor is killed and opened again on the same connection.
+            let (said, sent) = watch_play("one", "", [[RS, opened(""), failure.clone(), "{\"ok\":1}", opened(insert_event(1u64))]])?
+            assert said == "insert:p1 {\"t\":1}; "
+            assert has(sent, 2u64, "killCursors")
+        }
+        let stepped = "{\"ok\":0,\"code\":189,\"codeName\":\"PrimarySteppedDown\",\"errmsg\":\"x\"}"
+        let (fatal, _) = watch_play("one", "", [[RS, opened(""), stepped.clone()]])?
+        assert fatal.starts_with("ClientError.Failed { error: Error.Command { code: 189")
+        // Before MongoDB 4.4 there is no label: the code decides.
+        let (old, _) = watch_play("one", "", [[OLD_RS, opened(""), stepped.clone()], [OLD_RS, opened(insert_event(1u64))]])?
+        assert old == "insert:p1 {\"t\":1}; "
+    }
+}
+
+test "watch: a failure to open is not repeated by the stream, and it stays dead" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let refused = "{\"ok\":0,\"code\":40573,\"codeName\":\"Location40573\",\"errmsg\":\"only on replica sets\"}"
+        let (said, sent) = watch_play("one", "", [[RS, refused]])?
+        assert said.starts_with("ClientError.Failed { error: Error.Command { code: 40573")
+        assert sent.len() == 2u64
+        let denied = "{\"ok\":0,\"code\":13,\"codeName\":\"Unauthorized\",\"errmsg\":\"no\"}"
+        let (twice, _) = watch_play("try", "", [[RS, opened(""), denied]])?
+        assert twice.starts_with("ClientError.Failed { error: Error.Command { code: 13")
+        assert twice.ends_with("none false no token; ")
+    }
+}
+
+test "watch: try_next asks once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, sent) = watch_play("try", "", [[RS, opened(""), batch_reply(5u64, "nextBatch", "", after(4u64)), more(insert_event(1u64))]])?
+        assert said == "none true {\"p\":4}; insert:p1 true {\"t\":1}; "
+        assert has(sent, 1u64, "getMore") && has(sent, 2u64, "getMore") && has(sent, 3u64, "killCursors")
+    }
+}
+
+test "watch: the server closing it ends the stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let end = "{\"_id\":{\"t\":8},\"operationType\":\"invalidate\"}"
+        let (said, sent) = watch_play("two", "", [[RS, opened(""), batch_reply(0u64, "nextBatch", end, "")]])?
+        assert said == "invalidate:- {\"t\":8}; none {\"t\":8}; "
+        for line in sent { assert !line.contains("killCursors") }
+    }
+}
+
+test "watch: an event that cannot be read, or has no token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let odd = "{\"_id\":{\"t\":1},\"operationType\":\"insert\",\"fullDocument\":{\"_id\":\"text\"}}"
+        let (said, _) = watch_play("two", "", [[RS, opened("${odd},${insert_event(2u64)}")]])?
+        assert said.starts_with("ClientError.Failed { error: Error.Convert")
+        assert said.ends_with("insert:p2 {\"t\":2}; ")
+        let (bare, _) = watch_play("two", "", [[RS, opened("{\"operationType\":\"insert\"}")]])?
+        assert bare.starts_with("ClientError.Failed { error: Error.Unexpected { reason: an event has no resume token")
+        assert bare.ends_with("none no token; ")
+    }
+}
+
+test "watch: what an update says" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let update = "{\"_id\":{\"t\":1},\"operationType\":\"update\",\"ns\":{\"db\":\"db\",\"coll\":\"c\"},\"documentKey\":{\"_id\":3},\"updateDescription\":{\"updatedFields\":{\"name\":\"x\"},\"removedFields\":[\"a\",\"b\"]}}"
+        let (said, _) = watch_play("fields", "", [[RS, opened(update)]])?
+        assert said == "update db.c {\"_id\":3} {\"name\":\"x\"} -a -b no document"
+    }
+}
+
+test "watch: a database, the whole deployment, and not inside a transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (_, sent) = watch_play("database", "", [[RS, opened(""), "{\"ok\":1}", opened("")]])?
+        assert has(sent, 0u64, "{\"aggregate\":1,\"pipeline\":[{\"$$changeStream\":{}}]") && has(sent, 0u64, "\"$$db\":\"db\"")
+        assert has(sent, 2u64, "{\"aggregate\":1,\"pipeline\":[{\"$$changeStream\":{\"allChangesForCluster\":true}}]") && has(sent, 2u64, "\"$$db\":\"admin\"")
+        let (refused, nothing) = watch_play("transaction", "", [[RS]])?
+        assert refused.contains("cannot be opened in a transaction")
+        for line in nothing { assert !line.contains("aggregate") }
+    }
+}

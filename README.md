@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.11.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.12.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.11.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.12.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
@@ -125,6 +125,7 @@ form documents. Filters, updates and pipelines are always documents.
 | Write | `insert_one`, `insert_many`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `bulk_write` |
 | Read | `find_one`, `find_by_id`, `find`, `count_documents`, `estimated_document_count`, `distinct`, `aggregate` |
 | Change and return | `find_one_and_update`, `find_one_and_replace`, `find_one_and_delete` |
+| Follow changes | `watch` |
 | Manage | `create`, `drop`, `create_index`, `list_indexes`, `drop_index` |
 
 `client.list_database_names()`, `db.list_collection_names()`, `db.command(...)` and `db.drop()`
@@ -225,6 +226,40 @@ acknowledgement (`w=0`) are refused.
 A transaction ignores the concerns of the collections: it uses those of its `TransactionOptions`, or
 else the connection string's. A `mongo.Connection` uses none unless its `Namespace` carries them, and
 managing operations and `command` send none.
+
+### Change streams
+
+`watch` tells of the writes as they happen, on a collection, a database (`db.watch()`) or every
+database (`client.watch()`). It needs a replica set or a sharded cluster.
+
+```blood
+let changes = users.watch()?
+defer changes.close()
+
+let _ = users.insert_one(User { id: 7, name: "Lin", age: 29 })?
+
+let next: Option<mongo.ChangeEvent<User>> = changes.next()?
+if next is .Some(change) {
+    // change.operation is "insert", change.document_key is { "_id": 7 }
+    let name: str = if change.full_document is .Some(u) { u.name.clone() } else { "" }
+}
+```
+
+`next` waits for a change as long as it takes, and gives `None` once the server has closed the
+stream, as after the collection is dropped. `try_next` asks once and gives `None` if there is nothing
+yet; to stop a watcher from elsewhere, call it in a loop that checks your own signal.
+
+`mongo.WatchOptions` has `pipeline` (server-side filtering, which must keep `_id`), `full_document`
+(`.UpdateLookup` to get the document with updates), `resume_after`, `start_after` and
+`max_await_time_ms`.
+
+- After a network failure or a change of primary the stream **opens itself again** where it was.
+- To go on after a restart of your program, store `changes.resume_token()` once an event is handled
+  and pass it as `resume_after`. You may then see that event again, never miss one.
+- A stream keeps a connection of the pool until it is closed.
+- A document that cannot be read as the collection's type fails that call of `next`; the stream goes
+  on with the event after it.
+- It cannot be opened inside a transaction.
 
 ### Sharing a client between tasks
 
