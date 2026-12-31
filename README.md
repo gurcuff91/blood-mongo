@@ -145,6 +145,11 @@ provide { std.sys.Host, std.tasks.PoolTasks } {
 Here `count_users` is your function calling `client.with`. Finish any cursor inside `with`, and do
 not call `with` again from inside it: with a small pool, every task could end up waiting for another.
 
+Blood runs each waiting task on its own thread, a few hundred at most (about 254 on a 12-core Mac).
+Tasks forked beyond that do not start until a thread is free, and `waitQueueTimeoutMS` only counts
+from the moment a task asks for a connection. To handle many requests, bound them with
+`scope(max_concurrency = N)`.
+
 ### TLS
 
 Without `tls`, everything travels in the clear. With it, the server's certificate is always
