@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-31
+
+Several writes at once, and read and write concerns.
+
+### Added
+- `mongo`: `Collection.bulk_write`, with `WriteModel` and `BulkWriteOptions`.
+- `mongo`: `WriteConcern`, `ReadConcern` and `with_options` on databases and collections.
+- The `w`, `journal`, `wtimeoutMS` and `readConcernLevel` connection string options.
+- `WriteResult.upserted_ids`.
+
+### Changed
+- An unordered `insert_many` inside a transaction stops at the first rejected batch, since the
+  server ends the transaction there.
+- `w=majority` in a connection string is now sent with each write instead of being assumed.
+
 ## [0.10.0] - 2026-12-31
 
 A collection-based API, in the style of the other drivers.

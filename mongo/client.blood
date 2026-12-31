@@ -55,6 +55,9 @@ pub struct Client {
     priv wait_ns: u64,
     priv any_member: bool,
     priv database: str,
+    /// From the connection string, what databases and collections start with.
+    priv write_concern: Option<WriteConcern>,
+    priv read_concern: Option<ReadConcern>,
     priv retry_writes: bool,
     priv retry_reads: bool,
     priv selection_ns: u64,
@@ -224,6 +227,8 @@ pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
         wait_ns: if wait_ms == 0u64 { std.u64.MAX } else { std.u64.saturating_mul(wait_ms, 1_000_000u64) },
         any_member: options.any_member || resolved.direct_connection,
         database: resolved.database.clone(),
+        write_concern: resolved.write_concern(),
+        read_concern: resolved.read_concern(),
         retry_writes: resolved.retry_writes ?? options.retry_writes,
         retry_reads: resolved.retry_reads ?? options.retry_reads,
         selection_ns: std.u64.saturating_mul(resolved.server_selection_timeout_ms ?? options.server_selection_timeout_ms, 1_000_000u64),
@@ -504,7 +509,7 @@ priv fn end_sessions(c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
 /// guarantees.
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     end_sessions(c)
-    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database, retry_writes, retry_reads, selection_ns, generation, sessions, cluster_time, joined, joined_gate, joined_connections } = move c
+    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database, write_concern, read_concern, retry_writes, retry_reads, selection_ns, generation, sessions, cluster_time, joined, joined_gate, joined_connections } = move c
     std.sync.Channel.close(joined_connections)
     std.sync.Channel.close_drain(move joined_connections) { move entry => scrap(move entry) }
     std.sync.Channel.release(move sessions)

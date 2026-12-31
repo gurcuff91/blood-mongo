@@ -47,6 +47,7 @@ pub fn Connection.find_one_and_update<U: Update>(mut c: Connection, coll: Namesp
     command = with_matching(move command, options.collation, options.hint)
     command = with_context(move command, options.variables, options.comment)
     command = with_time_limit(move command, options.max_time_ms)
+    command = with_write_concern(c, move command, coll)
     modify(mut c, coll.database, command)?
 }
 
@@ -61,6 +62,7 @@ pub fn Connection.find_one_and_replace(mut c: Connection, coll: Namespace, filte
     command = with_matching(move command, options.collation, options.hint)
     command = with_context(move command, options.variables, options.comment)
     command = with_time_limit(move command, options.max_time_ms)
+    command = with_write_concern(c, move command, coll)
     modify(mut c, coll.database, command)?
 }
 
@@ -73,6 +75,7 @@ pub fn Connection.find_one_and_delete(mut c: Connection, coll: Namespace, filter
     command = with_matching(move command, options.collation, options.hint)
     command = with_context(move command, options.variables, options.comment)
     command = with_time_limit(move command, options.max_time_ms)
+    command = with_write_concern(c, move command, coll)
     modify(mut c, coll.database, command)?
 }
 
@@ -88,6 +91,7 @@ pub fn Connection.distinct(mut c: Connection, coll: Namespace, field: str, filte
     command = with_matching(move command, options.collation, options.hint)
     command = with_context(move command, Option.None, options.comment)
     command = with_time_limit(move command, options.max_time_ms)
+    command = with_read_concern(c, move command, coll)
     let reply = run_command(mut c, coll.database, command, [])?
     let found = reply.get_view("values") ?? fail Error.Unexpected { reason: "the reply has no values" }
     let out: Vec<mongo.bson.Value> = []
@@ -106,6 +110,7 @@ pub fn Connection.estimated_document_count(mut c: Connection, coll: Namespace, o
 {
     let command = with_context(command_for("count", coll), Option.None, options.comment)
     command = with_time_limit(move command, options.max_time_ms)
+    command = with_read_concern(c, move command, coll)
     let reply = run_command(mut c, coll.database, command, [])?
     let n = number(reply, "n") ?? fail Error.Unexpected { reason: "the reply has no count" }
     n.to_u64()

@@ -32,6 +32,7 @@ pub fn Connection.find(mut c: Connection, coll: Namespace, filter: mongo.bson.Do
     command = with_matching(move command, options.collation, options.hint)
     command = with_context(move command, options.variables, options.comment)
     command = with_time_limit(move command, options.max_time_ms)
+    command = with_read_concern(c, move command, coll)
     let reply = run_command(mut c, coll.database, command, [])?
     open_cursor(reply, coll.database, options.batch_size, options.comment)?
 }
@@ -48,6 +49,7 @@ pub fn Connection.find_one(mut c: Connection, coll: Namespace, filter: mongo.bso
     command = with_matching(move command, options.collation, options.hint)
     command = with_context(move command, options.variables, options.comment)
     command = with_time_limit(move command, options.max_time_ms)
+    command = with_read_concern(c, move command, coll)
     let reply = run_command(mut c, coll.database, command, [])?
     let batch = read_batch(reply, "firstBatch")?
     if batch.documents.len() == 0u64 { return Option.None }
@@ -70,7 +72,10 @@ pub fn Connection.aggregate(mut c: Connection, coll: Namespace, pipeline: Vec<mo
     command = with_matching(move command, options.collation, options.hint)
     command = with_context(move command, options.variables, options.comment)
     command = with_time_limit(move command, options.max_time_ms)
+    command = with_read_concern(c, move command, coll)
+    if writes(pipeline) { command = with_write_concern(c, move command, coll) }
     let reply = run_command(mut c, coll.database, command, [])?
+    check_write_concern(reply)?
     open_cursor(reply, coll.database, options.batch_size, options.comment)?
 }
 
@@ -143,7 +148,7 @@ fn batch_length(c: Connection, sizes: Vec<u64>, start: u64) -> u64 {
 }
 
 /// The `writeErrors` of a reply, renumbered from `offset`.
-priv fn write_errors(reply: mongo.bson.Document, offset: u64) -> Vec<WriteError> {
+fn write_errors(reply: mongo.bson.Document, offset: u64) -> Vec<WriteError> {
     let out: Vec<WriteError> = []
     let found = reply.get_view("writeErrors") ?? return out
     if found.to_owned() is .Array(items) {
@@ -167,7 +172,7 @@ fn check_write_concern(reply: mongo.bson.Document) fails { Error } {
     }
 }
 
-priv fn write_command(verb: str, coll: Namespace, ordered: bool) -> mongo.bson.Document {
+fn write_command(verb: str, coll: Namespace, ordered: bool) -> mongo.bson.Document {
     command_for(verb, coll).with("ordered", mongo.bson.Value.Bool(ordered))
 }
 
@@ -191,6 +196,7 @@ pub fn Connection.insert_many(mut c: Connection, coll: Namespace, move documents
         let part: Vec<mongo.bson.Document> = []
         for i in start..(start + count) { part.push(documents[i].clone()) }
         let command = with_context(write_command("insert", coll, options.ordered), Option.None, options.comment)
+        command = with_write_concern(c, move command, coll)
         let reply = run_command(mut c, coll.database, command, [Sequence { identifier: "documents", documents: part }])?
         inserted = inserted + (number(reply, "n") ?? 0i64).to_u64()
         for e in write_errors(reply, start) { errors.push(e.clone()) }
@@ -226,15 +232,22 @@ fn check_update(update: mongo.bson.Document, operators: bool) fails { Error } {
     }
 }
 
-priv fn statement(filter: mongo.bson.Document, change: mongo.bson.Value, multi: bool, upsert: bool) -> mongo.bson.Document {
+/// How many matches an update changes.
+@derive(Copy, Eq)
+enum Reach {
+    One,
+    Every,
+}
+
+fn statement(filter: mongo.bson.Document, change: mongo.bson.Value, reach: Reach, upsert: bool) -> mongo.bson.Document {
     mongo.bson.Document.new()
         .with("q", mongo.bson.Value.Document(filter.clone()))
         .with("u", change.clone())
-        .with("multi", mongo.bson.Value.Bool(multi))
+        .with("multi", mongo.bson.Value.Bool(reach == Reach.Every))
         .with("upsert", mongo.bson.Value.Bool(upsert))
 }
 
-priv fn with_array_filters(move to: mongo.bson.Document, array_filters: Vec<mongo.bson.Document>) -> mongo.bson.Document {
+fn with_array_filters(move to: mongo.bson.Document, array_filters: Vec<mongo.bson.Document>) -> mongo.bson.Document {
     if array_filters.len() > 0u64 { return to.with("arrayFilters", array_of_documents(array_filters)) }
     to
 }
@@ -243,6 +256,7 @@ priv fn send_update(mut c: Connection, coll: Namespace, move command: mongo.bson
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    command = with_write_concern(c, move command, coll)
     let reply = run_command(mut c, coll.database, command, [Sequence { identifier: "updates", documents: [one] }])?
     let upserted: Option<mongo.bson.Value> = .None
     if reply.get_view("upserted") is .Some(found) {
@@ -269,7 +283,7 @@ pub fn Connection.update_one<U: Update>(mut c: Connection, coll: Namespace, filt
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let one = statement(filter, Update.to_update(change)?, false, options.upsert)
+    let one = statement(filter, Update.to_update(change)?, Reach.One, options.upsert)
     one = with_document(move one, "sort", options.sort)
     one = with_array_filters(move one, options.array_filters)
     one = with_matching(move one, options.collation, options.hint)
@@ -282,7 +296,7 @@ pub fn Connection.update_many<U: Update>(mut c: Connection, coll: Namespace, fil
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let one = statement(filter, Update.to_update(change)?, true, options.upsert)
+    let one = statement(filter, Update.to_update(change)?, Reach.Every, options.upsert)
     one = with_array_filters(move one, options.array_filters)
     one = with_matching(move one, options.collation, options.hint)
     let command = with_context(write_command("update", coll, true), options.variables, options.comment)
@@ -295,7 +309,7 @@ pub fn Connection.replace_one(mut c: Connection, coll: Namespace, filter: mongo.
     fails { Error }
 {
     check_update(replacement, false)?
-    let one = statement(filter, mongo.bson.Value.Document(replacement.clone()), false, options.upsert)
+    let one = statement(filter, mongo.bson.Value.Document(replacement.clone()), Reach.One, options.upsert)
     one = with_document(move one, "sort", options.sort)
     one = with_matching(move one, options.collation, options.hint)
     let command = with_context(write_command("update", coll, true), options.variables, options.comment)
@@ -306,6 +320,7 @@ priv fn send_delete(mut c: Connection, coll: Namespace, move command: mongo.bson
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    command = with_write_concern(c, move command, coll)
     let reply = run_command(mut c, coll.database, command, [Sequence { identifier: "deletes", documents: [one] }])?
     let result = WriteResult { deleted: (number(reply, "n") ?? 0i64).to_u64() }
     let errors = write_errors(reply, 0u64)
@@ -314,7 +329,7 @@ priv fn send_delete(mut c: Connection, coll: Namespace, move command: mongo.bson
     result
 }
 
-priv fn delete_statement(filter: mongo.bson.Document, limit: i32) -> mongo.bson.Document {
+fn delete_statement(filter: mongo.bson.Document, limit: i32) -> mongo.bson.Document {
     mongo.bson.Document.new()
         .with("q", mongo.bson.Value.Document(filter.clone()))
         .with("limit", mongo.bson.Value.Int32(limit))

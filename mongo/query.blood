@@ -33,7 +33,7 @@ pub fn Collection.find<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bs
 
 /// The same query with other options. Each step leaves the one before as it was.
 priv fn Query.with_options<T: mongo.bson.Bson>(q: Query<T>, move options: FindOptions) -> Query<T> {
-    Query { client: q.client, names: Namespace.of(q.names.database, q.names.name), filter: q.filter.clone(), options }
+    Query { client: q.client, names: q.names.clone(), filter: q.filter.clone(), options }
 }
 
 priv fn copy_of(o: FindOptions) -> FindOptions {

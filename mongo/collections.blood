@@ -12,6 +12,8 @@ namespace mongo
 pub struct Database {
     priv client: view Client,
     pub name: str,
+    priv write_concern: Option<WriteConcern>,
+    priv read_concern: Option<ReadConcern>,
 }
 
 /// A collection of documents of type `T`.
@@ -21,7 +23,7 @@ pub struct Collection<T> {
 }
 
 pub fn Client.db(c: Client, name: str) -> Database {
-    Database { client: c, name: name.clone() }
+    Database { client: c, name: name.clone(), write_concern: c.write_concern.clone(), read_concern: c.read_concern.clone() }
 }
 
 /// The database named in the connection string, or `test` if it names none.
@@ -32,11 +34,13 @@ pub fn Client.default_db(c: Client) -> Database {
 
 /// `Collection.of(client, "shop", "users")`, the same as `client.db("shop").collection("users")`.
 pub fn Collection.of<T: mongo.bson.Bson>(client: Client, database: str, name: str) -> Collection<T> {
-    Collection { client, names: Namespace.of(database, name) }
+    let names = Namespace { database: database.clone(), name: name.clone(), write_concern: client.write_concern.clone(), read_concern: client.read_concern.clone() }
+    Collection { client, names }
 }
 
 pub fn Database.collection<T: mongo.bson.Bson>(d: Database, name: str) -> Collection<T> {
-    Collection { client: d.client, names: Namespace.of(d.name, name) }
+    let names = Namespace { database: d.name.clone(), name: name.clone(), write_concern: d.write_concern.clone(), read_concern: d.read_concern.clone() }
+    Collection { client: d.client, names }
 }
 
 pub fn Collection.name<T: mongo.bson.Bson>(coll: Collection<T>) -> str {
@@ -45,7 +49,25 @@ pub fn Collection.name<T: mongo.bson.Bson>(coll: Collection<T>) -> str {
 
 /// The names, for the operations of a `Connection`.
 pub fn Collection.namespace<T: mongo.bson.Bson>(coll: Collection<T>) -> Namespace {
-    Namespace.of(coll.names.database, coll.names.name)
+    coll.names.clone()
+}
+
+/// The same database with other concerns, for the collections made from it. This one is unchanged.
+pub fn Database.with_options(d: Database, options: CollectionOptions) -> Database {
+    Database {
+        client: d.client,
+        name: d.name.clone(),
+        write_concern: if options.write_concern is .Some(_) { options.write_concern.clone() } else { d.write_concern.clone() },
+        read_concern: if options.read_concern is .Some(_) { options.read_concern.clone() } else { d.read_concern.clone() },
+    }
+}
+
+/// The same collection with other concerns. This one is unchanged.
+pub fn Collection.with_options<T: mongo.bson.Bson>(coll: Collection<T>, options: CollectionOptions) -> Collection<T> {
+    let names = coll.names.clone()
+    if options.write_concern is .Some(_) { names.write_concern = options.write_concern.clone() }
+    if options.read_concern is .Some(_) { names.read_concern = options.read_concern.clone() }
+    Collection { client: coll.client, names }
 }
 
 // ---- Conversions ----

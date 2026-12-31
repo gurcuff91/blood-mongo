@@ -7,6 +7,10 @@ namespace mongo
 pub struct Namespace {
     pub database: str,
     pub name: str,
+    /// Sent with its writes, outside transactions.
+    pub write_concern: Option<WriteConcern> = .None,
+    /// Sent with its reads, outside transactions.
+    pub read_concern: Option<ReadConcern> = .None,
 }
 
 /// `Namespace.of("shop", "orders")`.
@@ -35,4 +39,13 @@ pub struct WriteResult {
     pub deleted: u64 = 0,
     /// The `_id` created by an upsert.
     pub upserted_id: Option<mongo.bson.Value> = .None,
+    /// The `_id` of every document a `bulk_write` upserted, with the position of its write.
+    pub upserted_ids: Vec<Upsert> = [],
+}
+
+/// A document inserted by an upsert of a `bulk_write`.
+@derive(Eq, Show)
+pub struct Upsert {
+    pub index: u64,
+    pub id: mongo.bson.Value,
 }

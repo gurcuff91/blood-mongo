@@ -49,6 +49,13 @@ pub struct Uri {
     pub retry_writes: Option<bool> = .None,
     pub retry_reads: Option<bool> = .None,
     pub server_selection_timeout_ms: Option<u64> = .None,
+    /// `w`: how many members, or `0` if it names none.
+    pub w_nodes: u64 = 0,
+    /// `w`: `majority` or a tag set.
+    pub w_mode: str = "",
+    pub journal: Option<bool> = .None,
+    pub wtimeout_ms: u64 = 0,
+    pub read_concern_level: str = "",
 }
 
 impl std.Show for Uri {
@@ -174,11 +181,38 @@ priv fn apply(mut uri: Uri, key: str, value: str) fails { UriError } {
     else if k == "retrywrites" { uri.retry_writes = .Some(parse_bool(value, key)?) }
     else if k == "retryreads" { uri.retry_reads = .Some(parse_bool(value, key)?) }
     else if k == "serverselectiontimeoutms" { uri.server_selection_timeout_ms = .Some(parse_count(value, key)?) }
-    // The server's defaults are what `w=majority` asks for.
-    else if k == "w" && value == "majority" {}
+    else if k == "w" {
+        let count: Option<u64> = try std.num.parse_u64(value)
+        match count {
+            .Some(n) => {
+                // Writes without acknowledgement are not implemented.
+                if n == 0u64 { fail UriError.Unsupported { name: "w" } }
+                uri.w_nodes = n
+            }
+            .None => {
+                if value == "" { fail UriError.Option { name: key.clone() } }
+                uri.w_mode = value.clone()
+            }
+        }
+    }
+    else if k == "journal" { uri.journal = .Some(parse_bool(value, key)?) }
+    else if k == "wtimeoutms" { uri.wtimeout_ms = parse_count(value, key)? }
+    else if k == "readconcernlevel" { uri.read_concern_level = value.clone() }
     else if k == "readpreference" && value == "primary" {}
     else if k == "compressors" {}
     else { fail UriError.Unsupported { name: key.clone() } }
+}
+
+/// The write concern the string asks for, `None` if it says nothing.
+fn Uri.write_concern(uri: Uri) -> Option<WriteConcern> {
+    let asked = WriteConcern { nodes: uri.w_nodes, mode: uri.w_mode.clone(), journal: uri.journal, wtimeout_ms: uri.wtimeout_ms }
+    if asked == (WriteConcern {}) { return Option.None }
+    Option.Some(asked)
+}
+
+fn Uri.read_concern(uri: Uri) -> Option<ReadConcern> {
+    if uri.read_concern_level == "" { return Option.None }
+    Option.Some(ReadConcern { level: uri.read_concern_level.clone() })
 }
 
 /// Parses a connection string.

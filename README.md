@@ -16,7 +16,7 @@ The driver, which brings `mongo.bson`, `tls` and `tls.io` with it. Add this to y
 
 ```blood
 deps: [
-    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.10.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
+    Dep { name: "mongo", source: .Git { url: "https://github.com/gurcuff91/blood-mongo.git", tag: "v0.11.0", path: "mongo" }, caps: [.Net, .Clock, .Random, .Fs] }
 ]
 grants: [
     Grant { via: ["mongo", "mongo.bson"], caps: [.Clock, .Random] }
@@ -31,7 +31,7 @@ grants: [
 Only the codec:
 
 ```sh
-blood pkg add github:gurcuff91/blood-mongo@v0.10.0 --path bson --name mongo.bson --caps Clock,Random
+blood pkg add github:gurcuff91/blood-mongo@v0.11.0 --path bson --name mongo.bson --caps Clock,Random
 ```
 
 In `mongo.bson`, `Clock` and `Random` are only used by `ObjectIds.Live`, the ObjectId generator.
@@ -122,7 +122,7 @@ form documents. Filters, updates and pipelines are always documents.
 
 | On a `Collection` | |
 |---|---|
-| Write | `insert_one`, `insert_many`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many` |
+| Write | `insert_one`, `insert_many`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `bulk_write` |
 | Read | `find_one`, `find_by_id`, `find`, `count_documents`, `estimated_document_count`, `distinct`, `aggregate` |
 | Change and return | `find_one_and_update`, `find_one_and_replace`, `find_one_and_delete` |
 | Manage | `create`, `drop`, `create_index`, `list_indexes`, `drop_index` |
@@ -179,6 +179,52 @@ let total = users.count_documents(filter, mongo.CountOptions { limit: 100, max_t
 `update_one`, `update_many` and `find_one_and_update` also take an aggregation pipeline, declared as
 a `Vec<mongo.bson.Document>`. The server refuses what its version does not support: `sort` on
 `update_one` and `replace_one` needs MongoDB 8.0.
+
+### Several writes at once
+
+`bulk_write` sends a list of different writes, consecutive ones of a kind in the same command:
+
+```blood
+let result = users.bulk_write([
+    .InsertOne { document: User { id: 9, name: "Eva", age: 30 } },
+    .UpdateOne { filter: ada.clone(), change: older.clone(), upsert: true },
+    .DeleteMany { filter: inactive },
+])?
+```
+
+The writes are `InsertOne`, `UpdateOne`, `UpdateMany`, `ReplaceOne`, `DeleteOne` and `DeleteMany`;
+`change` is a document of operators, not a pipeline. The list keeps what it is given, so `.clone()`
+a filter you want to use again.
+
+- **It is not atomic.** Put it inside `with_transaction` for all or nothing.
+- It stops at the first rejected write. With `mongo.BulkWriteOptions { ordered: false }` the rest are
+  still tried, except inside a transaction, which the server ends at the first rejection.
+- A rejection is `Error.Write`: each `index` is the position in your list, and `result` says what was
+  applied. `result.upserted_ids` gives the position and `_id` of every upsert.
+- A network or write concern failure part way through does not say what earlier commands did.
+- A command holding an `UpdateMany` or `DeleteMany` is not retried.
+
+### Read and write concerns
+
+How many members must have a write, and how settled the data a read sees, are inherited from the
+connection string, then the database, then the collection. `with_options` returns a copy and leaves
+the original as it was:
+
+```blood
+let critical = users.with_options(mongo.CollectionOptions {
+    write_concern: .Some(mongo.WriteConcern.majority()),
+    read_concern: .Some(mongo.ReadConcern.majority()),
+})
+let _ = critical.update_one(ada, older)?
+```
+
+`mongo.WriteConcern` has `nodes`, `mode` (`"majority"` or a tag set), `journal` and `wtimeout_ms`.
+The connection string takes `w`, `journal`, `wtimeoutMS` and `readConcernLevel`. Writes without
+acknowledgement (`w=0`) are refused.
+
+A transaction ignores the concerns of the collections: it uses those of its `TransactionOptions`, or
+else the connection string's. A `mongo.Connection` uses none unless its `Namespace` carries them, and
+managing operations and `command` send none.
 
 ### Sharing a client between tasks
 
@@ -284,7 +330,8 @@ before writing to them in a transaction. Sharded clusters are untested.
 `mongo.Client.connect` takes a `mongodb://` or `mongodb+srv://` string. `+srv` turns TLS on.
 Supported options: `authSource`, `appName`, `replicaSet`, `tls`/`ssl`, `tlsCAFile`,
 `connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize`, `waitQueueTimeoutMS`,
-`serverSelectionTimeoutMS`, `retryWrites`, `retryReads` and `directConnection`. An option this driver
+`serverSelectionTimeoutMS`, `retryWrites`, `retryReads`, `w`, `journal`, `wtimeoutMS`, `readConcernLevel`
+and `directConnection`. An option this driver
 does not implement is **refused**, not ignored. Only `SCRAM-SHA-256` authentication is supported
 (MongoDB 4.0 or later). Passwords are used as UTF-8 without SASLprep, because `std` does not have it.
 

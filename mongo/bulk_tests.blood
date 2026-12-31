@@ -1,0 +1,300 @@
+/// `bulk_write` and the read and write concerns, against a scripted server.
+namespace mongo
+
+priv fn items(client: Client) -> Collection<mongo.bson.Document> { client.db("db").collection("c") }
+
+priv fn doc_of(json: str) -> mongo.bson.Document { parse(json) }
+
+priv fn mixed() -> Vec<WriteModel<mongo.bson.Document>> {
+    [
+        .InsertOne { document: doc_of("{\"_id\":1}") },
+        .InsertOne { document: doc_of("{\"_id\":2}") },
+        .UpdateOne { filter: doc_of("{\"a\":1}"), change: doc_of("{\"$$set\":{\"n\":1}}"), upsert: true },
+        .ReplaceOne { filter: doc_of("{\"a\":2}"), replacement: doc_of("{\"b\":2}") },
+        .DeleteOne { filter: doc_of("{\"a\":3}") },
+        .InsertOne { document: doc_of("{\"_id\":3}") },
+    ]
+}
+
+priv fn summary(r: WriteResult) -> str {
+    let i = r.inserted
+    let m = r.matched
+    let c = r.modified
+    let d = r.deleted
+    let out: str = "i=$i m=$m c=$c d=$d"
+    for u in r.upserted_ids {
+        let at = u.index
+        out.push(" u@$at")
+    }
+    out
+}
+
+priv fn bulk_said(r: Result<WriteResult, ClientError>) -> str {
+    match r {
+        .Ok(done) => summary(done),
+        .Err(e) => {
+            if e is .Failed { error } {
+                if error is .Write { errors, result } {
+                    let out: str = "rejected"
+                    for x in errors {
+                        let at = x.index
+                        out.push(" @$at")
+                    }
+                    out.push(" ${summary(result)}")
+                    return out
+                }
+            }
+            "$e"
+        }
+    }
+}
+
+priv fn concerns() -> CollectionOptions {
+    CollectionOptions { write_concern: .Some(WriteConcern { nodes: 2, journal: .Some(true), wtimeout_ms: 500 }), read_concern: .Some(ReadConcern.majority()) }
+}
+
+priv fn bulk_case(client: Client, what: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+{
+    let all = items(client)
+    if what == "mixed" {
+        bulk_said(try all.bulk_write(mixed()))
+    } else if what == "unordered" {
+        bulk_said(try all.bulk_write(mixed(), BulkWriteOptions { ordered: false, variables: .Some(doc_of("{\"v\":1}")), comment: .Some(mongo.bson.Value.String("why")) }))
+    } else if what == "many" {
+        bulk_said(try all.bulk_write([
+            .UpdateMany { filter: doc_of("{}"), change: doc_of("{\"$$inc\":{\"n\":1}}") },
+            .DeleteMany { filter: doc_of("{\"a\":1}") },
+        ]))
+    } else if what == "bad" {
+        let empty: Vec<WriteModel<mongo.bson.Document>> = []
+        let out = bulk_said(try all.bulk_write(empty))
+        out.push("; ")
+        out.push(bulk_said(try all.bulk_write([
+            .InsertOne { document: doc_of("{\"_id\":1}") },
+            .UpdateOne { filter: doc_of("{}"), change: doc_of("{\"n\":1}") },
+        ])))
+        out.push("; ")
+        out.push(bulk_said(try all.bulk_write([.ReplaceOne { filter: doc_of("{}"), replacement: doc_of("{\"$$set\":{}}") }])))
+        out
+    } else if what == "concerns" {
+        let strong = all.with_options(concerns())
+        let _ = try strong.count_documents(doc_of("{}"))
+        let _ = try strong.delete_one(doc_of("{}"))
+        let _ = try strong.find_one_and_delete(doc_of("{}"))
+        let _ = try strong.bulk_write([.DeleteOne { filter: doc_of("{}") }])
+        // The one it came from is unchanged.
+        let _ = try all.delete_one(doc_of("{}"))
+        "ok"
+    } else if what == "tx read" {
+        let strong = all.with_options(concerns())
+        let done: Result<u64, ClientError> = try client.with_transaction({ => try {
+            let _ = strong.find_one(doc_of("{}"))?
+            let _ = strong.find_one(doc_of("{}"))?
+            1u64
+        } })
+        outcome(done)
+    } else if what == "inherited" {
+        let _ = try all.find_one(doc_of("{}"))
+        let _ = try all.insert_one(doc_of("{\"_id\":1}"))
+        let weaker = client.db("db").with_options(CollectionOptions { write_concern: .Some(WriteConcern { nodes: 1 }) })
+        let other: Collection<mongo.bson.Document> = weaker.collection("c")
+        let _ = try other.insert_one(doc_of("{\"_id\":2}"))
+        let _ = try other.find_one(doc_of("{}"))
+        "ok"
+    } else {
+        let strong = all.with_options(concerns())
+        let done: Result<WriteResult, ClientError> = try client.with_transaction({ => try strong.bulk_write(mixed(), BulkWriteOptions { ordered: false }) })
+        bulk_said(done)
+    }
+}
+
+/// Runs one case on a client of one connection. Returns what it said, then the commands sent.
+priv fn bulk_play(what: str, query: str, move replies: Vec<str>) -> (str, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let said: str = ""
+    let sent: str = ""
+    let script: Vec<str> = [RS.clone()]
+    for r in replies { script.push(r.clone()) }
+    scope {
+        let server = fork { record_all(listener, script) }
+        let uri = "mongodb://127.0.0.1:${port}/?maxPoolSize=1${query}"
+        let connected: Result<Client, ClientError> = try Client.connect(uri, ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                provide { mongo.bson.ObjectIds.Sequential } {
+                    said.push(bulk_case(client, what))
+                }
+                client.close()
+            }
+            .Err(e) => { said.push("$e") }
+        }
+        let seen = server.join_ok()
+        for i in 1..seen.len() {
+            sent.push(seen[i])
+            sent.push("\n")
+        }
+    }
+    (said, sent)
+}
+
+priv const ONE: str = "{\"ok\":1,\"n\":1}";
+priv const TWO: str = "{\"ok\":1,\"n\":2}";
+priv const UPSERTED: str = "{\"ok\":1,\"n\":2,\"nModified\":1,\"upserted\":[{\"index\":0,\"_id\":9}]}";
+
+test "bulk: consecutive writes of a kind share a command" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, sent) = bulk_play("mixed", "", [TWO, UPSERTED, ONE, ONE])?
+        assert said == "i=3 m=1 c=1 d=1 u@2"
+        let lines = sent.split("\n")
+        assert lines[0u64].starts_with("{\"insert\":\"c\",\"ordered\":true,\"$$db\":\"db\"")
+        assert lines[0u64].ends_with(" {\"_id\":1} {\"_id\":2}")
+        assert lines[1u64].starts_with("{\"update\":\"c\",\"ordered\":true,")
+        assert lines[1u64].ends_with(" {\"q\":{\"a\":1},\"u\":{\"$$set\":{\"n\":1}},\"multi\":false,\"upsert\":true} {\"q\":{\"a\":2},\"u\":{\"b\":2},\"multi\":false,\"upsert\":false}")
+        assert lines[2u64].starts_with("{\"delete\":\"c\",")
+        assert lines[2u64].ends_with(" {\"q\":{\"a\":3},\"limit\":1}")
+        assert lines[3u64].starts_with("{\"insert\":\"c\",")
+        // Each command has its own number.
+        assert lines[0u64].contains("\"txnNumber\":1") && lines[3u64].contains("\"txnNumber\":4")
+    }
+}
+
+test "bulk: an ordered write stops at the first rejection, an unordered one does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rejected = "{\"ok\":1,\"n\":1,\"nModified\":0,\"writeErrors\":[{\"index\":1,\"code\":11000,\"errmsg\":\"dup\"}]}"
+        let (said, sent) = bulk_play("mixed", "", [TWO, rejected.clone(), ONE, ONE])?
+        assert said == "rejected @3 i=2 m=1 c=0 d=0"
+        assert !sent.contains("\"delete\"")
+        let (all, resent) = bulk_play("unordered", "", [TWO, rejected, ONE, ONE])?
+        assert all == "rejected @3 i=3 m=1 c=0 d=1"
+        let lines = resent.split("\n")
+        // `let` goes with updates and deletes, not with inserts.
+        assert lines[0u64].starts_with("{\"insert\":\"c\",\"ordered\":false,\"comment\":\"why\",")
+        assert lines[1u64].starts_with("{\"update\":\"c\",\"ordered\":false,\"let\":{\"v\":1},\"comment\":\"why\",")
+        assert lines[2u64].starts_with("{\"delete\":\"c\",\"ordered\":false,\"let\":{\"v\":1},")
+    }
+}
+
+test "bulk: split by the server's batch size, errors still numbered across the list" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let small: str = RS.replace("\"ok\":1", "\"ok\":1,\"maxWriteBatchSize\":1")
+            let rejected = "{\"ok\":1,\"n\":0,\"writeErrors\":[{\"index\":0,\"code\":11000,\"errmsg\":\"dup\"}]}"
+            let server = fork { record_all(listener, [small.clone(), ONE, rejected.clone(), ONE, ONE, ONE, ONE, ONE]) }
+            let connected: Result<Client, ClientError> = try Client.connect("mongodb://127.0.0.1:${port}/?maxPoolSize=1", ClientOptions {})
+            match move connected {
+                .Ok(client) => {
+                    provide { mongo.bson.ObjectIds.Sequential } {
+                        assert bulk_case(client, "unordered") == "rejected @1 i=2 m=2 c=0 d=1"
+                    }
+                    client.close()
+                }
+                .Err(_) => { assert false }
+            }
+            let seen = server.join_ok()
+            assert seen.len() >= 7u64
+        }
+    }
+}
+
+test "bulk: a command that may change several documents is not sent again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, sent) = bulk_play("many", "", ["{\"ok\":1,\"n\":5,\"nModified\":4}", "{\"ok\":1,\"n\":3}"])?
+        assert said == "i=0 m=5 c=4 d=3"
+        assert !sent.contains("txnNumber")
+    }
+}
+
+test "bulk: nothing is sent when a write cannot be used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, sent) = bulk_play("bad", "", [])?
+        assert said.starts_with("ClientError.Failed { error: Error.InvalidArgument { reason: there are no writes } }; ")
+        assert said.contains("an update must use only operators")
+        assert said.contains("a replacement must not use operators")
+        assert !sent.contains("insert")
+    }
+}
+
+test "concerns: a collection sends its own, and leaves the one it came from alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let empty = "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[]}}"
+        let (said, sent) = bulk_play("concerns", "", [empty, ONE, "{\"ok\":1,\"value\":null}", ONE, ONE])?
+        assert said == "ok"
+        let lines = sent.split("\n")
+        let write = "\"writeConcern\":{\"w\":2,\"j\":true,\"wtimeout\":500}"
+        assert lines[0u64].contains("\"readConcern\":{\"level\":\"majority\"}") && !lines[0u64].contains("writeConcern")
+        for i in 1u64..4u64 { assert lines[i].contains(write) && !lines[i].contains("readConcern") }
+        assert !lines[4u64].contains("Concern")
+    }
+}
+
+test "concerns: inherited from the connection string, then the database" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let empty = "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[]}}"
+        let (said, sent) = bulk_play("inherited", "&w=majority&wtimeoutMS=900&readConcernLevel=local", [empty.clone(), ONE, ONE, empty])?
+        assert said == "ok"
+        let lines = sent.split("\n")
+        assert lines[0u64].contains("\"readConcern\":{\"level\":\"local\"}")
+        assert lines[1u64].contains("\"writeConcern\":{\"w\":\"majority\",\"wtimeout\":900}")
+        assert lines[2u64].contains("\"writeConcern\":{\"w\":1}")
+        assert lines[3u64].contains("\"readConcern\":{\"level\":\"local\"}")
+    }
+}
+
+test "concerns: a transaction uses the client's, not the collection's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, sent) = bulk_play("transaction", "&w=majority&readConcernLevel=snapshot", [TWO, UPSERTED, ONE, ONE, ONE])?
+        assert said == "i=3 m=1 c=1 d=1 u@2"
+        let lines = sent.split("\n")
+        assert lines[0u64].contains("\"readConcern\":{\"level\":\"snapshot\"}") && !lines[0u64].contains("writeConcern")
+        for i in 1u64..4u64 { assert !lines[i].contains("Concern") }
+        assert lines[4u64].starts_with("{\"commitTransaction\":1,\"writeConcern\":{\"w\":\"majority\"}")
+    }
+}
+
+test "concerns: reads in a transaction carry only the transaction's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let empty = "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[]}}"
+        let (said, sent) = bulk_play("tx read", "", [empty.clone(), empty, ONE])?
+        assert said == "ok"
+        assert !sent.contains("readConcern")
+    }
+}
+
+test "bulk: in a transaction it stops at the first rejection, even unordered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rejected = "{\"ok\":1,\"n\":1,\"writeErrors\":[{\"index\":1,\"code\":11000,\"errmsg\":\"dup\"}]}"
+        let (said, sent) = bulk_play("transaction", "", [rejected, ONE, ONE, ONE])?
+        assert said.starts_with("rejected @1")
+        assert !sent.contains("\"update\"")
+        assert sent.contains("abortTransaction")
+    }
+}
+
+test "concerns: the connection string" {
+    let uri: Result<Uri, UriError> = try Uri.parse("mongodb://h/?w=3&journal=false&wtimeoutMS=10&readConcernLevel=majority")
+    match uri {
+        .Ok(u) => {
+            assert u.write_concern() is .Some(w) && w == WriteConcern { nodes: 3, journal: .Some(false), wtimeout_ms: 10 }
+            assert u.read_concern() is .Some(r) && r == ReadConcern.majority()
+        }
+        .Err(_) => { assert false }
+    }
+    let plain: Result<Uri, UriError> = try Uri.parse("mongodb://h/")
+    assert plain is .Ok(p) && p.write_concern() is .None && p.read_concern() is .None
+    assert refuses("mongodb://h/?w=0", UriError.Unsupported { name: "w" })
+    assert refuses("mongodb://h/?w=", UriError.Option { name: "w" })
+}
+
+priv fn refuses(text: str, wanted: UriError) -> bool {
+    let got: Result<Uri, UriError> = try Uri.parse(text)
+    got is .Err(e) && e == wanted
+}

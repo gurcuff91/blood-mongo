@@ -332,8 +332,14 @@ pub fn Client.try_transaction<T, E>(c: Client, work: () -> Result<T, E>, options
     if unacknowledged(options.write_concern) {
         fail ClientError.Failed { error: Error.InvalidArgument { reason: "transactions need an acknowledged write concern" } }
     }
+    let inherited = TransactionOptions {
+        read_concern: if options.read_concern is .Some(_) { options.read_concern.clone() } else { read_concern_of(c.read_concern) },
+        write_concern: if options.write_concern is .Some(_) { options.write_concern.clone() } else { write_concern_of(c.write_concern) },
+        max_commit_time_ms: options.max_commit_time_ms,
+        timeout_ms: options.timeout_ms,
+    }
     let session = Session.none()
-    let outcome: Result<Result<T, E>, ClientError> = try c.transact(mut session, work, options)
+    let outcome: Result<Result<T, E>, ClientError> = try c.transact(mut session, work, inherited)
     put_session(c.sessions, move session)
     match move outcome {
         .Ok(result) => move result,

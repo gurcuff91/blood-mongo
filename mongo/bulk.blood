@@ -1,0 +1,258 @@
+/// Several different writes in one call.
+namespace mongo
+
+/// One write of a [[Collection.bulk_write]]. `change` is a document of operators such as `$$set`.
+pub enum WriteModel<T> {
+    InsertOne { document: T },
+    UpdateOne {
+        filter: mongo.bson.Document,
+        change: mongo.bson.Document,
+        upsert: bool = false,
+        sort: Option<mongo.bson.Document> = .None,
+        array_filters: Vec<mongo.bson.Document> = [],
+        collation: Option<mongo.bson.Document> = .None,
+        hint: Option<Hint> = .None,
+    },
+    UpdateMany {
+        filter: mongo.bson.Document,
+        change: mongo.bson.Document,
+        upsert: bool = false,
+        array_filters: Vec<mongo.bson.Document> = [],
+        collation: Option<mongo.bson.Document> = .None,
+        hint: Option<Hint> = .None,
+    },
+    ReplaceOne {
+        filter: mongo.bson.Document,
+        replacement: T,
+        upsert: bool = false,
+        sort: Option<mongo.bson.Document> = .None,
+        collation: Option<mongo.bson.Document> = .None,
+        hint: Option<Hint> = .None,
+    },
+    DeleteOne {
+        filter: mongo.bson.Document,
+        collation: Option<mongo.bson.Document> = .None,
+        hint: Option<Hint> = .None,
+    },
+    DeleteMany {
+        filter: mongo.bson.Document,
+        collation: Option<mongo.bson.Document> = .None,
+        hint: Option<Hint> = .None,
+    },
+}
+
+/// Options of `bulk_write`.
+pub struct BulkWriteOptions {
+    /// Stop at the first rejected write. Otherwise the rest are still tried.
+    pub ordered: bool = true,
+    /// The server's `let`, for the updates and deletes.
+    pub variables: Option<mongo.bson.Document> = .None,
+    pub comment: Option<mongo.bson.Value> = .None,
+}
+
+/// The command a write travels in.
+@derive(Copy, Eq)
+priv enum Verb {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// A write ready to send: the document of an insert, or the statement of an update or delete.
+struct Prepared {
+    priv verb: Verb,
+    priv body: mongo.bson.Document,
+    /// It may change several documents, so its command is never repeated.
+    priv many: bool,
+}
+
+/// Consecutive writes of one kind that fit in a message.
+@derive(Copy)
+priv struct WriteRun {
+    priv start: u64,
+    priv count: u64,
+}
+
+/// What one command did, with positions already those of the caller's list.
+priv struct RunDone {
+    priv n: u64,
+    priv modified: u64,
+    priv upserted: Vec<Upsert>,
+    priv errors: Vec<WriteError>,
+}
+
+priv fn verb_name(verb: Verb) -> str {
+    match verb {
+        .Insert => "insert",
+        .Update => "update",
+        .Delete => "delete",
+    }
+}
+
+priv fn sequence_name(verb: Verb) -> str {
+    match verb {
+        .Insert => "documents",
+        .Update => "updates",
+        .Delete => "deletes",
+    }
+}
+
+priv fn bulk_failure(error: Error) -> ClientError { ClientError.Failed { error: error.clone() } }
+
+priv fn bson_of<T: mongo.bson.Bson>(value: T) -> mongo.bson.Document fails { ClientError } {
+    let done: Result<mongo.bson.Document, mongo.bson.ConvertError> = try to_document(value)
+    match done {
+        .Ok(d) => d.clone(),
+        .Err(e) => fail ClientError.Failed { error: Error.Convert { error: e.clone() } },
+    }
+}
+
+priv fn operators(change: mongo.bson.Document) -> mongo.bson.Value fails { ClientError } {
+    let done: Result<mongo.bson.Value, Error> = try Update.to_update(change)
+    match done {
+        .Ok(v) => v.clone(),
+        .Err(e) => fail ClientError.Failed { error: e.clone() },
+    }
+}
+
+/// Converts and checks one write. Nothing is sent until all of them have passed.
+priv fn prepare<T: mongo.bson.Bson>(write: WriteModel<T>, mut inserted_ids: Vec<mongo.bson.Value>) -> Prepared
+    needs { mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    match write {
+        .InsertOne { document } => {
+            let body = bson_of(document)?
+            inserted_ids.push(ensure_id(mut body))
+            Prepared { verb: Verb.Insert, body, many: false }
+        }
+        .UpdateOne { filter, change, upsert, sort, array_filters, collation, hint } => {
+            let one = statement(filter, operators(change)?, Reach.One, upsert)
+            one = with_document(move one, "sort", sort)
+            one = with_array_filters(move one, array_filters)
+            Prepared { verb: Verb.Update, body: with_matching(move one, collation, hint), many: false }
+        }
+        .UpdateMany { filter, change, upsert, array_filters, collation, hint } => {
+            let one = statement(filter, operators(change)?, Reach.Every, upsert)
+            one = with_array_filters(move one, array_filters)
+            Prepared { verb: Verb.Update, body: with_matching(move one, collation, hint), many: true }
+        }
+        .ReplaceOne { filter, replacement, upsert, sort, collation, hint } => {
+            let document = bson_of(replacement)?
+            let checked: Result<(), Error> = try check_update(document, false)
+            if checked is .Err(e) { fail ClientError.Failed { error: e.clone() } }
+            let one = statement(filter, mongo.bson.Value.Document(document), Reach.One, upsert)
+            one = with_document(move one, "sort", sort)
+            Prepared { verb: Verb.Update, body: with_matching(move one, collation, hint), many: false }
+        }
+        .DeleteOne { filter, collation, hint } => Prepared {
+            verb: Verb.Delete, body: with_matching(delete_statement(filter, 1i32), collation, hint), many: false,
+        },
+        .DeleteMany { filter, collation, hint } => Prepared {
+            verb: Verb.Delete, body: with_matching(delete_statement(filter, 0i32), collation, hint), many: true,
+        },
+    }
+}
+
+/// Groups consecutive writes of one kind, as many as the server takes in one message.
+priv fn group(x: Connection, writes: Vec<Prepared>) -> Vec<WriteRun> fails { Error } {
+    let bodies: Vec<mongo.bson.Document> = []
+    for w in writes { bodies.push(w.body.clone()) }
+    let sizes = document_sizes(x, bodies)?
+    let batches: Vec<WriteRun> = []
+    let start: u64 = 0u64
+    while start < writes.len() {
+        let end = start + 1u64
+        while end < writes.len() && writes[end].verb == writes[start].verb { end = end + 1u64 }
+        let run: Vec<u64> = []
+        for i in start..end { run.push(sizes[i]) }
+        let from: u64 = 0u64
+        while from < run.len() {
+            let count = batch_length(x, run, from)
+            batches.push(WriteRun { start: start + from, count })
+            from = from + count
+        }
+        start = end
+    }
+    batches
+}
+
+priv fn send_writes(mut x: Connection, coll: Namespace, writes: Vec<Prepared>, batch: WriteRun, options: BulkWriteOptions) -> RunDone
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let verb = writes[batch.start].verb
+    let documents: Vec<mongo.bson.Document> = []
+    for i in batch.start..(batch.start + batch.count) { documents.push(writes[i].body.clone()) }
+    let variables: Option<mongo.bson.Document> = if verb == Verb.Insert { Option.None } else { options.variables.clone() }
+    let command = with_context(write_command(verb_name(verb), coll, options.ordered), variables, options.comment)
+    command = with_write_concern(x, move command, coll)
+    let reply = run_command(mut x, coll.database, command, [Sequence { identifier: sequence_name(verb), documents }])?
+    let upserted: Vec<Upsert> = []
+    if reply.get_view("upserted") is .Some(found) {
+        if found.to_owned() is .Array(items) {
+            for item in items {
+                if item is .Document(d) {
+                    if d.get_view("_id") is .Some(id) {
+                        upserted.push(Upsert { index: batch.start + (number(d, "index") ?? 0i64).to_u64(), id: id.to_owned() })
+                    }
+                }
+            }
+        }
+    }
+    let errors = write_errors(reply, batch.start)
+    check_write_concern(reply)?
+    RunDone {
+        n: (number(reply, "n") ?? 0i64).to_u64(),
+        modified: (number(reply, "nModified") ?? 0i64).to_u64(),
+        upserted,
+        errors,
+    }
+}
+
+/// Sends the writes in order, consecutive ones of a kind together.
+///
+/// It is not atomic: put it inside [[Client.with_transaction]] for all or nothing. A rejected write
+/// fails with `Error.Write`, whose `index` is the position in `writes` and whose `result` says what
+/// was applied. A network or write concern failure part way through does not say what earlier
+/// commands did. A command that holds an `UpdateMany` or `DeleteMany` is not retried.
+pub fn Collection.bulk_write<T: mongo.bson.Bson>(coll: Collection<T>, writes: Vec<WriteModel<T>>, options: BulkWriteOptions = BulkWriteOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    if writes.len() == 0u64 { fail bulk_failure(Error.InvalidArgument { reason: "there are no writes" }) }
+    let inserted_ids: Vec<mongo.bson.Value> = []
+    let prepared: Vec<Prepared> = []
+    for write in writes { prepared.push(prepare(write, mut inserted_ids)?) }
+    // Sizes are checked against the server's limits before the first command.
+    let batches: Vec<WriteRun> = coll.client.run(Kind.Read, { mut x => try group(x, prepared) })?
+    let inserted: u64 = 0u64
+    let matched: u64 = 0u64
+    let modified: u64 = 0u64
+    let deleted: u64 = 0u64
+    let upserted: Vec<Upsert> = []
+    let errors: Vec<WriteError> = []
+    // The server ends a transaction at the first rejected write, whatever the order asked for.
+    let stop_at_error = options.ordered || coll.client.in_transaction()
+    for batch in batches {
+        let verb = prepared[batch.start].verb
+        let kind: Kind = Kind.Write
+        for i in batch.start..(batch.start + batch.count) { if prepared[i].many { kind = Kind.Once } }
+        let done: RunDone = coll.client.run(kind, { mut x => try send_writes(mut x, coll.names, prepared, batch, options) })?
+        match verb {
+            .Insert => { inserted = inserted + done.n }
+            .Update => {
+                // `n` counts matched documents and upserted ones.
+                matched = matched + done.n - done.upserted.len()
+                modified = modified + done.modified
+            }
+            .Delete => { deleted = deleted + done.n }
+        }
+        for u in done.upserted { upserted.push(u.clone()) }
+        for e in done.errors { errors.push(e.clone()) }
+        if stop_at_error && errors.len() > 0u64 { break }
+    }
+    let result = WriteResult { inserted, inserted_ids, matched, modified, deleted, upserted_ids: upserted }
+    if errors.len() > 0u64 { fail bulk_failure(Error.Write { errors, result }) }
+    result
+}

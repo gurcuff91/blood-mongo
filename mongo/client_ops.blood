@@ -100,7 +100,7 @@ priv struct Inserted {
 }
 
 /// What a batch needs to know about the server before anything is sent.
-priv struct Plan {
+struct Plan {
     sizes: Vec<u64>,
     /// How many documents each command takes.
     batches: Vec<u64>,
@@ -113,13 +113,14 @@ priv fn send_batch(mut x: Connection, coll: Namespace, part: Vec<mongo.bson.Docu
     let documents: Vec<mongo.bson.Document> = []
     for d in part { documents.push(d.clone()) }
     let command = with_context(write_command("insert", coll, options.ordered), Option.None, options.comment)
+    command = with_write_concern(x, move command, coll)
     let reply = run_command(mut x, coll.database, command, [Sequence { identifier: "documents", documents }])?
     let errors = write_errors(reply, offset)
     check_write_concern(reply)?
     Inserted { n: (number(reply, "n") ?? 0i64).to_u64(), errors }
 }
 
-priv fn plan_batches(x: Connection, documents: Vec<mongo.bson.Document>) -> Plan fails { Error } {
+fn plan_batches(x: Connection, documents: Vec<mongo.bson.Document>) -> Plan fails { Error } {
     let sizes = document_sizes(x, documents)?
     let batches: Vec<u64> = []
     let start: u64 = 0u64
@@ -146,13 +147,15 @@ fn Client.insert_many(c: Client, coll: Namespace, move documents: Vec<mongo.bson
     let inserted: u64 = 0u64
     let errors: Vec<WriteError> = []
     let start: u64 = 0u64
+    // The server ends a transaction at the first rejected write.
+    let stop_at_error = options.ordered || c.in_transaction()
     for count in plan.batches {
         let part: Vec<mongo.bson.Document> = []
         for i in start..(start + count) { part.push(documents[i].clone()) }
         let done: Inserted = c.run(Kind.Write, { mut x => try send_batch(mut x, coll, part, start, options) })?
         inserted = inserted + done.n
         for e in done.errors { errors.push(e.clone()) }
-        if options.ordered && errors.len() > 0u64 { break }
+        if stop_at_error && errors.len() > 0u64 { break }
         start = start + count
     }
     let result = WriteResult { inserted, inserted_ids: ids }
@@ -300,7 +303,7 @@ fn Client.find(c: Client, coll: Namespace, filter: mongo.bson.Document, options:
 }
 
 /// Whether the pipeline writes its results instead of returning them.
-priv fn writes(pipeline: Vec<mongo.bson.Document>) -> bool {
+fn writes(pipeline: Vec<mongo.bson.Document>) -> bool {
     for stage in pipeline {
         if stage.get_view("$$out") is .Some(_) || stage.get_view("$$merge") is .Some(_) { return true }
     }

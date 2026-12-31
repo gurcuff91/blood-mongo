@@ -20,12 +20,14 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] Connection follow-ups: integration tests against a real server in CI, and investigate reads of
       very large replies: 116 MB from Atlas took 20.6 s against 15.7 s for `mongosh` (one sample). A
       poller is opened for every wait, which may be why.
-- [ ] CRUD still missing: bypass of validation, a write
-      concern and read preference per call, `bulkWrite`, database-level `aggregate`, `explain`.
+- [ ] CRUD still missing: bypass of validation,
+      database-level `aggregate`, `explain`.
       `command` covers them meanwhile.
 - [ ] Explicit sessions, causal consistency and manual `commit` / `abort`.
-- [ ] `with_options` on databases and collections (write concern, read concern, read preference),
-      `bulk_write` and change streams (`watch`).
+- [ ] Change streams (`watch`).
+- [ ] Read preference in `with_options`: reading from secondaries needs server selection and
+      connections to several members.
+- [ ] `bulk_write`: update pipelines.
 - [ ] A task forked inside `with_transaction` is outside it: Blood has no values that a task hands
       down to the tasks it forks, and no way to forbid the fork.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,

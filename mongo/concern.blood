@@ -1,0 +1,83 @@
+/// How durable a write must be and how settled the data a read sees.
+///
+/// Set them in the connection string, or on a database or collection with `with_options`. A
+/// transaction uses its own, and those of the connection string if it has none.
+namespace mongo
+
+/// Which members must have a write before it is acknowledged. A field left at its default is not
+/// sent, so `WriteConcern {}` is the server's own default. Writes without acknowledgement (`w: 0`)
+/// cannot be asked for.
+@derive(Eq, Show)
+pub struct WriteConcern {
+    /// How many members. `0` leaves it unset.
+    pub nodes: u64 = 0,
+    /// `"majority"` or the name of a tag set. It wins over `nodes`.
+    pub mode: str = "",
+    /// Whether the write must be in the on-disk journal.
+    pub journal: Option<bool> = .None,
+    /// How long the server waits for the members before reporting a `WriteConcern` error. `0` does
+    /// not limit it.
+    pub wtimeout_ms: u64 = 0,
+}
+
+pub fn WriteConcern.majority() -> WriteConcern { WriteConcern { mode: "majority" } }
+
+/// How settled the data a read returns is: `local`, `majority`, `linearizable`, `available` or
+/// `snapshot`. An empty level is the server's own default.
+@derive(Eq, Show)
+pub struct ReadConcern {
+    pub level: str = "",
+}
+
+pub fn ReadConcern.majority() -> ReadConcern { ReadConcern { level: "majority" } }
+
+pub fn ReadConcern.local() -> ReadConcern { ReadConcern { level: "local" } }
+
+/// Options of `with_options`. What is left out is inherited.
+pub struct CollectionOptions {
+    pub write_concern: Option<WriteConcern> = .None,
+    pub read_concern: Option<ReadConcern> = .None,
+}
+
+// ---- Into the command ----
+
+/// The `writeConcern` document, `None` if there is nothing to send.
+fn WriteConcern.to_document(w: WriteConcern) -> Option<mongo.bson.Document> {
+    let out = mongo.bson.Document.new()
+    if w.mode != "" {
+        out = out.with("w", mongo.bson.Value.String(w.mode.clone()))
+    } else if w.nodes > 0u64 {
+        out = out.with("w", mongo.bson.Value.Int64(w.nodes.to_i64()))
+    }
+    if w.journal is .Some(on) { out = out.with("j", mongo.bson.Value.Bool(on)) }
+    if w.wtimeout_ms > 0u64 { out = out.with("wtimeout", mongo.bson.Value.Int64(w.wtimeout_ms.to_i64())) }
+    if out.fields.len() == 0u64 { return Option.None }
+    Option.Some(out)
+}
+
+fn ReadConcern.to_document(r: ReadConcern) -> Option<mongo.bson.Document> {
+    if r.level == "" { return Option.None }
+    Option.Some(mongo.bson.Document.new().with("level", mongo.bson.Value.String(r.level.clone())))
+}
+
+fn write_concern_of(concern: Option<WriteConcern>) -> Option<mongo.bson.Document> {
+    if concern is .Some(w) { return w.to_document() }
+    Option.None
+}
+
+fn read_concern_of(concern: Option<ReadConcern>) -> Option<mongo.bson.Document> {
+    if concern is .Some(r) { return r.to_document() }
+    Option.None
+}
+
+/// Adds the collection's write concern. Inside a transaction only the commit carries one.
+fn with_write_concern(c: Connection, move command: mongo.bson.Document, coll: Namespace) -> mongo.bson.Document {
+    if c.tx.live { return command }
+    with_document(move command, "writeConcern", write_concern_of(coll.write_concern))
+}
+
+/// The same for reads, where a transaction sends its own on the first command.
+fn with_read_concern(c: Connection, move command: mongo.bson.Document, coll: Namespace) -> mongo.bson.Document {
+    if c.tx.live { return command }
+    with_document(move command, "readConcern", read_concern_of(coll.read_concern))
+}
