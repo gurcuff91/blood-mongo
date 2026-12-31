@@ -114,6 +114,28 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
                       expect(false, "a bad query was accepted") }
         .Err(e) => { expect(e is .Command { .. }, "a bad query is a command error") }
     }
+    // ---- find and modify ----
+    let queue = mongo.Collection.of("blood_examples", "queue")
+    let _ = c.delete_many(queue, doc("{}")?)?
+    let tasks: Vec<mongo.bson.Document> = [doc("{\"_id\":1,\"state\":\"new\",\"tags\":[1,5,9]}")?, doc("{\"_id\":2,\"state\":\"new\",\"tags\":[]}")?]
+    let _ = c.insert_many(queue, move tasks, true)?
+    let newest = c.find_one_and_update(queue, doc("{\"state\":\"new\"}")?, doc("{\"$$set\":{\"state\":\"taken\"}}")?, mongo.FindOneAndUpdateOptions { sort: .Some(doc("{\"_id\":-1}")?) })?
+    expect(newest is .Some(d) && d == doc("{\"_id\":2,\"state\":\"new\",\"tags\":[]}")?, "find_one_and_update returns the document before")
+    let filtered = c.find_one_and_update(queue, doc("{\"_id\":1}")?, doc("{\"$$set\":{\"tags.$$[big]\":0}}")?, mongo.FindOneAndUpdateOptions { return_document: .After, array_filters: [doc("{\"big\":{\"$$gt\":4}}")?], projection: .Some(doc("{\"tags\":1,\"_id\":0}")?) })?
+    expect(filtered is .Some(d) && d == doc("{\"tags\":[1,0,0]}")?, "array filters, projection and the document after")
+    let upserted = c.find_one_and_update(queue, doc("{\"_id\":3}")?, doc("{\"$$set\":{\"state\":\"new\"}}")?, mongo.FindOneAndUpdateOptions { upsert: true })?
+    expect(upserted is .None, "an upsert returns nothing as the document before")
+    let swapped = c.find_one_and_replace(queue, doc("{\"_id\":3}")?, doc("{\"state\":\"done\"}")?, mongo.FindOneAndReplaceOptions { return_document: .After })?
+    expect(swapped is .Some(d) && d == doc("{\"_id\":3,\"state\":\"done\"}")?, "find_one_and_replace keeps _id")
+    let states = c.distinct(queue, "state", doc("{}")?)?
+    expect(states.len() == 3u64, "distinct")
+    expect(c.estimated_document_count(queue)? == 3u64, "estimated_document_count")
+    let gone = c.find_one_and_delete(queue, doc("{}")?, mongo.FindOneAndDeleteOptions { sort: .Some(doc("{\"_id\":1}")?) })?
+    expect(gone is .Some(d) && d.get_view("_id") is .Some(id) && id.to_owned() == mongo.bson.Value.Int32(1), "find_one_and_delete returns what it removed")
+    expect(c.find_one_and_delete(queue, doc("{\"_id\":1}")?, mongo.FindOneAndDeleteOptions {})? is .None, "and nothing the second time")
+    let clash = try c.find_one_and_update(queue, doc("{\"state\":\"nope\"}")?, doc("{\"$$set\":{\"_id\":2}}")?, mongo.FindOneAndUpdateOptions { upsert: true })
+    expect(clash is .Err(e) && e is .Command { code, .. } && code == 11000i32, "a duplicate key is a command error")
+
     c.ping()?
     expect(true, "the connection is still usable")
 }

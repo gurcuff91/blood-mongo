@@ -168,7 +168,8 @@ no client certificates.
 | On a `Connection` | |
 |---|---|
 | Write | `insert_one`, `insert_many`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many` |
-| Read | `find`, `find_one`, `count_documents`, `aggregate` |
+| Read | `find`, `find_one`, `count_documents`, `estimated_document_count`, `distinct`, `aggregate` |
+| Change and return | `find_one_and_update`, `find_one_and_replace`, `find_one_and_delete` |
 
 `find` and `aggregate` return a `Cursor` (`next`, `all`, `close`). `mongo.to_document` and
 `mongo.from_document` turn your `@derive(mongo.bson.Bson)` types into documents and back. Inserting
@@ -182,6 +183,17 @@ let pipeline: Vec<mongo.bson.Document> = [
 let cursor = c.aggregate(users, pipeline, mongo.AggregateOptions {})?
 defer cursor.close(mut c)
 let totals = cursor.all(mut c)?
+```
+
+The `find_one_and_*` operations change one document and return it in a single step, so two tasks
+cannot take the same one. `find_one_and_update` returns the document as it was unless you ask for
+`.After`:
+
+```blood
+let job = c.find_one_and_update(jobs, waiting, take, mongo.FindOneAndUpdateOptions {
+    sort: .Some(oldest_first),
+    return_document: .After,
+})?
 ```
 
 To try it against a local server:

@@ -53,3 +53,36 @@ pub struct WriteResult {
     /// The `_id` created by an upsert.
     pub upserted_id: Option<mongo.bson.Value> = .None,
 }
+
+/// Which version of the document `find_one_and_update` and `find_one_and_replace` return.
+@derive(Copy, Eq)
+pub enum ReturnDocument {
+    Before,
+    After,
+}
+
+/// Options of `find_one_and_update`.
+pub struct FindOneAndUpdateOptions {
+    /// Which match is changed when there are several.
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+    /// Insert a document if nothing matches.
+    pub upsert: bool = false,
+    pub return_document: ReturnDocument = .Before,
+    /// Which array elements `$$[name]` in the update applies to.
+    pub array_filters: Vec<mongo.bson.Document> = [],
+}
+
+/// Options of `find_one_and_replace`.
+pub struct FindOneAndReplaceOptions {
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+    pub upsert: bool = false,
+    pub return_document: ReturnDocument = .Before,
+}
+
+/// Options of `find_one_and_delete`.
+pub struct FindOneAndDeleteOptions {
+    pub sort: Option<mongo.bson.Document> = .None,
+    pub projection: Option<mongo.bson.Document> = .None,
+}

@@ -20,15 +20,19 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
 - [ ] Connection follow-ups: integration tests against a real server in CI, and investigate reads of
       very large replies: 116 MB from Atlas took 20.6 s against 15.7 s for `mongosh` (one sample). A
       poller is opened for every wait, which may be why.
-- [ ] CRUD options still missing: collation, hint, `let`, comment, array filters, bypass of
-      validation, a write concern and read preference per call, `maxTimeMS`, and `findOneAndUpdate`
-      / `Replace` / `Delete`, `distinct`, `estimatedDocumentCount`, `bulkWrite`, database-level
-      `aggregate`, `explain`. `command` covers them meanwhile.
+- [ ] CRUD options still missing, next up: collation, hint, `let`, comment, `maxTimeMS` and pipeline
+      updates, across all operations.
+- [ ] CRUD still missing: array filters on `update_one`/`update_many`, bypass of validation, a write
+      concern and read preference per call, `bulkWrite`, database-level `aggregate`, `explain`.
+      `command` covers them meanwhile.
 - [ ] Logical sessions (`lsid`): needed for transactions and retryable writes.
 - [ ] A typed cursor, so each document decodes into a struct as it is read.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
 - [ ] Client: a waiting task keeps a carrier thread (about 254 in flight on a 12-core Mac).
+- [ ] Client: waiting tasks are not served in arrival order. With 50 tasks claiming 1000 jobs on 10
+      connections, 36 waited over 1 s for their first one. Likely a returning task takes the permit
+      again before the waiter wakes.
 - [ ] Client: monitor the cluster (SDAM) instead of looking for the
       primary only when connecting, read preferences, retryable reads and writes, `maxPoolSize=0`.
 - [ ] DNS: TCP fallback for truncated answers, Windows (no `resolv.conf`), and Punycode names.

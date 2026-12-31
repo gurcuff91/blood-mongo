@@ -1,0 +1,145 @@
+/// The `find_one_and_*` operations, `distinct` and the estimated count, against a scripted server.
+namespace mongo
+
+priv fn shown(r: Result<Option<mongo.bson.Document>, Error>) -> str {
+    match r {
+        .Ok(found) => if found is .Some(d) { d.to_relaxed_json() } else { "none" },
+        .Err(e) => "$e",
+    }
+}
+
+priv fn call(mut c: Connection, what: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let coll = Collection.of("db", "c")
+    let filter = parse("{\"a\":1}")
+    let change = parse("{\"$$inc\":{\"n\":1}}")
+    if what == "update" {
+        shown(try c.find_one_and_update(coll, filter, change, FindOneAndUpdateOptions {}))
+    } else if what == "update all options" {
+        shown(try c.find_one_and_update(coll, filter, change, FindOneAndUpdateOptions {
+            sort: .Some(parse("{\"n\":-1}")), projection: .Some(parse("{\"n\":1}")), upsert: true,
+            return_document: .After, array_filters: [parse("{\"x.y\":2}")],
+        }))
+    } else if what == "replace" {
+        shown(try c.find_one_and_replace(coll, filter, parse("{\"b\":2}"), FindOneAndReplaceOptions {}))
+    } else if what == "replace all options" {
+        shown(try c.find_one_and_replace(coll, filter, parse("{\"b\":2}"), FindOneAndReplaceOptions {
+            sort: .Some(parse("{\"n\":-1}")), projection: .Some(parse("{\"n\":1}")), upsert: true, return_document: .After,
+        }))
+    } else if what == "delete" {
+        shown(try c.find_one_and_delete(coll, filter, FindOneAndDeleteOptions {}))
+    } else if what == "delete all options" {
+        shown(try c.find_one_and_delete(coll, filter, FindOneAndDeleteOptions { sort: .Some(parse("{\"n\":-1}")), projection: .Some(parse("{\"n\":1}")) }))
+    } else if what == "update without operators" {
+        shown(try c.find_one_and_update(coll, filter, parse("{\"n\":1}"), FindOneAndUpdateOptions {}))
+    } else if what == "empty update" {
+        shown(try c.find_one_and_update(coll, filter, parse("{}"), FindOneAndUpdateOptions {}))
+    } else if what == "replace with operators" {
+        shown(try c.find_one_and_replace(coll, filter, change, FindOneAndReplaceOptions {}))
+    } else if what == "distinct" {
+        let r: Result<Vec<mongo.bson.Value>, Error> = try c.distinct(coll, "city", filter)
+        match r {
+            .Ok(values) => parse("{}").with("v", mongo.bson.Value.Array(values.clone())).to_relaxed_json(),
+            .Err(e) => "$e",
+        }
+    } else {
+        let r: Result<u64, Error> = try c.estimated_document_count(coll)
+        match r {
+            .Ok(n) => "$n",
+            .Err(e) => "$e",
+        }
+    }
+}
+
+/// Runs one operation against one reply. Returns the outcome, then the request if one was sent.
+priv fn one_call(what: str, reply: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let report: str = ""
+    scope {
+        let replies: Vec<str> = [hello(1000u64, 48_000_000u64), reply.clone()]
+        let server = fork { record(listener, replies) }
+        let opened: Result<Connection, Error> = try connect(port)
+        match move opened {
+            .Ok(c) => {
+                report.push(call(mut c, what))
+                c.close()
+            }
+            .Err(e) => { report.push("$e") }
+        }
+        let seen = server.join_ok()
+        for i in 1..seen.len() {
+            report.push(" | ")
+            report.push(seen[i])
+        }
+    }
+    report
+}
+
+priv const HEAD: str = "{\"findAndModify\":\"c\",\"query\":{\"a\":1}";
+priv const SHAPING: str = ",\"sort\":{\"n\":-1},\"fields\":{\"n\":1}";
+priv const FOUND: str = "{\"ok\":1,\"value\":{\"_id\":7}}";
+
+test "find and modify: update sends only what was asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = one_call("update", FOUND)?
+        assert got == "{\"_id\":7} | ${HEAD},\"update\":{\"$$inc\":{\"n\":1}},\"$$db\":\"db\"}"
+        let full = one_call("update all options", FOUND)?
+        assert full == "{\"_id\":7} | ${HEAD}${SHAPING},\"update\":{\"$$inc\":{\"n\":1}},\"upsert\":true,\"new\":true,\"arrayFilters\":[{\"x.y\":2}],\"$$db\":\"db\"}"
+    }
+}
+
+test "find and modify: replace and delete" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replaced = one_call("replace", FOUND)?
+        assert replaced == "{\"_id\":7} | ${HEAD},\"update\":{\"b\":2},\"$$db\":\"db\"}"
+        let full = one_call("replace all options", FOUND)?
+        assert full == "{\"_id\":7} | ${HEAD}${SHAPING},\"update\":{\"b\":2},\"upsert\":true,\"new\":true,\"$$db\":\"db\"}"
+        let deleted = one_call("delete", FOUND)?
+        assert deleted == "{\"_id\":7} | ${HEAD},\"remove\":true,\"$$db\":\"db\"}"
+        let sorted = one_call("delete all options", FOUND)?
+        assert sorted == "{\"_id\":7} | ${HEAD}${SHAPING},\"remove\":true,\"$$db\":\"db\"}"
+    }
+}
+
+test "find and modify: no match, server errors and odd replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert one_call("delete", "{\"ok\":1,\"value\":null}")?.starts_with("none | ")
+        assert one_call("update", "{\"ok\":0,\"code\":11000,\"codeName\":\"DuplicateKey\",\"errmsg\":\"dup\"}")?.starts_with("Error.Command { code: 11000, name: DuplicateKey, message: dup }")
+        assert one_call("update", "{\"ok\":1,\"value\":{\"_id\":7},\"writeConcernError\":{\"code\":64,\"errmsg\":\"waiting\"}}")?.starts_with("Error.WriteConcern { code: 64, message: waiting }")
+        assert one_call("update", "{\"ok\":1}")?.starts_with("Error.Unexpected { reason: the reply has no value }")
+        assert one_call("update", "{\"ok\":1,\"value\":3}")?.starts_with("Error.Unexpected { reason: the value is not a document }")
+    }
+}
+
+test "find and modify: a bad update or replacement is never sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for what in ["update without operators", "empty update", "replace with operators"] {
+            let got = one_call(what, FOUND)?
+            assert got.starts_with("Error.InvalidArgument")
+            assert !got.contains(" | ")
+        }
+    }
+}
+
+test "distinct: returns the values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = one_call("distinct", "{\"ok\":1,\"values\":[\"Lima\",\"Quito\",3]}")?
+        assert got == "{\"v\":[\"Lima\",\"Quito\",3]} | {\"distinct\":\"c\",\"key\":\"city\",\"query\":{\"a\":1},\"$$db\":\"db\"}"
+        assert one_call("distinct", "{\"ok\":1}")?.starts_with("Error.Unexpected { reason: the reply has no values }")
+        assert one_call("distinct", "{\"ok\":1,\"values\":1}")?.starts_with("Error.Unexpected { reason: the values are not an array }")
+    }
+}
+
+test "estimated count: asks for the collection's count without a filter" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = one_call("count", "{\"ok\":1,\"n\":251}")?
+        assert got == "251 | {\"count\":\"c\",\"$$db\":\"db\"}"
+        assert one_call("count", "{\"ok\":1}")?.starts_with("Error.Unexpected { reason: the reply has no count }")
+    }
+}

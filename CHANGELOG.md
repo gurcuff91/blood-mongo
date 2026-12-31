@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `mongo`: `find_one_and_update`, `find_one_and_replace` and `find_one_and_delete`, with `sort`,
+  `projection`, `upsert`, `return_document` and `array_filters`.
+- `mongo`: `distinct` and `estimated_document_count`.
+
 ## [0.5.0] - 2026-12-30
 
 One `Client` for many tasks. `mongo.bson` has no API changes since 0.1.0.

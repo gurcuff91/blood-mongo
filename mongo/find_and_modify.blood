@@ -1,0 +1,100 @@
+/// Changing one document and getting it back in the same step, and two reads that answer with
+/// values or a count instead of documents.
+namespace mongo
+
+priv fn modify_command(coll: Collection, filter: mongo.bson.Document, sort: Option<mongo.bson.Document>, projection: Option<mongo.bson.Document>) -> mongo.bson.Document {
+    let command = command_for("findAndModify", coll).with("query", mongo.bson.Value.Document(filter.clone()))
+    if sort is .Some(s) { command = command.with("sort", mongo.bson.Value.Document(s.clone())) }
+    if projection is .Some(p) { command = command.with("fields", mongo.bson.Value.Document(p.clone())) }
+    command
+}
+
+priv fn with_change(move command: mongo.bson.Document, change: mongo.bson.Document, upsert: bool, return_document: ReturnDocument) -> mongo.bson.Document {
+    let out = command.with("update", mongo.bson.Value.Document(change.clone()))
+    if upsert { out = out.with("upsert", mongo.bson.Value.Bool(true)) }
+    if return_document == ReturnDocument.After { out = out.with("new", mongo.bson.Value.Bool(true)) }
+    out
+}
+
+/// Runs a `findAndModify` and returns the document in the reply, `None` if it is null.
+priv fn modify(mut c: Connection, database: str, command: mongo.bson.Document) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let reply = run_command(mut c, database, command, [])?
+    check_write_concern(reply)?
+    let found = reply.get_view("value") ?? fail Error.Unexpected { reason: "the reply has no value" }
+    match found.to_owned() {
+        .Document(d) => Option.Some(d.clone()),
+        .Null => Option.None,
+        _ => fail Error.Unexpected { reason: "the value is not a document" },
+    }
+}
+
+/// Applies `change` (operators such as `$$set`) to the first match and returns that document, as
+/// it was or, with `ReturnDocument.After`, as it became. The server does both as one operation.
+///
+/// `None` means nothing matched. It is also the answer of an upsert that inserted when the
+/// document before the change was asked for.
+///
+/// A rejected write, such as a duplicate key, is `Error.Command`. After `Error.WriteConcern` the
+/// change has happened, but the document is not returned.
+pub fn Connection.find_one_and_update(mut c: Connection, coll: Collection, filter: mongo.bson.Document, change: mongo.bson.Document, options: FindOneAndUpdateOptions) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    check_update(change, true)?
+    let command = with_change(modify_command(coll, filter, options.sort, options.projection), change, options.upsert, options.return_document)
+    if options.array_filters.len() > 0u64 { command = command.with("arrayFilters", array_of_documents(options.array_filters)) }
+    modify(mut c, coll.database, command)?
+}
+
+/// Replaces the first match, keeping its `_id`, and returns it as [[Connection.find_one_and_update]]
+/// does.
+pub fn Connection.find_one_and_replace(mut c: Connection, coll: Collection, filter: mongo.bson.Document, replacement: mongo.bson.Document, options: FindOneAndReplaceOptions) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    check_update(replacement, false)?
+    let command = with_change(modify_command(coll, filter, options.sort, options.projection), replacement, options.upsert, options.return_document)
+    modify(mut c, coll.database, command)?
+}
+
+/// Deletes the first match and returns it, `None` if nothing matched.
+pub fn Connection.find_one_and_delete(mut c: Connection, coll: Collection, filter: mongo.bson.Document, options: FindOneAndDeleteOptions) -> Option<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let command = modify_command(coll, filter, options.sort, options.projection).with("remove", mongo.bson.Value.Bool(true))
+    modify(mut c, coll.database, command)?
+}
+
+/// The different values of `field` among the documents matching `filter`. An array field counts
+/// each element. The server answers in one reply, so it fails above 16 MiB of values.
+pub fn Connection.distinct(mut c: Connection, coll: Collection, field: str, filter: mongo.bson.Document) -> Vec<mongo.bson.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let command = command_for("distinct", coll)
+        .with("key", mongo.bson.Value.String(field.clone()))
+        .with("query", mongo.bson.Value.Document(filter.clone()))
+    let reply = run_command(mut c, coll.database, command, [])?
+    let found = reply.get_view("values") ?? fail Error.Unexpected { reason: "the reply has no values" }
+    let out: Vec<mongo.bson.Value> = []
+    match found.to_owned() {
+        .Array(items) => { for item in items { out.push(item.clone()) } }
+        _ => fail Error.Unexpected { reason: "the values are not an array" },
+    }
+    out
+}
+
+/// How many documents the collection holds, from its metadata: fast, without a filter, and not
+/// exact on a sharded cluster or after an unclean shutdown. See [[Connection.count_documents]].
+pub fn Connection.estimated_document_count(mut c: Connection, coll: Collection) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let reply = run_command(mut c, coll.database, command_for("count", coll), [])?
+    let n = number(reply, "n") ?? fail Error.Unexpected { reason: "the reply has no count" }
+    n.to_u64()
+}
