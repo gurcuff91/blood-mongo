@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+A collection-based API, in the style of the other drivers.
+
+### Changed (breaking)
+- The operations moved from `Client` to typed collections:
+
+  | Before | Now |
+  |---|---|
+  | `mongo.Collection.of("shop", "users")` | `client.db("shop").collection("users")` or `mongo.Collection.of(client, "shop", "users")` |
+  | `client.find_one(users, filter)` | `users.find_one(filter)` |
+  | `client.find(users, filter)` then `cursor.close(client)` | `users.find(filter).to_list()` or `.cursor()` then `cursor.close()` |
+  | `client.with_transaction({ mut tx => ... })` | `client.with_transaction({ => ... })`, using the collections |
+
+- The names-only `Collection` used with a `Connection` is now `Namespace`.
+- Inside a transaction, the operations of the task join it by themselves.
+- `Error.Command` and `Error.WriteConcern` carry the server's `labels`, and `Error` has a new
+  variant, `Convert`.
+- `ClientCursor` is gone.
+
+### Added
+- `Database`, and `Collection<T>` for any `@derive(mongo.bson.Bson)` type.
+- Queries built step by step, `aggregate(...).returning()`, and `find_by_id`.
+- `list_database_names`, `list_collection_names`, `Database.command` and `drop`, and
+  `Collection.create`, `drop`, `create_index`, `list_indexes` and `drop_index`.
+- `is_duplicate_key`, `is_timeout`, `has_label`, `code` and `error` on failures.
+
 ## [0.9.0] - 2026-12-30
 
 Transactions.

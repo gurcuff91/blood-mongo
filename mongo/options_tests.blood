@@ -63,7 +63,7 @@ priv fn drain(move r: Result<Cursor, Error>, mut c: Connection) -> str
 priv fn run_case(mut c: Connection, what: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
 {
-    let coll = Collection.of("db", "c")
+    let coll = Namespace.of("db", "c")
     let filter = parse("{\"a\":1}")
     let set = parse("{\"$$set\":{\"n\":1}}")
     let stages: Vec<mongo.bson.Document> = [parse("{\"$$set\":{\"n\":1}}"), parse("{\"$$unset\":\"m\"}")]

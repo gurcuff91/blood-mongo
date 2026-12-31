@@ -95,7 +95,7 @@ priv fn insert_session(n: u64, ordered: bool, move replies: Vec<str>) -> str
         match move opened {
             .Ok(c) => {
                 provide { mongo.bson.ObjectIds.Sequential } {
-                    let r = try c.insert_many(Collection.of("db", "c"), docs(n), InsertManyOptions { ordered })
+                    let r = try c.insert_many(Namespace.of("db", "c"), docs(n), InsertManyOptions { ordered })
                     report.push(inserted(r))
                 }
                 c.close()
@@ -148,7 +148,7 @@ test "crud: an unordered insert tries every batch and numbers errors across them
 test "crud: a write concern error is reported" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let got = insert_session(1u64, true, [hello(10u64, 48_000_000u64), "{\"ok\":1,\"n\":1,\"writeConcernError\":{\"code\":64,\"errmsg\":\"waiting\"}}"])?
-        assert got == "Error.WriteConcern { code: 64, message: waiting } | ${request(true, 1u64)}"
+        assert got == "Error.WriteConcern { code: 64, message: waiting, labels: [] } | ${request(true, 1u64)}"
     }
 }
 
@@ -170,7 +170,7 @@ priv fn find_session(take: u64, move replies: Vec<str>) -> str
         let opened: Result<Connection, Error> = try connect(port)
         match move opened {
             .Ok(c) => {
-                let found: Result<Cursor, Error> = try c.find(Collection.of("db", "c"), parse("{}"), FindOptions { batch_size: 2u64 })
+                let found: Result<Cursor, Error> = try c.find(Namespace.of("db", "c"), parse("{}"), FindOptions { batch_size: 2u64 })
                 match move found {
                     .Ok(cur) => {
                         for _ in 0..take {
@@ -236,7 +236,7 @@ test "crud: invalid writes are refused before anything is sent" {
             let opened: Result<Connection, Error> = try connect(port)
             match move opened {
                 .Ok(c) => {
-                    let coll = Collection.of("db", "c")
+                    let coll = Namespace.of("db", "c")
                     let a = try c.insert_many(coll, [])
                     let b = try c.update_one(coll, parse("{}"), parse("{\"name\":1}"))
                     let d = try c.update_one(coll, parse("{}"), parse("{}"))

@@ -1,0 +1,353 @@
+/// Typed collections, queries, administration and the transaction of a task, against the scripted
+/// server of `transaction_tests.blood`.
+namespace mongo
+
+@derive(mongo.bson.Bson)
+priv struct City {
+    @mongo.bson.Bson(rename: "_id")
+    id: i32,
+    name: str,
+}
+
+priv fn reply_of(items: str) -> str {
+    "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[${items}]}}"
+}
+
+priv const LIMA: str = "{\"_id\":1,\"name\":\"Lima\"}";
+priv const QUITO: str = "{\"_id\":2,\"name\":\"Quito\"}";
+
+priv fn city_line(city: Option<City>) -> str {
+    if city is .Some(c) {
+        let id = c.id
+        return "$id:${c.name}"
+    }
+    "none"
+}
+
+priv fn outcome_of<T>(r: Result<T, ClientError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => "$e",
+    }
+}
+
+priv fn city_collection(client: Client) -> Collection<City> { client.db("db").collection("c") }
+
+priv fn visit_cities(cities: Collection<City>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    let _ = cities.insert_one(City { id: 1, name: "Lima" })?
+    let _ = cities.update_one(mongo.bson.Document.new(), parse("{\"$$set\":{\"name\":\"x\"}}"))?
+}
+
+priv fn case_typed(client: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    let all = city_collection(client)
+    let out: str = city_line(all.find_one(parse("{\"name\":\"Lima\"}"))?)
+    out.push(" ${city_line(all.find_by_id(mongo.bson.Value.Int32(2))?)}")
+    let _ = all.insert_one(City { id: 3, name: "Cusco" })?
+    let _ = all.insert_many([City { id: 4, name: "Ica" }, City { id: 5, name: "Puno" }])?
+    let _ = all.replace_one(parse("{\"_id\":3}"), City { id: 3, name: "Tacna" })?
+    out.push(" ${city_line(all.find_one_and_replace(parse("{}"), City { id: 1, name: "Piura" })?)}")
+    out.push(" ${outcome_of(try all.find_one(parse("{}")))}")
+    out
+}
+
+/// Reads a cursor one by one. It is closed on return, which gives its connection back.
+priv fn walked(all: Collection<City>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let cursor = all.find().cursor()?
+    defer cursor.close()
+    "${city_line(cursor.next()?)} ${city_line(cursor.next()?)} ${city_line(cursor.next()?)}"
+}
+
+priv fn case_query(client: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let all = city_collection(client)
+    let listed = all.find(parse("{\"a\":1}")).sort(parse("{\"name\":1}")).skip(2u64).limit(10u64).project(parse("{\"name\":1}"))
+        .batch_size(5u64).hint(Hint.Name { name: "by_name" }).collation(parse("{\"locale\":\"es\"}"))
+        .comment(mongo.bson.Value.String("why")).max_time_ms(50u64).variables(parse("{\"v\":1}")).to_list()?
+    let out: str = ""
+    for c in listed { out.push("${c.name} ") }
+    out.push("| ${walked(all)?}")
+    let grouped = all.aggregate([parse("{\"$$match\":{}}")]).to_list()?
+    let n = grouped.len()
+    out.push(" | $n")
+    let typed: Aggregation<City> = all.aggregate([parse("{\"$$match\":{}}")]).returning()
+    let rows = typed.to_list()?
+    let m = rows.len()
+    out.push(" $m")
+    out
+}
+
+priv fn case_admin(client: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let out: str = ""
+    for name in client.list_database_names()? { out.push("$name ") }
+    for name in client.db("db").list_collection_names()? { out.push("$name ") }
+    let all = city_collection(client)
+    all.create()?
+    out.push("${all.create_index(parse("{\"name\":1,\"_id\":-1}"))?} ")
+    out.push(all.create_index(parse("{\"at\":1}"), IndexOptions { name: "old", unique: true, sparse: true, expire_after_seconds: 60, partial_filter: .Some(parse("{\"a\":1}")), collation: .Some(parse("{\"locale\":\"es\"}")) })?)
+    let n = all.list_indexes()?.len()
+    out.push(" $n")
+    all.drop_index("old")?
+    // Not being there is not a failure.
+    all.drop()?
+    client.db("db").drop()?
+    out
+}
+
+priv fn case_errors(client: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+{
+    let all = city_collection(client)
+    let out: str = ""
+    let inserted = try all.insert_one(City { id: 1, name: "Lima" })
+    let changed = try all.find_one_and_update(parse("{}"), parse("{\"$$set\":{\"_id\":2}}"))
+    let slow = try all.count_documents(parse("{}"))
+    if inserted is .Err(e) { let d = e.is_duplicate_key() ; let t = e.is_timeout() ; out.push("$d $t; ") }
+    if changed is .Err(e) { let d = e.is_duplicate_key() ; let l = e.has_label("Custom") ; let o = e.has_label("Other") ; out.push("$d $l $o; ") }
+    if slow is .Err(e) { let t = e.is_timeout() ; let d = e.is_duplicate_key() ; out.push("$t $d") }
+    out
+}
+
+priv fn case_transaction(client: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    let all = city_collection(client)
+    let done: Result<u64, ClientError> = client.with_transaction({ =>
+        let inside: Result<u64, ClientError> = try {
+            visit_cities(all)?
+            let cursor = all.find().cursor()?
+            defer cursor.close()
+            let rows = cursor.to_list()?
+            rows.len()
+        }
+        inside
+    })?
+    let n: u64 = done?
+    let _ = all.count_documents(parse("{}"))?
+    "$n"
+}
+
+priv fn one() -> Result<u64, ClientError> { Result.Ok(1u64) }
+
+priv fn nested(client: Client) -> Result<str, ClientError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let again: Result<Result<u64, ClientError>, ClientError> = try client.with_transaction(one)
+    Result.Ok(outcome_of(again))
+}
+
+priv fn case_nested(client: Client) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let done: Result<str, ClientError> = client.with_transaction({ => nested(client) })?
+    done?
+}
+
+priv fn api_case(client: Client, what: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+{
+    let done: Result<str, ClientError> = try {
+        if what == "typed" { case_typed(client)? }
+        else if what == "query" { case_query(client)? }
+        else if what == "admin" { case_admin(client)? }
+        else if what == "errors" { case_errors(client) }
+        else if what == "transaction" { case_transaction(client)? }
+        else { case_nested(client)? }
+    }
+    match done {
+        .Ok(s) => s.clone(),
+        .Err(e) => "$e",
+    }
+}
+
+/// Runs one case on a client of one connection. Returns what it said, then the commands sent.
+priv fn show_case(what: str, move replies: Vec<str>, move commands: Vec<str>) -> (str, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = listen_loopback()?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    let said: str = ""
+    let sent: str = ""
+    let script: Vec<str> = [RS.clone()]
+    for r in replies { script.push(r.clone()) }
+    scope {
+        let server = fork { record(listener, script) }
+        let uri = "mongodb://127.0.0.1:${port}/?maxPoolSize=1"
+        let connected: Result<Client, ClientError> = try Client.connect(uri, ClientOptions {})
+        match move connected {
+            .Ok(client) => {
+                provide { mongo.bson.ObjectIds.Sequential } {
+                    said.push(api_case(client, what))
+                }
+                client.close()
+            }
+            .Err(e) => { said.push("$e") }
+        }
+        let seen = server.join_ok()
+        for i in 1..seen.len() {
+            sent.push(seen[i])
+            sent.push("\n")
+        }
+    }
+    (said, sent)
+}
+
+priv const ACK: str = "{\"ok\":1,\"n\":1}";
+
+test "collections: documents become the collection's type and back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replies: Vec<str> = [reply_of(LIMA), reply_of(QUITO), ACK, "{\"ok\":1,\"n\":2}", ACK, "{\"ok\":1,\"value\":${LIMA}}", reply_of("{\"_id\":\"wrong\"}")]
+        let (said, sent) = show_case("typed", move replies, [])?
+        assert said.starts_with("1:Lima 2:Quito 1:Lima ClientError.Failed { error: Error.Convert")
+        assert sent.contains("\"filter\":{\"_id\":2}")
+        assert sent.contains("{\"insert\":\"c\"")
+        assert sent.contains("+2")
+        assert sent.contains("\"update\":{\"_id\":1,\"name\":\"Piura\"}")
+    }
+}
+
+test "collections: a query is sent when its results are asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let open = "{\"ok\":1,\"cursor\":{\"id\":7,\"ns\":\"db.c\",\"firstBatch\":[${LIMA}]}}"
+        let more = "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"nextBatch\":[${QUITO}]}}"
+        let replies: Vec<str> = [reply_of("${LIMA},${QUITO}"), open, more, reply_of("${LIMA}"), reply_of(QUITO)]
+        let (said, sent) = show_case("query", move replies, [])?
+        assert said == "Lima Quito | 1:Lima 2:Quito none | 1 1"
+        assert sent.starts_with("{\"find\":\"c\",\"filter\":{\"a\":1},\"sort\":{\"name\":1},\"projection\":{\"name\":1},\"skip\":2,\"limit\":10,\"batchSize\":5,\"collation\":{\"locale\":\"es\"},\"hint\":\"by_name\",\"let\":{\"v\":1},\"comment\":\"why\",\"maxTimeMS\":50,")
+        assert sent.contains("\n{\"find\":\"c\",\"filter\":{},\"$$db\":\"db\"")
+        assert sent.contains("\n{\"getMore\":7,")
+    }
+}
+
+test "collections: administration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let databases = "{\"ok\":1,\"databases\":[{\"name\":\"admin\"},{\"name\":\"db\"}]}"
+        let missing = "{\"ok\":0,\"code\":26,\"codeName\":\"NamespaceNotFound\",\"errmsg\":\"ns not found\"}"
+        let replies: Vec<str> = [databases, reply_of("{\"name\":\"c\"}"), ACK, ACK, ACK, reply_of("{\"name\":\"_id_\"},{\"name\":\"old\"}"), ACK, missing, ACK]
+        let (said, sent) = show_case("admin", move replies, [])?
+        assert said == "admin db c name_1__id_-1 old 2"
+        assert sent.contains("{\"listDatabases\":1,\"nameOnly\":true")
+        assert sent.contains("{\"listCollections\":1,\"nameOnly\":true")
+        assert sent.contains("{\"create\":\"c\"")
+        assert sent.contains("{\"createIndexes\":\"c\",\"indexes\":[{\"key\":{\"name\":1,\"_id\":-1},\"name\":\"name_1__id_-1\"}]")
+        assert sent.contains("\"name\":\"old\",\"unique\":true,\"sparse\":true,\"expireAfterSeconds\":60,\"partialFilterExpression\":{\"a\":1},\"collation\":{\"locale\":\"es\"}}]")
+        assert sent.contains("{\"dropIndexes\":\"c\",\"index\":\"old\"")
+        assert sent.contains("{\"drop\":\"c\"")
+        assert sent.contains("{\"dropDatabase\":1")
+    }
+}
+
+test "collections: a failure can be asked what it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rejected = "{\"ok\":1,\"n\":0,\"writeErrors\":[{\"index\":0,\"code\":11000,\"errmsg\":\"dup\"}]}"
+        let refused = "{\"ok\":0,\"code\":11000,\"codeName\":\"DuplicateKey\",\"errmsg\":\"dup\",\"errorLabels\":[\"Custom\"]}"
+        let slow = "{\"ok\":0,\"code\":50,\"codeName\":\"MaxTimeMSExpired\",\"errmsg\":\"slow\"}"
+        let (said, _) = show_case("errors", [rejected, refused, slow], [])?
+        assert said == "true false; true true false; true false"
+    }
+}
+
+test "collections: in a transaction, the task's operations are part of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replies: Vec<str> = [ACK, ACK, reply_of("${LIMA}"), ACK, "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[{\"n\":1}]}}"]
+        let (said, sent) = show_case("transaction", move replies, [])?
+        assert said == "1"
+            for command in ["{\"insert\"", "{\"update\"", "{\"find\""] { assert sent.contains(command) }
+        assert sent.contains("\"autocommit\":false,\"startTransaction\":true")
+        assert sent.contains("{\"commitTransaction\":1")
+        // What comes after the commit is outside.
+        assert !sent[position_of(sent, "{\"commitTransaction\"")..sent.len()].contains("{\"aggregate\":\"c\",\"pipeline\":[{\"$$match\":{}},{\"$$group\":{\"_id\":1,\"n\":{\"$$sum\":1}}}],\"cursor\":{},\"autocommit\"")
+    }
+}
+
+priv fn position_of(text: str, what: str) -> u64 {
+    text.find(what) ?? 0u64
+}
+
+test "collections: a transaction inside another is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, sent) = show_case("nested", [], [])?
+        assert said.contains("this task is already in a transaction")
+        assert !sent.contains("commitTransaction")
+    }
+}
+
+test "collections: errors answer about codes and labels" {
+    let dup = Error.Command { code: 11000, name: "DuplicateKey", message: "d", labels: ["A"] }
+    assert dup.code() is .Some(c) && c == 11000i32
+    assert dup.has_label("A") && !dup.has_label("B")
+    let weak = Error.WriteConcern { code: 64, message: "w", labels: ["B"] }
+    assert weak.code() is .Some(c) && c == 64i32
+    assert weak.has_label("B") && !weak.is_duplicate_key()
+    let timed = Error.Net { error: NetError.TimedOut }
+    assert timed.is_timeout() && timed.code() is .None
+    assert ClientError.PoolExhausted.is_timeout() && !ClientError.Closed.is_timeout()
+    assert ClientError.Failed { error: dup }.is_duplicate_key()
+}
+
+priv fn tally(all: Collection<City>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    outcome_of(try all.count_documents(mongo.bson.Document.new()))
+}
+
+priv fn forked(client: Client) -> Result<str, ClientError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let all = city_collection(client)
+    let other: str = ""
+    scope {
+        let task = fork { tally(all) }
+        other = task.join_ok()
+    }
+    Result.Ok(other)
+}
+
+test "collections: a task forked in a transaction is not part of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A pool of two: the transaction holds one and the forked task takes the other.
+        let listener = listen_loopback()?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let first = fork { record(listener, [RS.clone()]) }
+            // The client dials in order: the server task takes the connection of its turn.
+            let began = std.sys.Clock.now()
+            while std.sys.Clock.now() - began < 20_000_000u64 {}
+            let connected: Result<Client, ClientError> = try Client.connect("mongodb://127.0.0.1:${port}/?maxPoolSize=2", ClientOptions {})
+            let second = fork { record(listener, [RS.clone(), found_count()]) }
+            match move connected {
+                .Ok(client) => {
+                    let done: Result<Result<str, ClientError>, ClientError> = try client.with_transaction({ => forked(client) })
+                    assert done is .Ok(inner) && inner is .Ok(text) && text == "ok"
+                    client.close()
+                }
+                .Err(_) => { assert false }
+            }
+            let _ = first.join_ok()
+            let seen = second.join_ok()
+            assert seen.len() >= 2u64 && seen[1u64].starts_with("{\"aggregate\"") && !seen[1u64].contains("autocommit")
+        }
+    }
+}
+
+priv fn found_count() -> str {
+    "{\"ok\":1,\"cursor\":{\"id\":0,\"ns\":\"db.c\",\"firstBatch\":[{\"n\":1}]}}"
+}

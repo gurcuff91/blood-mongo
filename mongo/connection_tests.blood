@@ -130,7 +130,7 @@ test "connection: a reply that arrives byte by byte is assembled" {
 test "connection: a rejected command leaves the connection usable" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let got = session([Act.Ok, Act.CommandError, Act.Ok], 2u64, 2_000u64)?
-        assert got == "open; Error.Command { code: 13, name: Unauthorized, message: not allowed }; ok"
+        assert got == "open; Error.Command { code: 13, name: Unauthorized, message: not allowed, labels: [] }; ok"
     }
 }
 
@@ -177,7 +177,7 @@ test "connection: an old server is refused" {
 
 test "connection: a failed handshake is reported" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert session([Act.CommandError], 0u64, 2_000u64)? == "Error.Command { code: 13, name: Unauthorized, message: not allowed }"
+        assert session([Act.CommandError], 0u64, 2_000u64)? == "Error.Command { code: 13, name: Unauthorized, message: not allowed, labels: [] }"
     }
 }
 

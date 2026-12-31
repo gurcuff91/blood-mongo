@@ -1,16 +1,17 @@
 /// The names and results of the CRUD operations. Their options are in `options.blood`.
 namespace mongo
 
-/// A collection in a database. It is only a name: nothing is opened or created.
+/// A database and a collection name, for the operations of a `Connection`. A `Client` has
+/// [[Collection]] instead.
 @derive(Eq, Show)
-pub struct Collection {
+pub struct Namespace {
     pub database: str,
     pub name: str,
 }
 
-/// `Collection.of("shop", "orders")`.
-pub fn Collection.of(database: str, name: str) -> Collection {
-    Collection { database: database.clone(), name: name.clone() }
+/// `Namespace.of("shop", "orders")`.
+pub fn Namespace.of(database: str, name: str) -> Namespace {
+    Namespace { database: database.clone(), name: name.clone() }
 }
 
 /// One rejected write. `index` counts from the start of the call, across batches.

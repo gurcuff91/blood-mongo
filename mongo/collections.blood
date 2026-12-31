@@ -1,0 +1,193 @@
+/// Databases and collections of a `Client`: what most programs use.
+///
+/// A [[Collection]] borrows its client, so the client cannot be closed while one is still used, and
+/// it is shared by tasks like the client. Its documents are of one type: any with
+/// `@derive(mongo.bson.Bson)`, or `mongo.bson.Document` for free form. Filters, updates and
+/// pipelines are always documents.
+///
+/// Inside [[Client.with_transaction]] the operations of the task are part of the transaction.
+namespace mongo
+
+/// A database of a client. Nothing is opened or created.
+pub struct Database {
+    priv client: view Client,
+    pub name: str,
+}
+
+/// A collection of documents of type `T`.
+pub struct Collection<T> {
+    priv client: view Client,
+    priv names: Namespace,
+}
+
+pub fn Client.db(c: Client, name: str) -> Database {
+    Database { client: c, name: name.clone() }
+}
+
+/// The database named in the connection string, or `test` if it names none.
+pub fn Client.default_db(c: Client) -> Database {
+    let name: str = c.database()
+    c.db(if name == "" { "test" } else { name })
+}
+
+/// `Collection.of(client, "shop", "users")`, the same as `client.db("shop").collection("users")`.
+pub fn Collection.of<T: mongo.bson.Bson>(client: Client, database: str, name: str) -> Collection<T> {
+    Collection { client, names: Namespace.of(database, name) }
+}
+
+pub fn Database.collection<T: mongo.bson.Bson>(d: Database, name: str) -> Collection<T> {
+    Collection { client: d.client, names: Namespace.of(d.name, name) }
+}
+
+pub fn Collection.name<T: mongo.bson.Bson>(coll: Collection<T>) -> str {
+    coll.names.name.clone()
+}
+
+/// The names, for the operations of a `Connection`.
+pub fn Collection.namespace<T: mongo.bson.Bson>(coll: Collection<T>) -> Namespace {
+    Namespace.of(coll.names.database, coll.names.name)
+}
+
+// ---- Conversions ----
+
+priv fn encoded<T: mongo.bson.Bson>(value: T) -> mongo.bson.Document fails { ClientError } {
+    let done: Result<mongo.bson.Document, mongo.bson.ConvertError> = try to_document(value)
+    match done {
+        .Ok(d) => d.clone(),
+        .Err(e) => fail ClientError.Failed { error: Error.Convert { error: e.clone() } },
+    }
+}
+
+fn decoded<T: mongo.bson.Bson>(document: mongo.bson.Document) -> T fails { ClientError } {
+    let done: Result<T, mongo.bson.ConvertError> = try from_document(document)
+    match move done {
+        .Ok(value) => move value,
+        .Err(e) => fail ClientError.Failed { error: Error.Convert { error: e.clone() } },
+    }
+}
+
+priv fn decoded_option<T: mongo.bson.Bson>(found: Option<mongo.bson.Document>) -> Option<T> fails { ClientError } {
+    if found is .Some(d) { return Option.Some(decoded<T>(d)?) }
+    Option.None
+}
+
+/// Every document of a collection has an `_id`, so one that is missing is generated here.
+priv fn id_filter(id: mongo.bson.Value) -> mongo.bson.Document {
+    mongo.bson.Document.new().with("_id", id.clone())
+}
+
+// ---- Reads ----
+
+pub fn Collection.find_one<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bson.Document, options: FindOneOptions = FindOneOptions {}) -> Option<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    decoded_option<T>(coll.client.find_one(coll.names, filter, options)?)?
+}
+
+/// The document whose `_id` is `id`.
+pub fn Collection.find_by_id<T: mongo.bson.Bson>(coll: Collection<T>, id: mongo.bson.Value) -> Option<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.find_one(id_filter(id))?
+}
+
+pub fn Collection.count_documents<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bson.Document, options: CountOptions = CountOptions {}) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.client.count_documents(coll.names, filter, options)?
+}
+
+pub fn Collection.estimated_document_count<T: mongo.bson.Bson>(coll: Collection<T>, options: EstimatedCountOptions = EstimatedCountOptions {}) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.client.estimated_document_count(coll.names, options)?
+}
+
+pub fn Collection.distinct<T: mongo.bson.Bson>(coll: Collection<T>, field: str, filter: mongo.bson.Document = mongo.bson.Document.new(), options: DistinctOptions = DistinctOptions {}) -> Vec<mongo.bson.Value>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.client.distinct(coll.names, field, filter, options)?
+}
+
+// ---- Writes ----
+
+/// Inserts `value` and returns its `_id`, generating one if it has none.
+pub fn Collection.insert_one<T: mongo.bson.Bson>(coll: Collection<T>, value: T, options: InsertOneOptions = InsertOneOptions {}) -> mongo.bson.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    let document = encoded(value)?
+    coll.client.insert_one(coll.names, move document, options)?
+}
+
+pub fn Collection.insert_many<T: mongo.bson.Bson>(coll: Collection<T>, values: Vec<T>, options: InsertManyOptions = InsertManyOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { ClientError }
+{
+    let documents: Vec<mongo.bson.Document> = []
+    for value in values { documents.push(encoded(value)?) }
+    coll.client.insert_many(coll.names, move documents, options)?
+}
+
+pub fn Collection.update_one<T: mongo.bson.Bson, U: Update>(coll: Collection<T>, filter: mongo.bson.Document, change: U, options: UpdateOneOptions = UpdateOneOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.client.update_one(coll.names, filter, change, options)?
+}
+
+pub fn Collection.update_many<T: mongo.bson.Bson, U: Update>(coll: Collection<T>, filter: mongo.bson.Document, change: U, options: UpdateManyOptions = UpdateManyOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.client.update_many(coll.names, filter, change, options)?
+}
+
+pub fn Collection.replace_one<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bson.Document, replacement: T, options: ReplaceOneOptions = ReplaceOneOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let document = encoded(replacement)?
+    coll.client.replace_one(coll.names, filter, document, options)?
+}
+
+pub fn Collection.delete_one<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bson.Document, options: DeleteOneOptions = DeleteOneOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.client.delete_one(coll.names, filter, options)?
+}
+
+pub fn Collection.delete_many<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bson.Document, options: DeleteManyOptions = DeleteManyOptions {}) -> WriteResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    coll.client.delete_many(coll.names, filter, options)?
+}
+
+pub fn Collection.find_one_and_update<T: mongo.bson.Bson, U: Update>(coll: Collection<T>, filter: mongo.bson.Document, change: U, options: FindOneAndUpdateOptions = FindOneAndUpdateOptions {}) -> Option<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    decoded_option<T>(coll.client.find_one_and_update(coll.names, filter, change, options)?)?
+}
+
+pub fn Collection.find_one_and_replace<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bson.Document, replacement: T, options: FindOneAndReplaceOptions = FindOneAndReplaceOptions {}) -> Option<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let document = encoded(replacement)?
+    decoded_option<T>(coll.client.find_one_and_replace(coll.names, filter, document, options)?)?
+}
+
+pub fn Collection.find_one_and_delete<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bson.Document, options: FindOneAndDeleteOptions = FindOneAndDeleteOptions {}) -> Option<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    decoded_option<T>(coll.client.find_one_and_delete(coll.names, filter, options)?)?
+}

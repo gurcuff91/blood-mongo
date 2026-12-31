@@ -20,7 +20,7 @@ priv fn expect(ok: bool, what: str) needs { std.sys.Stdio } {
     assert ok
 }
 
-priv fn run(mut c: mongo.Connection, users: mongo.Collection)
+priv fn run(mut c: mongo.Connection, users: mongo.Namespace)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, mongo.bson.ObjectIds }
     fails { mongo.Error, mongo.bson.ConvertError, mongo.bson.ExtJsonError }
 {
@@ -82,7 +82,7 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
     let written = c.aggregate(users, out, mongo.AggregateOptions { allow_disk_use: true })?
     defer written.close(mut c)
     expect(written.all(mut c)?.len() == 0u64, "aggregate with $$out yields nothing")
-    expect(c.count_documents(mongo.Collection.of("blood_examples", "quito"), doc("{}")?)? == 125u64, "$$out wrote the collection")
+    expect(c.count_documents(mongo.Namespace.of("blood_examples", "quito"), doc("{}")?)? == 125u64, "$$out wrote the collection")
 
     // ---- update ----
     let one_updated = c.update_one(users, doc("{\"_id\":1}")?, doc("{\"$$set\":{\"age\":99}}")?)?
@@ -115,7 +115,7 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
         .Err(e) => { expect(e is .Command { .. }, "a bad query is a command error") }
     }
     // ---- find and modify ----
-    let queue = mongo.Collection.of("blood_examples", "queue")
+    let queue = mongo.Namespace.of("blood_examples", "queue")
     let _ = c.delete_many(queue, doc("{}")?)?
     let tasks: Vec<mongo.bson.Document> = [doc("{\"_id\":1,\"state\":\"new\",\"tags\":[1,5,9]}")?, doc("{\"_id\":2,\"state\":\"new\",\"tags\":[]}")?]
     let _ = c.insert_many(queue, move tasks)?
@@ -137,7 +137,7 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
     expect(clash is .Err(e) && e is .Command { code, .. } && code == 11000i32, "a duplicate key is a command error")
 
     // ---- options ----
-    let places = mongo.Collection.of("blood_examples", "places")
+    let places = mongo.Namespace.of("blood_examples", "places")
     let _ = c.command("blood_examples", doc("{\"drop\":\"places\"}")?)?
     let rows: Vec<mongo.bson.Document> = [doc("{\"_id\":1,\"name\":\"ana\",\"n\":5}")?, doc("{\"_id\":2,\"name\":\"ANA\",\"n\":7}")?, doc("{\"_id\":3,\"name\":\"bob\",\"n\":9}")?]
     let _ = c.insert_many(places, move rows, mongo.InsertManyOptions { comment: .Some(mongo.bson.Value.String("c-insert")) })?
@@ -157,9 +157,9 @@ priv fn run(mut c: mongo.Connection, users: mongo.Collection)
     let walk = c.find(places, filter, mongo.FindOptions { variables: above.clone(), comment: .Some(mongo.bson.Value.String("c-find")), hint: .Some(mongo.Hint.Name { name: "by_n" }), batch_size: 1, max_time_ms: 5000 })?
     defer walk.close(mut c)
     expect(walk.all(mut c)?.len() == 2u64, "variables, hint and batches on find")
-    let seen = c.count_documents(mongo.Collection.of("blood_examples", "system.profile"), doc("{\"command.comment\":\"c-find\",\"op\":\"query\",\"planSummary\":\"IXSCAN { n: 1 }\"}")?)?
+    let seen = c.count_documents(mongo.Namespace.of("blood_examples", "system.profile"), doc("{\"command.comment\":\"c-find\",\"op\":\"query\",\"planSummary\":\"IXSCAN { n: 1 }\"}")?)?
     expect(seen == 1u64, "the server used the hinted index")
-    let more = c.count_documents(mongo.Collection.of("blood_examples", "system.profile"), doc("{\"command.comment\":\"c-find\",\"op\":\"getmore\"}")?)?
+    let more = c.count_documents(mongo.Namespace.of("blood_examples", "system.profile"), doc("{\"command.comment\":\"c-find\",\"op\":\"getmore\"}")?)?
     expect(more >= 1u64, "getMore carries the comment")
     let _ = c.command("blood_examples", doc("{\"profile\":0}")?)?
 
@@ -188,6 +188,6 @@ pub fn main() fails { mongo.Error, mongo.bson.ConvertError, mongo.bson.ExtJsonEr
     provide { std.sys.Host, mongo.bson.ObjectIds.Live } {
         let c = mongo.Connection.open(mongo.Options { app_name: "crud-example" })?
         defer c.close()
-        run(mut c, mongo.Collection.of("blood_examples", "users"))?
+        run(mut c, mongo.Namespace.of("blood_examples", "users"))?
     }
 }

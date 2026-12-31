@@ -4,7 +4,7 @@ namespace mongo
 /// Room left in a message for the command itself, beside its document sequence.
 priv const COMMAND_OVERHEAD: u64 = 16_384u64;
 
-fn command_for(verb: str, coll: Collection) -> mongo.bson.Document {
+fn command_for(verb: str, coll: Namespace) -> mongo.bson.Document {
     mongo.bson.Document.new().with(verb, mongo.bson.Value.String(coll.name.clone()))
 }
 
@@ -19,7 +19,7 @@ fn array_of_documents(documents: Vec<mongo.bson.Document>) -> mongo.bson.Value {
 // ---- Reads ----
 
 /// The documents matching `filter`, as a cursor that must be closed.
-pub fn Connection.find(mut c: Connection, coll: Collection, filter: mongo.bson.Document, options: FindOptions = FindOptions {}) -> Cursor
+pub fn Connection.find(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, options: FindOptions = FindOptions {}) -> Cursor
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -37,7 +37,7 @@ pub fn Connection.find(mut c: Connection, coll: Collection, filter: mongo.bson.D
 }
 
 /// The first document matching `filter`, if any.
-pub fn Connection.find_one(mut c: Connection, coll: Collection, filter: mongo.bson.Document, options: FindOneOptions = FindOneOptions {}) -> Option<mongo.bson.Document>
+pub fn Connection.find_one(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, options: FindOneOptions = FindOneOptions {}) -> Option<mongo.bson.Document>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -56,7 +56,7 @@ pub fn Connection.find_one(mut c: Connection, coll: Collection, filter: mongo.bs
 
 /// Runs an aggregation pipeline, one document per stage, and returns a cursor that must be closed.
 /// A pipeline ending in `$$out` or `$$merge` writes on the server and yields no documents.
-pub fn Connection.aggregate(mut c: Connection, coll: Collection, pipeline: Vec<mongo.bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Cursor
+pub fn Connection.aggregate(mut c: Connection, coll: Namespace, pipeline: Vec<mongo.bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Cursor
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -75,7 +75,7 @@ pub fn Connection.aggregate(mut c: Connection, coll: Collection, pipeline: Vec<m
 }
 
 /// How many documents match `filter`, counted by an aggregation so it is exact.
-pub fn Connection.count_documents(mut c: Connection, coll: Collection, filter: mongo.bson.Document, options: CountOptions = CountOptions {}) -> u64
+pub fn Connection.count_documents(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, options: CountOptions = CountOptions {}) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -163,11 +163,11 @@ priv fn write_errors(reply: mongo.bson.Document, offset: u64) -> Vec<WriteError>
 fn check_write_concern(reply: mongo.bson.Document) fails { Error } {
     let found = reply.get_view("writeConcernError") ?? return
     if found.to_owned() is .Document(d) {
-        fail Error.WriteConcern { code: (number(d, "code") ?? 0i64).to_i32(), message: text(d, "errmsg") }
+        fail Error.WriteConcern { code: (number(d, "code") ?? 0i64).to_i32(), message: text(d, "errmsg"), labels: error_labels(reply) }
     }
 }
 
-priv fn write_command(verb: str, coll: Collection, ordered: bool) -> mongo.bson.Document {
+priv fn write_command(verb: str, coll: Namespace, ordered: bool) -> mongo.bson.Document {
     command_for(verb, coll).with("ordered", mongo.bson.Value.Bool(ordered))
 }
 
@@ -175,7 +175,7 @@ priv fn write_command(verb: str, coll: Collection, ordered: bool) -> mongo.bson.
 ///
 /// A network or write concern failure part way through does not say what earlier messages
 /// inserted; the `_id` values in the documents let you check.
-pub fn Connection.insert_many(mut c: Connection, coll: Collection, move documents: Vec<mongo.bson.Document>, options: InsertManyOptions = InsertManyOptions {}) -> WriteResult
+pub fn Connection.insert_many(mut c: Connection, coll: Namespace, move documents: Vec<mongo.bson.Document>, options: InsertManyOptions = InsertManyOptions {}) -> WriteResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
     fails { Error }
 {
@@ -204,7 +204,7 @@ pub fn Connection.insert_many(mut c: Connection, coll: Collection, move document
 }
 
 /// Inserts one document and returns its `_id`.
-pub fn Connection.insert_one(mut c: Connection, coll: Collection, move document: mongo.bson.Document, options: InsertOneOptions = InsertOneOptions {}) -> mongo.bson.Value
+pub fn Connection.insert_one(mut c: Connection, coll: Namespace, move document: mongo.bson.Document, options: InsertOneOptions = InsertOneOptions {}) -> mongo.bson.Value
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
     fails { Error }
 {
@@ -239,7 +239,7 @@ priv fn with_array_filters(move to: mongo.bson.Document, array_filters: Vec<mong
     to
 }
 
-priv fn send_update(mut c: Connection, coll: Collection, move command: mongo.bson.Document, move one: mongo.bson.Document) -> WriteResult
+priv fn send_update(mut c: Connection, coll: Namespace, move command: mongo.bson.Document, move one: mongo.bson.Document) -> WriteResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -265,7 +265,7 @@ priv fn send_update(mut c: Connection, coll: Collection, move command: mongo.bso
 }
 
 /// Applies `change` to the first match. See [[Update]] for what it may be.
-pub fn Connection.update_one<U: Update>(mut c: Connection, coll: Collection, filter: mongo.bson.Document, change: U, options: UpdateOneOptions = UpdateOneOptions {}) -> WriteResult
+pub fn Connection.update_one<U: Update>(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, change: U, options: UpdateOneOptions = UpdateOneOptions {}) -> WriteResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -278,7 +278,7 @@ pub fn Connection.update_one<U: Update>(mut c: Connection, coll: Collection, fil
 }
 
 /// Applies `change` to every match.
-pub fn Connection.update_many<U: Update>(mut c: Connection, coll: Collection, filter: mongo.bson.Document, change: U, options: UpdateManyOptions = UpdateManyOptions {}) -> WriteResult
+pub fn Connection.update_many<U: Update>(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, change: U, options: UpdateManyOptions = UpdateManyOptions {}) -> WriteResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -290,7 +290,7 @@ pub fn Connection.update_many<U: Update>(mut c: Connection, coll: Collection, fi
 }
 
 /// Replaces the first match with `replacement`, keeping its `_id`.
-pub fn Connection.replace_one(mut c: Connection, coll: Collection, filter: mongo.bson.Document, replacement: mongo.bson.Document, options: ReplaceOneOptions = ReplaceOneOptions {}) -> WriteResult
+pub fn Connection.replace_one(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, replacement: mongo.bson.Document, options: ReplaceOneOptions = ReplaceOneOptions {}) -> WriteResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -302,7 +302,7 @@ pub fn Connection.replace_one(mut c: Connection, coll: Collection, filter: mongo
     send_update(mut c, coll, command, one)?
 }
 
-priv fn send_delete(mut c: Connection, coll: Collection, move command: mongo.bson.Document, move one: mongo.bson.Document) -> WriteResult
+priv fn send_delete(mut c: Connection, coll: Namespace, move command: mongo.bson.Document, move one: mongo.bson.Document) -> WriteResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -321,7 +321,7 @@ priv fn delete_statement(filter: mongo.bson.Document, limit: i32) -> mongo.bson.
 }
 
 /// Deletes the first match.
-pub fn Connection.delete_one(mut c: Connection, coll: Collection, filter: mongo.bson.Document, options: DeleteOneOptions = DeleteOneOptions {}) -> WriteResult
+pub fn Connection.delete_one(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, options: DeleteOneOptions = DeleteOneOptions {}) -> WriteResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -331,7 +331,7 @@ pub fn Connection.delete_one(mut c: Connection, coll: Collection, filter: mongo.
 }
 
 /// Deletes every match. An empty filter empties the collection.
-pub fn Connection.delete_many(mut c: Connection, coll: Collection, filter: mongo.bson.Document, options: DeleteManyOptions = DeleteManyOptions {}) -> WriteResult
+pub fn Connection.delete_many(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, options: DeleteManyOptions = DeleteManyOptions {}) -> WriteResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {

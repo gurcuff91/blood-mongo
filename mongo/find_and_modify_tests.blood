@@ -11,7 +11,7 @@ priv fn shown(r: Result<Option<mongo.bson.Document>, Error>) -> str {
 priv fn call(mut c: Connection, what: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let coll = Collection.of("db", "c")
+    let coll = Namespace.of("db", "c")
     let filter = parse("{\"a\":1}")
     let change = parse("{\"$$inc\":{\"n\":1}}")
     if what == "update" {
@@ -110,8 +110,8 @@ test "find and modify: replace and delete" {
 test "find and modify: no match, server errors and odd replies" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         assert one_call("delete", "{\"ok\":1,\"value\":null}")?.starts_with("none | ")
-        assert one_call("update", "{\"ok\":0,\"code\":11000,\"codeName\":\"DuplicateKey\",\"errmsg\":\"dup\"}")?.starts_with("Error.Command { code: 11000, name: DuplicateKey, message: dup }")
-        assert one_call("update", "{\"ok\":1,\"value\":{\"_id\":7},\"writeConcernError\":{\"code\":64,\"errmsg\":\"waiting\"}}")?.starts_with("Error.WriteConcern { code: 64, message: waiting }")
+        assert one_call("update", "{\"ok\":0,\"code\":11000,\"codeName\":\"DuplicateKey\",\"errmsg\":\"dup\"}")?.starts_with("Error.Command { code: 11000, name: DuplicateKey, message: dup, labels: [] }")
+        assert one_call("update", "{\"ok\":1,\"value\":{\"_id\":7},\"writeConcernError\":{\"code\":64,\"errmsg\":\"waiting\"}}")?.starts_with("Error.WriteConcern { code: 64, message: waiting, labels: [] }")
         assert one_call("update", "{\"ok\":1}")?.starts_with("Error.Unexpected { reason: the reply has no value }")
         assert one_call("update", "{\"ok\":1,\"value\":3}")?.starts_with("Error.Unexpected { reason: the value is not a document }")
     }

@@ -1,0 +1,179 @@
+/// Managing databases, collections and indexes.
+namespace mongo
+
+/// Options of `create_index`.
+pub struct IndexOptions {
+    /// The server builds one from the keys if left empty.
+    pub name: str = "",
+    /// No two documents may have the same values.
+    pub unique: bool = false,
+    /// Leave out the documents that lack the indexed fields.
+    pub sparse: bool = false,
+    /// Delete documents this long after the date in the indexed field. `0` keeps them.
+    pub expire_after_seconds: u64 = 0,
+    /// Index only the documents that match.
+    pub partial_filter: Option<mongo.bson.Document> = .None,
+    pub collation: Option<mongo.bson.Document> = .None,
+}
+
+priv const NAMESPACE_NOT_FOUND: i32 = 26i32;
+
+/// The name the server would give an index on `keys`, such as `city_1_age_-1`.
+priv fn index_name(keys: mongo.bson.Document) -> str {
+    let out: str = ""
+    for f in keys.fields {
+        if out != "" { out.push("_") }
+        out.push(f.0)
+        out.push("_")
+        match f.1 {
+            .Int32(n) => out.push("$n"),
+            .Int64(n) => out.push("$n"),
+            .Double(x) => {
+                let n = x.to_i64()
+                out.push("$n")
+            }
+            .String(s) => out.push(s),
+            _ => out.push("1"),
+        }
+    }
+    out
+}
+
+priv fn first_batch(reply: mongo.bson.Document) -> Vec<mongo.bson.Document> fails { Error } {
+    let batch = read_batch(reply, "firstBatch")?
+    let out: Vec<mongo.bson.Document> = []
+    for d in batch.documents { out.push(d.clone()) }
+    out
+}
+
+/// Every result of a command that answers with a cursor.
+priv fn listed(mut x: Connection, database: str, command: mongo.bson.Document) -> Vec<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let reply = run_command(mut x, database, command, [])?
+    let cursor = open_cursor(reply, database, 0u64, Option.None)?
+    let all: Result<Vec<mongo.bson.Document>, Error> = try cursor.all(mut x)
+    cursor.close(mut x)
+    match all {
+        .Ok(found) => found.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn names_of(documents: Vec<mongo.bson.Document>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in documents { out.push(text(d, "name")) }
+    out
+}
+
+pub fn Client.list_database_names(c: Client) -> Vec<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let command = mongo.bson.Document.new()
+        .with("listDatabases", mongo.bson.Value.Int32(1))
+        .with("nameOnly", mongo.bson.Value.Bool(true))
+    let reply: mongo.bson.Document = c.run(Kind.Read, { mut x => try run_command(mut x, "admin", command, []) })?
+    let out: Vec<str> = []
+    if reply.get_view("databases") is .Some(found) {
+        if found.to_owned() is .Array(items) {
+            for item in items { if item is .Document(d) { out.push(text(d, "name")) } }
+        }
+    }
+    out
+}
+
+pub fn Database.list_collection_names(d: Database) -> Vec<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let command = mongo.bson.Document.new()
+        .with("listCollections", mongo.bson.Value.Int32(1))
+        .with("nameOnly", mongo.bson.Value.Bool(true))
+    let found: Vec<mongo.bson.Document> = d.client.run(Kind.Read, { mut x => try listed(mut x, d.name, command) })?
+    names_of(found)
+}
+
+/// Runs a command against the database, for what the driver has no method for. It is never
+/// repeated.
+pub fn Database.command(d: Database, command: mongo.bson.Document) -> mongo.bson.Document
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    d.client.run(Kind.Once, { mut x => try run_command(mut x, d.name, command, []) })?
+}
+
+/// Deletes the database and everything in it.
+pub fn Database.drop(d: Database)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let _ = d.command(mongo.bson.Document.new().with("dropDatabase", mongo.bson.Value.Int32(1)))?
+}
+
+/// Creates the collection. It fails if it already exists. A collection that transactions write to
+/// is better created first.
+pub fn Collection.create<T: mongo.bson.Bson>(coll: Collection<T>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let command = mongo.bson.Document.new().with("create", mongo.bson.Value.String(coll.names.name.clone()))
+    let _ = coll.client.db(coll.names.database).command(command)?
+}
+
+/// Deletes the collection and its indexes. One that does not exist is not an error.
+pub fn Collection.drop<T: mongo.bson.Bson>(coll: Collection<T>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let command = mongo.bson.Document.new().with("drop", mongo.bson.Value.String(coll.names.name.clone()))
+    let done: Result<mongo.bson.Document, ClientError> = try coll.client.db(coll.names.database).command(command)
+    if done is .Err(e) {
+        if e is .Failed { error } {
+            if error is .Command { code, .. } && code == NAMESPACE_NOT_FOUND { return }
+        }
+        fail e.clone()
+    }
+}
+
+/// Creates an index on `keys`, such as `{ "city": 1, "age": -1 }`, and returns its name. An index
+/// that already exists as asked is left alone.
+pub fn Collection.create_index<T: mongo.bson.Bson>(coll: Collection<T>, keys: mongo.bson.Document, options: IndexOptions = IndexOptions {}) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let name: str = if options.name == "" { index_name(keys) } else { options.name.clone() }
+    let index = mongo.bson.Document.new()
+        .with("key", mongo.bson.Value.Document(keys.clone()))
+        .with("name", mongo.bson.Value.String(name.clone()))
+    if options.unique { index = index.with("unique", mongo.bson.Value.Bool(true)) }
+    if options.sparse { index = index.with("sparse", mongo.bson.Value.Bool(true)) }
+    if options.expire_after_seconds > 0u64 { index = index.with("expireAfterSeconds", mongo.bson.Value.Int64(options.expire_after_seconds.to_i64())) }
+    index = with_document(move index, "partialFilterExpression", options.partial_filter)
+    index = with_document(move index, "collation", options.collation)
+    let command = mongo.bson.Document.new()
+        .with("createIndexes", mongo.bson.Value.String(coll.names.name.clone()))
+        .with("indexes", mongo.bson.Value.Array([mongo.bson.Value.Document(index)]))
+    let _ = coll.client.db(coll.names.database).command(command)?
+    name
+}
+
+/// The indexes as the server describes them, `_id_` included.
+pub fn Collection.list_indexes<T: mongo.bson.Bson>(coll: Collection<T>) -> Vec<mongo.bson.Document>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let command = mongo.bson.Document.new().with("listIndexes", mongo.bson.Value.String(coll.names.name.clone()))
+    coll.client.run(Kind.Read, { mut x => try listed(mut x, coll.names.database, command) })?
+}
+
+pub fn Collection.drop_index<T: mongo.bson.Bson>(coll: Collection<T>, name: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let command = mongo.bson.Document.new()
+        .with("dropIndexes", mongo.bson.Value.String(coll.names.name.clone()))
+        .with("index", mongo.bson.Value.String(name.clone()))
+    let _ = coll.client.db(coll.names.database).command(command)?
+}

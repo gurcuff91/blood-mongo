@@ -9,13 +9,15 @@ pub enum Error {
     /// A reply did not answer the request just sent.
     Unexpected { reason: str },
     /// The server answered with `ok: 0`.
-    Command { code: i32, name: str, message: str },
+    Command { code: i32, name: str, message: str, labels: Vec<str> },
     /// An earlier failure left the connection unusable.
     Broken,
     /// The server accepted the command but rejected some of its writes.
     Write { errors: Vec<WriteError>, result: WriteResult },
     /// The writes happened but the requested durability was not reached.
-    WriteConcern { code: i32, message: str },
+    WriteConcern { code: i32, message: str, labels: Vec<str> },
+    /// A document could not be turned into the collection's type, or the other way around.
+    Convert { error: mongo.bson.ConvertError },
     /// The request was refused before being sent.
     InvalidArgument { reason: str },
     /// Authentication was abandoned by this side. A server that rejects the password answers
@@ -123,11 +125,22 @@ priv fn size(d: mongo.bson.Document, key: str, fallback: u64) -> u64 {
     if n <= 0i64 { fallback } else { n.to_u64() }
 }
 
+/// The `errorLabels` of a reply.
+fn error_labels(reply: mongo.bson.Document) -> Vec<str> {
+    let out: Vec<str> = []
+    if reply.get_view("errorLabels") is .Some(found) {
+        if found.to_owned() is .Array(items) {
+            for item in items { if item is .String(label) { out.push(label.clone()) } }
+        }
+    }
+    out
+}
+
 /// The reply itself if the command succeeded, else `Error.Command`.
 priv fn checked(move reply: mongo.bson.Document) -> mongo.bson.Document fails { Error } {
     if (number(reply, "ok") ?? 0i64) == 1i64 { return reply }
     let code = number(reply, "code") ?? 0i64
-    fail Error.Command { code: code.to_i32(), name: text(reply, "codeName"), message: text(reply, "errmsg") }
+    fail Error.Command { code: code.to_i32(), name: text(reply, "codeName"), message: text(reply, "errmsg"), labels: error_labels(reply) }
 }
 
 priv fn receive_message(mut t: Transport, limits: WireLimits, deadline: u64) -> Vec<u8>
@@ -420,7 +433,7 @@ priv fn note_write_errors(mut c: Connection, reply: mongo.bson.Document) {
         if found.to_owned() is .Array(items) {
             for item in items {
                 if item is .Document(d) {
-                    note_failure(mut c, Error.Command { code: (number(d, "code") ?? 0i64).to_i32(), name: "", message: text(d, "errmsg") })
+                    note_failure(mut c, Error.Command { code: (number(d, "code") ?? 0i64).to_i32(), name: "", message: text(d, "errmsg"), labels: [] })
                 }
             }
         }
@@ -428,11 +441,7 @@ priv fn note_write_errors(mut c: Connection, reply: mongo.bson.Document) {
 }
 
 priv fn note_reply(mut c: Connection, reply: mongo.bson.Document) {
-    if reply.get_view("errorLabels") is .Some(found) {
-        if found.to_owned() is .Array(items) {
-            for item in items { if item is .String(label) { c.labels.push(label.clone()) } }
-        }
-    }
+    c.labels = error_labels(reply)
     if reply.get_view("writeConcernError") is .Some(found) {
         if found.to_owned() is .Document(d) { c.concern_code = number(d, "code") ?? 0i64 }
     }

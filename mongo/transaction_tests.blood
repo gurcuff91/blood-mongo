@@ -64,7 +64,7 @@ priv enum Refusal {
     Driver { error: Error },
 }
 
-priv fn coll() -> Collection { Collection.of("db", "c") }
+priv fn coll() -> Namespace { Namespace.of("db", "c") }
 
 priv fn add(mut tx: Connection) -> Result<(), Refusal>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mongo.bson.ObjectIds }
@@ -106,6 +106,17 @@ priv fn verdict(r: Result<Result<u64, Refusal>, ClientError>) -> str {
     }
 }
 
+/// The function of the transaction: `body` on whatever connection the client gives this task.
+priv fn in_task(client: Client, what: str) -> Result<u64, Refusal>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+{
+    let done: Result<Result<u64, Refusal>, ClientError> = try client.with({ mut c => body(mut c, what) })
+    match move done {
+        .Ok(result) => move result,
+        .Err(_) => Result.Err(Refusal.Mine),
+    }
+}
+
 /// Connects a client of one connection and runs one transaction. Returns what came of it, then
 /// what the server saw.
 priv fn tx_play(move sessions: Vec<Vec<str>>, what: str, options: TransactionOptions) -> str
@@ -124,7 +135,7 @@ priv fn tx_play(move sessions: Vec<Vec<str>>, what: str, options: TransactionOpt
         match move connected {
             .Ok(client) => {
                 provide { mongo.bson.ObjectIds.Sequential } {
-                    let done: Result<Result<u64, Refusal>, ClientError> = try client.with_transaction({ mut tx => body(mut tx, what) }, options)
+                    let done: Result<Result<u64, Refusal>, ClientError> = try client.with_transaction({ => in_task(client, what) }, options)
                     report.push(verdict(done))
                 }
                 client.close()
@@ -226,7 +237,7 @@ test "transaction: a weak write concern on commit is retried or reported" {
         assert got == "ok 7\n1 insert A1 start tx\n1 commitTransaction A1 tx\n1 commitTransaction A1 tx ${MAJORITY}\n1 endSessions"
         let impossible = "{\"ok\":1,\"writeConcernError\":{\"code\":100,\"errmsg\":\"never\"}}"
         let refused = run([[RS, YES, impossible]], "add")?
-        assert refused == "ClientError.Failed { error: Error.WriteConcern { code: 100, message: never } }\n1 insert A1 start tx\n1 commitTransaction A1 tx\n1 endSessions"
+        assert refused == "ClientError.Failed { error: Error.WriteConcern { code: 100, message: never, labels: [] } }\n1 insert A1 start tx\n1 commitTransaction A1 tx\n1 endSessions"
     }
 }
 

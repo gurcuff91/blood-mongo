@@ -82,69 +82,112 @@ let query = mongo.bson.Document.from_json("{\"age\":{\"$$gt\":21}}")?   // `$$` 
 
 ## Driver
 
-The driver has CRUD, aggregation, cursors, `SCRAM-SHA-256` authentication, TLS and `command` for
-anything else:
+A `Client` pools connections. Databases and collections are made from it, and a collection has the
+operations:
 
 ```blood
-provide { std.sys.Host } {
-    let c = mongo.Connection.open(mongo.Options { host: "127.0.0.1" })?
-    defer c.close()
-    let reply = c.command("admin", mongo.bson.Document.new().with("ping", mongo.bson.Value.Int32(1)))?
+@derive(mongo.bson.Bson)
+struct User {
+    @mongo.bson.Bson(rename: "_id")
+    id: i32,
+    name: str,
+    age: i32,
+}
+
+priv fn demo(client: mongo.Client)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
+    fails { mongo.ClientError, mongo.bson.ExtJsonError }
+{
+    let users: mongo.Collection<User> = client.db("shop").collection("users")
+
+    let _ = users.insert_one(User { id: 1, name: "Ada", age: 36 })?
+    let ada: Option<User> = users.find_by_id(mongo.bson.Value.Int32(1))?
+
+    let adults = users.find(mongo.bson.Document.from_json("{\"age\":{\"$$gte\":18}}")?)
+        .sort(mongo.bson.Document.from_json("{\"name\":1}")?)
+        .limit(10u64)
+        .to_list()?
+
+    let older = mongo.bson.Document.from_json("{\"$$inc\":{\"age\":1}}")?
+    let _ = users.update_one(mongo.bson.Document.from_json("{\"name\":\"Ada\"}")?, older)?
 }
 ```
 
-To try it against a local server:
+`mongo.Collection.of(client, "shop", "users")` makes the same collection. A collection borrows its
+client, so the compiler refuses to close the client while one is still used. It is shared by tasks
+like the client.
 
-To sign in, pass a credential. `source` is the database where the user was created:
+The type of a collection is any with `@derive(mongo.bson.Bson)`, or `mongo.bson.Document` for free
+form documents. Filters, updates and pipelines are always documents.
+
+| On a `Collection` | |
+|---|---|
+| Write | `insert_one`, `insert_many`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many` |
+| Read | `find_one`, `find_by_id`, `find`, `count_documents`, `estimated_document_count`, `distinct`, `aggregate` |
+| Change and return | `find_one_and_update`, `find_one_and_replace`, `find_one_and_delete` |
+| Manage | `create`, `drop`, `create_index`, `list_indexes`, `drop_index` |
+
+`client.list_database_names()`, `db.list_collection_names()`, `db.command(...)` and `db.drop()`
+complete it.
+
+### Queries and cursors
+
+`find` returns a query that is sent when its results are asked for. It takes `sort`, `skip`,
+`limit`, `project`, `batch_size`, `hint`, `collation`, `comment`, `max_time_ms` and `variables` (the
+server's `let`). `to_list` returns everything; `cursor` reads one by one and must be closed:
 
 ```blood
-let credential = mongo.Credential { username: "app", password: secret, source: "admin" }
-let c = mongo.Connection.open(mongo.Options { credential: .Some(credential) })?
+let cursor = users.find().batch_size(100u64).cursor()?
+defer cursor.close()
+while true {
+    let next: Option<User> = cursor.next()?
+    if next is .None { break }
+}
 ```
 
-Only `SCRAM-SHA-256` is supported (MongoDB 4.0 or later). Passwords are used as UTF-8 without
-SASLprep, because `std` does not have it.
-
-### Connection strings and pooling
-
-`Client` takes a `mongodb://` or `mongodb+srv://` string and reuses connections:
+`aggregate` works the same way and yields documents; `returning` reads them as your own type:
 
 ```blood
-let client = mongo.Client.connect(uri, mongo.ClientOptions {})?
-defer client.close()
-let users = mongo.Collection.of("shop", "users")
-let found: Result<u64, mongo.Error> = client.with({ mut c => try c.count_documents(users, mongo.bson.Document.new()) })?
+let grouped: mongo.Aggregation<Total> = orders.aggregate(pipeline).returning()
+let totals = grouped.to_list()?
 ```
 
-`+srv` turns TLS on. Supported options: `authSource`, `appName`, `replicaSet`, `tls`/`ssl`,
-`tlsCAFile`, `connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize`, `waitQueueTimeoutMS`, `serverSelectionTimeoutMS`,
-`retryWrites`, `retryReads` and `directConnection`. An option
-this driver does not implement is **refused**, not ignored.
+### Errors
 
-The client looks for the primary when it opens a connection, and replaces a broken one. It does not
-monitor the cluster or read from secondaries by itself.
+An operation fails with `ClientError`. Ask it instead of matching codes:
+
+```blood
+let done = try users.insert_one(user)
+if done is .Err(e) && e.is_duplicate_key() {
+    // the id was taken
+}
+```
+
+`is_duplicate_key`, `is_timeout` and `has_label` answer for every operation. `error()` gives the
+underlying `mongo.Error`.
+
+### Options
+
+Operations take their options as a last argument that can be left out, each with its own struct, so
+the compiler rejects one that does not apply:
+
+```blood
+let _ = users.update_one(filter, change, mongo.UpdateOneOptions { upsert: true })?
+let total = users.count_documents(filter, mongo.CountOptions { limit: 100, max_time_ms: 500 })?
+```
+
+`update_one`, `update_many` and `find_one_and_update` also take an aggregation pipeline, declared as
+a `Vec<mongo.bson.Document>`. The server refuses what its version does not support: `sort` on
+`update_one` and `replace_one` needs MongoDB 8.0.
 
 ### Sharing a client between tasks
 
-One `Client` serves many tasks. Each `with` takes a connection, opening one if fewer than
-`maxPoolSize` (10 by default, at most 10000) exist, and waits for one when all are in use. Waiting tasks are served in the order they asked. After
-`waitQueueTimeoutMS` (10000 by default, `0` waits without limit) it fails with
-`ClientError.PoolExhausted`. Provide `std.tasks.PoolTasks` to run the tasks:
-
-```blood
-provide { std.sys.Host, std.tasks.PoolTasks } {
-    let client = mongo.Client.connect(uri, mongo.ClientOptions {})?
-    scope {
-        let running: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
-        for _ in 0..100u64 { running.push(fork { count_users(client) }) }
-        for t in move running { let _ = t.join_ok() }
-    }
-    client.close()
-}
-```
-
-Here `count_users` is your function calling `client.with`. Finish any cursor inside `with`, and do
-not call `with` again from inside it: with a small pool, every task could end up waiting for another.
+One `Client` serves many tasks. Each operation takes a connection, opening one if fewer than
+`maxPoolSize` (10 by default, at most 10000) exist, and waits for one when all are in use. Waiting
+tasks are served in the order they asked. After `waitQueueTimeoutMS` (10000 by default, `0` waits
+without limit) it fails with `ClientError.PoolExhausted`. Provide `std.tasks.PoolTasks` to run the
+tasks. A cursor keeps its connection until it is closed, so with a small pool do not wait for other
+work while one is open.
 
 Blood runs each waiting task on its own thread, a few hundred at most (about 254 on a 12-core Mac).
 Tasks forked beyond that do not start until a thread is free, and `waitQueueTimeoutMS` only counts
@@ -153,162 +196,94 @@ from the moment a task asks for a connection. To handle many requests, bound the
 
 ### Sessions and retries
 
-The operations are also on `Client`. Called there, each takes a connection by itself, carries a
-server session and, if it fails for a passing reason such as a change of primary, is tried once more:
-
-```blood
-let orders = mongo.Collection.of("shop", "orders")
-let id = client.insert_one(orders, mongo.bson.Document.from_json("{\"total\":3}")?)?
-let found = client.find_one(orders, mongo.bson.Document.new().with("_id", id))?
-
-let cursor = client.find(orders, mongo.bson.Document.new())?
-defer cursor.close(client)
-let all = cursor.all(client)?
-```
-
-A failure of the operation is `ClientError.Failed { error }`.
+Each operation carries a server session and, if it fails for a passing reason such as a change of
+primary, is tried once more:
 
 | | Tried again |
 |---|---|
 | `insert_one`, `insert_many`, `update_one`, `replace_one`, `delete_one`, `find_one_and_*` | once, and the server applies it only once |
 | `find`, `find_one`, `count_documents`, `estimated_document_count`, `distinct`, `aggregate` | once |
-| `update_many`, `delete_many`, `aggregate` with `$$out` or `$$merge`, fetching more from a cursor | never |
+| `update_many`, `delete_many`, `aggregate` with `$$out` or `$$merge`, fetching more from a cursor, managing | never |
 
 During an election there is no primary for a few seconds: the client looks for one for up to
 `serverSelectionTimeoutMS` (30000 by default). `retryWrites=false` and `retryReads=false` turn
 retries off. Writes are only retried against a replica set or a sharded cluster.
 
-A cursor keeps a connection of the pool until it is closed. Operations run through `with` or on a
-`Connection` carry no session and are never retried.
-
 ### Transactions
 
-`with_transaction` runs a function on a connection that is inside a transaction. If it returns
-`Ok`, everything it did is committed; if it returns `Err`, nothing is, and you get your error back.
-The error type is yours:
+Inside `with_transaction`, **every operation the task does with the client or its collections is part
+of the transaction**, however deep the call. If the function returns `Ok`, everything is committed;
+if it returns `Err`, nothing is, and you get your error back.
 
 ```blood
-enum Refused {
-    NoFunds,
-    Driver { error: mongo.Error },
-}
-
-priv fn take(mut tx: mongo.Connection, accounts: mongo.Collection) -> Result<(), Refused>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn take(accounts: mongo.Collection<Account>, amount: i32) -> Result<(), mongo.ClientError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     let filter = mongo.bson.Document.new().with("_id", mongo.bson.Value.Int32(1))
-        .with("balance", mongo.bson.Value.Document(mongo.bson.Document.new().with("$$gte", mongo.bson.Value.Int32(50))))
     let change = mongo.bson.Document.new()
-        .with("$$inc", mongo.bson.Value.Document(mongo.bson.Document.new().with("balance", mongo.bson.Value.Int32(-50))))
-    let taken: Result<mongo.WriteResult, mongo.Error> = try tx.update_one(accounts, filter, change)
-    match taken {
-        .Ok(r) => if r.matched == 0u64 { Result.Err(Refused.NoFunds) } else { Result.Ok(()) },
-        .Err(e) => Result.Err(Refused.Driver { error: e.clone() }),
+        .with("$$inc", mongo.bson.Value.Document(mongo.bson.Document.new().with("balance", mongo.bson.Value.Int32(-amount))))
+    let done: Result<mongo.WriteResult, mongo.ClientError> = try accounts.update_one(filter, change)
+    match done {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(e.clone()),
     }
 }
 
-priv fn pay(client: mongo.Client) -> Result<(), Refused>
+priv fn pay(client: mongo.Client) -> Result<(), mongo.ClientError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { mongo.ClientError }
 {
-    let accounts = mongo.Collection.of("shop", "accounts")
-    client.with_transaction({ mut tx => take(mut tx, accounts) })?
+    let accounts: mongo.Collection<Account> = client.db("shop").collection("accounts")
+    client.with_transaction({ => take(accounts, 50) })?
 }
 ```
 
+- **A task forked inside the function is not part of the transaction.** Its operations happen at
+  once, whatever becomes of the transaction.
 - **The function may run more than once**, when the failure is one that passes: a conflict with
   another transaction, a change of primary, a lost connection. Do nothing in it that cannot be
   repeated outside the database, such as sending a message.
-- **Use `tx` inside it.** An operation called on `client` there is not part of the transaction, and
-  the compiler cannot tell. Close cursors before returning.
 - If an operation fails, the server will not commit. Return `Err`; if you return `Ok` anyway, the
   call fails with `ClientError.Failed` and that first error.
 - **`ClientError.CommitUnknown` means the changes may or may not be there.** The commit is sent
   again while that can settle it. Check the data before running the transaction again.
+- A cursor opened inside must be used and closed inside. A transaction inside another is refused.
 - No attempt starts after `timeout_ms` (120 s). `TransactionOptions` also sets `read_concern`,
   `write_concern` and `max_commit_time_ms`.
 
 Transactions need a replica set or a sharded cluster and MongoDB 4.0 or later. Create collections
 before writing to them in a transaction. Sharded clusters are untested.
 
+### Connection strings
+
+`mongo.Client.connect` takes a `mongodb://` or `mongodb+srv://` string. `+srv` turns TLS on.
+Supported options: `authSource`, `appName`, `replicaSet`, `tls`/`ssl`, `tlsCAFile`,
+`connectTimeoutMS`, `socketTimeoutMS`, `maxPoolSize`, `waitQueueTimeoutMS`,
+`serverSelectionTimeoutMS`, `retryWrites`, `retryReads` and `directConnection`. An option this driver
+does not implement is **refused**, not ignored. Only `SCRAM-SHA-256` authentication is supported
+(MongoDB 4.0 or later). Passwords are used as UTF-8 without SASLprep, because `std` does not have it.
+
+The client looks for the primary when it opens a connection, and replaces a broken one. It does not
+monitor the cluster or read from secondaries by itself.
+
 ### TLS
 
 Without `tls`, everything travels in the clear. With it, the server's certificate is always
-verified:
-
-```blood
-let options = mongo.Options { host: "db.example.com", tls: .Some(mongo.TlsOptions {}), credential: .Some(credential) }
-```
-
-`TlsOptions.ca_pem` trusts a private CA instead of the system's roots, and `server_name` sets the
-name the certificate must carry when it differs from `host`. Only TLS 1.3 is spoken, and there are
-no client certificates.
+verified. A private CA is given with `tlsCAFile`.
 
 > **Blood's TLS is early pre-alpha and unaudited. Do not rely on it to protect real data.**
 
-| On a `Connection` | |
-|---|---|
-| Write | `insert_one`, `insert_many`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many` |
-| Read | `find`, `find_one`, `count_documents`, `estimated_document_count`, `distinct`, `aggregate` |
-| Change and return | `find_one_and_update`, `find_one_and_replace`, `find_one_and_delete` |
+### A single connection
 
-`find` and `aggregate` return a `Cursor` (`next`, `all`, `close`). `mongo.to_document` and
-`mongo.from_document` turn your `@derive(mongo.bson.Bson)` types into documents and back. Inserting
-needs `provide { mongo.bson.ObjectIds.Live }`, which creates the missing `_id` values.
+`mongo.Connection` is one socket without sessions or retries. Its operations take a
+`mongo.Namespace`, and `command` covers what the driver has no method for:
 
 ```blood
-let users = mongo.Collection.of("shop", "users")
-let pipeline: Vec<mongo.bson.Document> = [
-    mongo.bson.Document.from_json("{\"$$group\":{\"_id\":\"$$city\",\"n\":{\"$$sum\":1}}}")?,
-]
-let cursor = c.aggregate(users, pipeline, mongo.AggregateOptions {})?
-defer cursor.close(mut c)
-let totals = cursor.all(mut c)?
-```
-
-The `find_one_and_*` operations change one document and return it in a single step, so two tasks
-cannot take the same one. `find_one_and_update` returns the document as it was unless you ask for
-`.After`:
-
-```blood
-let job = c.find_one_and_update(jobs, waiting, take, mongo.FindOneAndUpdateOptions {
-    sort: .Some(oldest_first),
-    return_document: .After,
-})?
-```
-
-### Options
-
-Every operation takes its options as a last argument that can be left out. Each has its own struct,
-so the compiler rejects an option that does not apply:
-
-```blood
-let people = mongo.Collection.of("shop", "people")
-let caseless = mongo.bson.Document.from_json("{\"locale\":\"en\",\"strength\":2}")?
-let ana = mongo.bson.Document.from_json("{\"name\":\"ana\"}")?
-let seen = mongo.bson.Document.from_json("{\"$$set\":{\"seen\":true}}")?
-
-let total = c.count_documents(people, ana, mongo.CountOptions { collation: .Some(caseless) })?
-let found = c.find_one(people, ana, mongo.FindOneOptions {
-    hint: .Some(mongo.Hint.Name { name: "by_name" }),
-    max_time_ms: 500,
-})?
-let changed = c.update_one(people, ana, seen, mongo.UpdateOneOptions { upsert: true })?
-```
-
-Most operations accept `collation`, `hint`, `comment` and `variables` (the server's `let`, which is a
-keyword in Blood). Reads and `find_one_and_*` also take `max_time_ms`. A field left at its default is
-not sent, and the server refuses what its version does not support: `sort` on `update_one` and
-`replace_one` needs MongoDB 8.0.
-
-`update_one`, `update_many` and `find_one_and_update` also take an aggregation pipeline, so the new
-values can be computed from the document. Declare it as a `Vec`:
-
-```blood
-let stages: Vec<mongo.bson.Document> = [
-    mongo.bson.Document.from_json("{\"$$set\":{\"total\":{\"$$multiply\":[\"$$price\",\"$$quantity\"]}}}")?,
-]
-let priced = c.update_many(mongo.Collection.of("shop", "orders"), mongo.bson.Document.new(), stages)?
+provide { std.sys.Host } {
+    let c = mongo.Connection.open(mongo.Options { host: "127.0.0.1" })?
+    defer c.close()
+    let n = c.count_documents(mongo.Namespace.of("shop", "users"), mongo.bson.Document.new())?
+}
 ```
 
 To try it against a local server:

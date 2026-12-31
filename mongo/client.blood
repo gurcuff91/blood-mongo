@@ -63,6 +63,16 @@ pub struct Client {
     priv sessions: std.sync.Channel<Session>,
     /// The newest `$clusterTime` seen. Taking it out is the lock.
     priv cluster_time: std.sync.Channel<Option<mongo.bson.Document>>,
+    /// How many tasks are in a transaction, so that none has to look when there are none.
+    priv joined: std.sync.Atomic<u64>,
+    priv joined_gate: std.sync.Semaphore,
+    /// The connections of the transactions in progress, each for the task running it.
+    priv joined_connections: std.sync.Channel<Joined>,
+}
+
+priv linear struct Joined {
+    priv job: u64,
+    priv connection: Connection,
 }
 
 /// An open connection waiting to be used.
@@ -220,6 +230,9 @@ pub fn Client.connect(uri_text: str, options: ClientOptions) -> Client
         generation: std.sync.Atomic.new(0u64),
         sessions: std.sync.Channel.unbounded(),
         cluster_time: std.sync.Channel.new(1u64),
+        joined: std.sync.Atomic.new(0u64),
+        joined_gate: std.sync.Semaphore.new(1u64),
+        joined_connections: std.sync.Channel.unbounded(),
     }
     let _ = client.cluster_time.send(Option.None)
     let first: Result<Lease, ClientError> = try client.check_out()
@@ -258,6 +271,76 @@ priv fn take_idle(c: Client) -> Option<Connection>
         }
     }
     Option.None
+}
+
+priv fn Client.park(c: Client, move entry: Joined) needs { std.sys.Net } {
+    match move c.joined_connections.send(move entry) {
+        .Ok(_) => (),
+        .Err(refused) => {
+            match move refused {
+                .Full { item } => scrap(move item),
+                .Closed { item } => scrap(move item),
+            }
+        }
+    }
+}
+
+priv fn scrap(move entry: Joined) needs { std.sys.Net } {
+    let Joined { job, connection } = move entry
+    connection.close()
+}
+
+/// Sets `connection` aside for the operations of this task.
+fn Client.enter(c: Client, move connection: Connection) needs { std.sys.Net } {
+    let _ = c.joined.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    c.give_back_joined(move connection)
+}
+
+/// Returns a connection taken with [[Client.take_joined]].
+fn Client.give_back_joined(c: Client, move connection: Connection) needs { std.sys.Net } {
+    c.joined_gate.acquire(1u64)
+    defer c.joined_gate.release(1u64)
+    c.park(Joined { job: std.tasks.job_id(), connection })
+}
+
+/// The connection of this task's transaction, if it is in one. Give it back afterwards.
+fn Client.take_joined(c: Client) -> Option<Connection> needs { std.sys.Net } {
+    if c.joined.load(std.sync.Ordering.SeqCst) == 0u64 { return Option.None }
+    let me = std.tasks.job_id()
+    c.joined_gate.acquire(1u64)
+    defer c.joined_gate.release(1u64)
+    let parked = c.joined_connections.len()
+    for _ in 0..parked {
+        let got: Result<Joined, std.sync.TryRecvError> = c.joined_connections.try_recv()
+        match move got {
+            .Ok(entry) => {
+                if entry.job == me {
+                    let Joined { job, connection } = move entry
+                    return Option.Some(move connection)
+                }
+                c.park(move entry)
+            }
+            .Err(_) => break,
+        }
+    }
+    Option.None
+}
+
+/// Ends what [[Client.enter]] began and returns the connection.
+fn Client.leave_task(c: Client) -> Option<Connection> needs { std.sys.Net } {
+    let found = c.take_joined()
+    let _ = c.joined.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+    move found
+}
+
+fn Client.in_transaction(c: Client) -> bool needs { std.sys.Net } {
+    match move c.take_joined() {
+        .Some(connection) => {
+            c.give_back_joined(move connection)
+            true
+        }
+        .None => false,
+    }
 }
 
 /// Stops reusing the connections opened until now.
@@ -373,6 +456,15 @@ pub fn Client.with<T>(c: Client, work: (mut Connection) -> T) -> T
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
+    // Inside a transaction, that is the connection to use.
+    match move c.take_joined() {
+        .Some(connection) => {
+            let done: T = work(mut connection)
+            c.give_back_joined(move connection)
+            return done
+        }
+        .None => {}
+    }
     let lease = c.check_out()?
     let Lease { connection, generation } = move lease
     let done: T = work(mut connection)
@@ -412,7 +504,9 @@ priv fn end_sessions(c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
 /// guarantees.
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     end_sessions(c)
-    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database, retry_writes, retry_reads, selection_ns, generation, sessions, cluster_time } = move c
+    let Client { hosts, template, turns, idle, preferred, max_idle_ns, wait_ns, any_member, database, retry_writes, retry_reads, selection_ns, generation, sessions, cluster_time, joined, joined_gate, joined_connections } = move c
+    std.sync.Channel.close(joined_connections)
+    std.sync.Channel.close_drain(move joined_connections) { move entry => scrap(move entry) }
     std.sync.Channel.release(move sessions)
     std.sync.Channel.release(move cluster_time)
     turns.close()

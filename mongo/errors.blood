@@ -1,0 +1,73 @@
+/// Questions to ask a failure, instead of matching codes by hand.
+namespace mongo
+
+priv const DUPLICATE_KEY: i32 = 11000i32;
+priv const MAX_TIME_EXPIRED: i32 = 50i32;
+
+/// The server's code, `None` for a failure that has none.
+pub fn Error.code(e: Error) -> Option<i32> {
+    match e {
+        .Command { code, .. } => Option.Some(code),
+        .WriteConcern { code, .. } => Option.Some(code),
+        .Write { errors, .. } => if errors.len() > 0u64 { Option.Some(errors[0u64].code) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+/// A unique index refused the write, whichever operation made it.
+pub fn Error.is_duplicate_key(e: Error) -> bool {
+    match e {
+        .Command { code, .. } => code == DUPLICATE_KEY,
+        .Write { errors, .. } => {
+            for x in errors { if x.code == DUPLICATE_KEY { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The server or the network took too long.
+pub fn Error.is_timeout(e: Error) -> bool {
+    match e {
+        .Command { code, .. } => code == MAX_TIME_EXPIRED,
+        .Net { error } => error == NetError.TimedOut,
+        _ => false,
+    }
+}
+
+/// Whether the server gave the failure this label, such as `TransientTransactionError`.
+pub fn Error.has_label(e: Error, label: str) -> bool {
+    let labels: Vec<str> = match e {
+        .Command { labels, .. } => labels.clone(),
+        .WriteConcern { labels, .. } => labels.clone(),
+        _ => [],
+    }
+    for found in labels { if found == label { return true } }
+    false
+}
+
+/// The failure of the operation, if that is what this is.
+pub fn ClientError.error(e: ClientError) -> Option<Error> {
+    match e {
+        .Failed { error } => Option.Some(error.clone()),
+        .CommitUnknown { error } => Option.Some(error.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn ClientError.is_duplicate_key(e: ClientError) -> bool {
+    if e.error() is .Some(found) { return found.is_duplicate_key() }
+    false
+}
+
+/// Also when no connection came free in time.
+pub fn ClientError.is_timeout(e: ClientError) -> bool {
+    if e is .PoolExhausted { return true }
+    if e.error() is .Some(found) { return found.is_timeout() }
+    false
+}
+
+pub fn ClientError.has_label(e: ClientError, label: str) -> bool {
+    if e.error() is .Some(found) { return found.has_label(label) }
+    false
+}

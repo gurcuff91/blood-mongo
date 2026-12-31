@@ -147,6 +147,19 @@ fn Client.run<T>(c: Client, kind: Kind, work: (mut Connection) -> Result<T, Erro
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
+    // In a transaction the operation runs on its connection, once: the transaction is what is
+    // tried again.
+    match move c.take_joined() {
+        .Some(connection) => {
+            let done: Result<T, Error> = work(mut connection)
+            c.give_back_joined(move connection)
+            return match move done {
+                .Ok(value) => move value,
+                .Err(error) => fail ClientError.Failed { error: error.clone() },
+            }
+        }
+        .None => {}
+    }
     let held: Held<T> = c.run_held(kind, work)?
     c.settle(move held)
 }

@@ -1,0 +1,216 @@
+/// Queries built step by step: `users.find(filter).sort(s).limit(10).to_list()`. Nothing is sent
+/// until the results are asked for.
+namespace mongo
+
+/// A `find` not yet sent. [[Query.to_list]] returns every result and [[Query.cursor]] reads them
+/// one by one.
+pub struct Query<T> {
+    priv client: view Client,
+    priv names: Namespace,
+    priv filter: mongo.bson.Document,
+    priv options: FindOptions,
+}
+
+/// An aggregation not yet sent. Its results are documents unless the query says otherwise.
+pub struct Aggregation<T> {
+    priv client: view Client,
+    priv names: Namespace,
+    priv pipeline: Vec<mongo.bson.Document>,
+    priv options: AggregateOptions,
+}
+
+/// Results that arrive in batches. `linear`: close it. A cursor opened in a transaction is only
+/// valid inside it.
+pub linear struct Results<T> {
+    priv client: view Client,
+    priv stream: Stream,
+}
+
+/// The documents matching `filter`, all of them if it is left out.
+pub fn Collection.find<T: mongo.bson.Bson>(coll: Collection<T>, filter: mongo.bson.Document = mongo.bson.Document.new()) -> Query<T> {
+    Query { client: coll.client, names: coll.namespace(), filter: filter.clone(), options: FindOptions {} }
+}
+
+/// The same query with other options. Each step leaves the one before as it was.
+priv fn Query.with_options<T: mongo.bson.Bson>(q: Query<T>, move options: FindOptions) -> Query<T> {
+    Query { client: q.client, names: Namespace.of(q.names.database, q.names.name), filter: q.filter.clone(), options }
+}
+
+priv fn copy_of(o: FindOptions) -> FindOptions {
+    FindOptions {
+        sort: o.sort.clone(),
+        projection: o.projection.clone(),
+        skip: o.skip,
+        limit: o.limit,
+        batch_size: o.batch_size,
+        collation: o.collation.clone(),
+        hint: o.hint.clone(),
+        variables: o.variables.clone(),
+        comment: o.comment.clone(),
+        max_time_ms: o.max_time_ms,
+    }
+}
+
+pub fn Query.sort<T: mongo.bson.Bson>(q: Query<T>, keys: mongo.bson.Document) -> Query<T> {
+    let o = copy_of(q.options)
+    o.sort = Option.Some(keys.clone())
+    q.with_options(move o)
+}
+
+pub fn Query.skip<T: mongo.bson.Bson>(q: Query<T>, count: u64) -> Query<T> {
+    let o = copy_of(q.options)
+    o.skip = count
+    q.with_options(move o)
+}
+
+/// `0` does not limit the results.
+pub fn Query.limit<T: mongo.bson.Bson>(q: Query<T>, count: u64) -> Query<T> {
+    let o = copy_of(q.options)
+    o.limit = count
+    q.with_options(move o)
+}
+
+/// Which fields to return. The type must still be able to be read from them.
+pub fn Query.project<T: mongo.bson.Bson>(q: Query<T>, projection: mongo.bson.Document) -> Query<T> {
+    let o = copy_of(q.options)
+    o.projection = Option.Some(projection.clone())
+    q.with_options(move o)
+}
+
+/// Documents per round trip.
+pub fn Query.batch_size<T: mongo.bson.Bson>(q: Query<T>, count: u64) -> Query<T> {
+    let o = copy_of(q.options)
+    o.batch_size = count
+    q.with_options(move o)
+}
+
+pub fn Query.hint<T: mongo.bson.Bson>(q: Query<T>, hint: Hint) -> Query<T> {
+    let o = copy_of(q.options)
+    o.hint = Option.Some(hint.clone())
+    q.with_options(move o)
+}
+
+pub fn Query.collation<T: mongo.bson.Bson>(q: Query<T>, collation: mongo.bson.Document) -> Query<T> {
+    let o = copy_of(q.options)
+    o.collation = Option.Some(collation.clone())
+    q.with_options(move o)
+}
+
+pub fn Query.comment<T: mongo.bson.Bson>(q: Query<T>, comment: mongo.bson.Value) -> Query<T> {
+    let o = copy_of(q.options)
+    o.comment = Option.Some(comment.clone())
+    q.with_options(move o)
+}
+
+pub fn Query.max_time_ms<T: mongo.bson.Bson>(q: Query<T>, limit: u64) -> Query<T> {
+    let o = copy_of(q.options)
+    o.max_time_ms = limit
+    q.with_options(move o)
+}
+
+/// The server's `let`, read by the filter as `$$$$name` inside `$$expr`.
+pub fn Query.variables<T: mongo.bson.Bson>(q: Query<T>, variables: mongo.bson.Document) -> Query<T> {
+    let o = copy_of(q.options)
+    o.variables = Option.Some(variables.clone())
+    q.with_options(move o)
+}
+
+pub fn Query.cursor<T: mongo.bson.Bson>(q: Query<T>) -> Results<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let stream = q.client.find(q.names, q.filter, q.options)?
+    Results { client: q.client, stream }
+}
+
+/// Every result. Read a [[Query.cursor]] for results too large to hold at once.
+pub fn Query.to_list<T: mongo.bson.Bson + std.Portable>(q: Query<T>) -> Vec<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let cursor = q.cursor()?
+    cursor.drain()?
+}
+
+/// Runs a pipeline over the collection, one document per stage.
+pub fn Collection.aggregate<T: mongo.bson.Bson>(coll: Collection<T>, pipeline: Vec<mongo.bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Aggregation<mongo.bson.Document> {
+    let stages: Vec<mongo.bson.Document> = []
+    for stage in pipeline { stages.push(stage.clone()) }
+    let copy = AggregateOptions {
+        batch_size: options.batch_size,
+        allow_disk_use: options.allow_disk_use,
+        collation: options.collation.clone(),
+        hint: options.hint.clone(),
+        variables: options.variables.clone(),
+        comment: options.comment.clone(),
+        max_time_ms: options.max_time_ms,
+    }
+    Aggregation { client: coll.client, names: coll.namespace(), pipeline: stages, options: copy }
+}
+
+/// Reads the results as `T`, such as a struct for the groups.
+pub fn Aggregation.returning<R: mongo.bson.Bson, T: mongo.bson.Bson>(move a: Aggregation<R>) -> Aggregation<T> {
+    let Aggregation { client, names, pipeline, options } = move a
+    Aggregation { client, names, pipeline, options }
+}
+
+pub fn Aggregation.cursor<T: mongo.bson.Bson>(a: Aggregation<T>) -> Results<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let stream = a.client.aggregate(a.names, a.pipeline, a.options)?
+    Results { client: a.client, stream }
+}
+
+/// Every result. A pipeline ending in `$$out` or `$$merge` has none, but must still be run.
+pub fn Aggregation.to_list<T: mongo.bson.Bson + std.Portable>(a: Aggregation<T>) -> Vec<T>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { ClientError }
+{
+    let cursor = a.cursor()?
+    cursor.drain()?
+}
+
+/// The next result, or `None` at the end. Fetching more is never retried: the server may have
+/// moved past a batch that was lost.
+pub fn Results.next<T: mongo.bson.Bson>(mut r: Results<T>) -> Option<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ClientError }
+{
+    let found: Option<mongo.bson.Document> = r.stream.next(r.client)?
+    if found is .Some(d) { return Option.Some(decoded<T>(d)?) }
+    Option.None
+}
+
+/// Every remaining result.
+pub fn Results.to_list<T: mongo.bson.Bson + std.Portable>(mut r: Results<T>) -> Vec<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ClientError }
+{
+    let out: Vec<T> = []
+    while true {
+        let next: Option<T> = r.next()?
+        match move next {
+            .Some(value) => out.push(move value),
+            .None => break,
+        }
+    }
+    move out
+}
+
+/// Releases the server's cursor and its connection.
+pub fn Results.close<T: mongo.bson.Bson>(move r: Results<T>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let Results { client, stream } = move r
+    stream.close(client)
+}
+
+/// Reads to the end and closes, whatever happens.
+priv fn Results.drain<T: mongo.bson.Bson + std.Portable>(move r: Results<T>) -> Vec<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ClientError }
+{
+    defer r.close()
+    r.to_list()?
+}

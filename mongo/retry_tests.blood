@@ -87,10 +87,23 @@ priv fn outcome<T>(r: Result<T, ClientError>) -> str {
     }
 }
 
+priv fn read_all(mut s: Stream, client: Client) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ClientError }
+{
+    let count: u64 = 0u64
+    while true {
+        let next: Option<mongo.bson.Document> = s.next(client)?
+        if next is .None { break }
+        count = count + 1u64
+    }
+    count
+}
+
 priv fn client_step(client: Client, what: str) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, mongo.bson.ObjectIds }
 {
-    let coll = Collection.of("db", "c")
+    let coll = Namespace.of("db", "c")
     let all = parse("{}")
     let set = parse("{\"$$set\":{\"n\":1}}")
     if what == "insert" { outcome(try client.insert_one(coll, parse("{\"_id\":1}"))) }
@@ -110,14 +123,14 @@ priv fn client_step(client: Client, what: str) -> str
     else if what == "with" { outcome(try client.with({ mut c => try c.ping() })) }
     else {
         let pipeline: Vec<mongo.bson.Document> = if what == "out" { [parse("{\"$$out\":\"x\"}")] } else { [parse("{\"$$match\":{}}")] }
-        let opened: Result<ClientCursor, ClientError> = if what == "find" {
+        let opened: Result<Stream, ClientError> = if what == "find" {
             try client.find(coll, all)
         } else {
             try client.aggregate(coll, pipeline)
         }
         match move opened {
             .Ok(cur) => {
-                let read: Result<Vec<mongo.bson.Document>, ClientError> = try cur.all(client)
+                let read: Result<u64, ClientError> = try read_all(mut cur, client)
                 cur.close(client)
                 outcome(read)
             }
@@ -215,7 +228,7 @@ test "retry: a server that steps down is left for a new connection" {
         assert got == "ok; \n1 update lsid=A txn=1\n2 update lsid=A txn=1\n2 endSessions 1"
         // Not repeated, but the connection is still left.
         let many = play([[RS, LABELLED], [RS, DONE_ONE, DONE_ONE]], "", ["update many", "update"])?
-        assert many.starts_with("Error.Command { code: 10107, name: NotWritablePrimary, message: gone }; ok; \n1 update lsid=A\n2 update lsid=")
+        assert many.starts_with("Error.Command { code: 10107, name: NotWritablePrimary, message: gone, labels: [RetryableWriteError] }; ok; \n1 update lsid=A\n2 update lsid=")
     }
 }
 
@@ -234,14 +247,14 @@ test "retry: before MongoDB 4.4 the code decides, not a label" {
         assert got == "ok; \n1 update lsid=A txn=1\n2 update lsid=A txn=1"
         // Since 4.4 the same answer without the label is final.
         let modern = play([[RS, bare]], "", ["update"])?
-        assert modern == "Error.Command { code: 189, name: PrimarySteppedDown, message: down }; \n1 update lsid=A txn=1"
+        assert modern == "Error.Command { code: 189, name: PrimarySteppedDown, message: down, labels: [] }; \n1 update lsid=A txn=1"
     }
 }
 
 test "retry: other failures and other commands are not repeated" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let refused = play([[RS, UNLABELLED, DONE_ONE]], "", ["update"])?
-        assert refused == "Error.Command { code: 2, name: BadValue, message: no }; \n1 update lsid=A txn=1\n1 endSessions 1"
+        assert refused == "Error.Command { code: 2, name: BadValue, message: no, labels: [] }; \n1 update lsid=A txn=1\n1 endSessions 1"
         for what in ["update many", "delete many", "out"] {
             let got = play([[RS, ""], [RS, DONE_ONE]], "", [what.clone()])?
             assert got.starts_with("Error.Net")
@@ -285,9 +298,9 @@ test "retry: a second failure is reported, unless it says nothing was written" {
         let second = "{\"ok\":0,\"code\":91,\"codeName\":\"ShutdownInProgress\",\"errmsg\":\"bye\",\"errorLabels\":[\"RetryableWriteError\"]}"
         let untouched = "{\"ok\":0,\"code\":91,\"codeName\":\"ShutdownInProgress\",\"errmsg\":\"bye\",\"errorLabels\":[\"RetryableWriteError\",\"NoWritesPerformed\"]}"
         let got = play([[RS, LABELLED], [RS, second]], "", ["update"])?
-        assert got.starts_with("Error.Command { code: 91, name: ShutdownInProgress, message: bye }; ")
+        assert got.starts_with("Error.Command { code: 91, name: ShutdownInProgress, message: bye, labels: [RetryableWriteError] }; ")
         let kept = play([[RS, LABELLED], [RS, untouched]], "", ["update"])?
-        assert kept.starts_with("Error.Command { code: 10107, name: NotWritablePrimary, message: gone }; ")
+        assert kept.starts_with("Error.Command { code: 10107, name: NotWritablePrimary, message: gone, labels: [RetryableWriteError] }; ")
     }
 }
 
@@ -404,7 +417,7 @@ priv fn two_idle(dropped: str) -> str
                     .Ok(l) => client.check_in(l),
                     .Err(e) => { report.push("$e ") }
                 }
-                let done: Result<WriteResult, ClientError> = try client.update_one(Collection.of("db", "c"), parse("{}"), parse("{\"$$set\":{\"n\":1}}"))
+                let done: Result<WriteResult, ClientError> = try client.update_one(Namespace.of("db", "c"), parse("{}"), parse("{\"$$set\":{\"n\":1}}"))
                 report.push(outcome(done))
                 // Release a third connection that was never needed, so its task can finish.
                 let spare: Result<Transport, NetError> = try Transport.connect("127.0.0.1", port, deadline_after(1_000u64))

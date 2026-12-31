@@ -53,6 +53,22 @@ priv fn finishing(verb: str, concern: Option<mongo.bson.Document>, recovery: Opt
     with_document(move out, "recoveryToken", recovery)
 }
 
+/// What a function returned, and the connection it ran on.
+priv linear struct Ran<R> {
+    value: R,
+    connection: Connection,
+}
+
+/// Runs `work` with `connection` set aside for this task's operations.
+priv fn Client.lend_to_task<R>(c: Client, move lent: Connection, work: () -> R) -> Ran<R> needs { std.sys.Net } fails { ClientError } {
+    c.enter(move lent)
+    let value: R = work()
+    match move c.leave_task() {
+        .Some(connection) => Ran { value, connection },
+        .None => fail ClientError.Closed,
+    }
+}
+
 /// Puts a new connection in a transaction that already started, to commit or abort it.
 priv fn rejoin(mut connection: Connection, lsid: mongo.bson.Document, txn: u64) {
     connection.stamp = Option.Some(Stamp { lsid: lsid.clone(), txn })
@@ -198,7 +214,7 @@ priv fn pause_before(attempt: u64, until: u64) -> bool needs { std.sys.Clock, st
 }
 
 /// Runs `work` until it commits or cannot be tried again. `session` is the same for every attempt.
-priv fn Client.transact<T, E>(c: Client, mut session: Session, work: (mut Connection) -> Result<T, E>, options: TransactionOptions) -> Result<T, E>
+priv fn Client.transact<T, E>(c: Client, mut session: Session, work: () -> Result<T, E>, options: TransactionOptions) -> Result<T, E>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
@@ -228,7 +244,9 @@ priv fn Client.transact<T, E>(c: Client, mut session: Session, work: (mut Connec
         connection.tx = TxState.none()
         connection.tx.live = true
         connection.tx.read_concern = options.read_concern.clone()
-        let done: Result<T, E> = work(mut connection)
+        let ran: Ran<Result<T, E>> = c.lend_to_task(move connection, work)?
+        let Ran { value: done, connection: used } = move ran
+        let connection: Connection = move used
         let failed: Option<Error> = connection.tx.failed.clone()
         let transient: bool = connection.tx.transient
         if failed is .Some(cause) {
@@ -274,21 +292,25 @@ priv fn Client.transact<T, E>(c: Client, mut session: Session, work: (mut Connec
     fail ClientError.Closed
 }
 
-/// Runs `work` in a transaction. Every operation it does on `tx` happens at once when it returns
+/// Runs `work` in a transaction. Every operation this task does with the client or its collections
+/// while `work` runs is part of it, however deep the call: they all happen at once when it returns
 /// `Ok`, and none does when it returns `Err`, which is then returned as it is.
 ///
 /// `work` runs again when the failure is one that passes, such as a conflict with another
 /// transaction or a change of primary, so it should do nothing that cannot be repeated outside the
-/// database. Operations made on the client instead of on `tx` are not part of the transaction.
+/// database. A task forked inside `work` is not part of the transaction.
 ///
 /// If an operation failed and `work` returns `Ok` anyway, nothing is committed and the failure is
 /// `ClientError.Failed`. `ClientError.CommitUnknown` means the changes may or may not be there.
 ///
 /// It needs a replica set or a sharded cluster, and MongoDB 4.0 or later.
-pub fn Client.with_transaction<T, E>(c: Client, work: (mut Connection) -> Result<T, E>, options: TransactionOptions = TransactionOptions {}) -> Result<T, E>
+pub fn Client.with_transaction<T, E>(c: Client, work: () -> Result<T, E>, options: TransactionOptions = TransactionOptions {}) -> Result<T, E>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { ClientError }
 {
+    if c.in_transaction() {
+        fail ClientError.Failed { error: Error.InvalidArgument { reason: "this task is already in a transaction" } }
+    }
     if unacknowledged(options.write_concern) {
         fail ClientError.Failed { error: Error.InvalidArgument { reason: "transactions need an acknowledged write concern" } }
     }

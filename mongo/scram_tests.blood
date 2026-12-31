@@ -131,6 +131,6 @@ test "scram: a rejected password is the server's command error" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let no = "{\"ok\":0,\"code\":18,\"codeName\":\"AuthenticationFailed\",\"errmsg\":\"Authentication failed.\"}"
         let got = conversation([HELLO, step(SERVER_FIRST, false), no])?
-        assert got == "Error.Command { code: 18, name: AuthenticationFailed, message: Authentication failed. } after 2"
+        assert got == "Error.Command { code: 18, name: AuthenticationFailed, message: Authentication failed., labels: [] } after 2"
     }
 }

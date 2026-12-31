@@ -24,7 +24,10 @@ Tracked here so nothing depends on anyone's memory. Move an item to `CHANGELOG.m
       concern and read preference per call, `bulkWrite`, database-level `aggregate`, `explain`.
       `command` covers them meanwhile.
 - [ ] Explicit sessions, causal consistency and manual `commit` / `abort`.
-- [ ] A typed cursor, so each document decodes into a struct as it is read.
+- [ ] `with_options` on databases and collections (write concern, read concern, read preference),
+      `bulk_write` and change streams (`watch`).
+- [ ] A task forked inside `with_transaction` is outside it: Blood has no values that a task hands
+      down to the tasks it forks, and no way to forbid the fork.
 - [ ] Authentication follow-ups: SASLprep for non-ASCII passwords, `SCRAM-SHA-1` for old users,
       mechanism negotiation, X.509, AWS and OIDC.
 - [ ] Client: a waiting task keeps a carrier thread (about 254 in flight on a 12-core Mac).

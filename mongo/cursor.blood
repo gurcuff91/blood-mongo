@@ -98,6 +98,11 @@ pub fn Cursor.all(mut cur: Cursor, mut c: Connection) -> Vec<mongo.bson.Document
     out
 }
 
+/// Drops the cursor without telling the server, which already has.
+fn Cursor.abandon(move cur: Cursor) {
+    let Cursor { database, collection, id, batch, at, batch_size, comment } = move cur
+}
+
 /// Releases the cursor. A failure to tell the server is ignored: it drops idle cursors itself.
 pub fn Cursor.close(move cur: Cursor, mut c: Connection)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }

@@ -2,7 +2,7 @@
 /// values or a count instead of documents.
 namespace mongo
 
-priv fn modify_command(coll: Collection, filter: mongo.bson.Document, sort: Option<mongo.bson.Document>, projection: Option<mongo.bson.Document>) -> mongo.bson.Document {
+priv fn modify_command(coll: Namespace, filter: mongo.bson.Document, sort: Option<mongo.bson.Document>, projection: Option<mongo.bson.Document>) -> mongo.bson.Document {
     let command = command_for("findAndModify", coll).with("query", mongo.bson.Value.Document(filter.clone()))
     command = with_document(move command, "sort", sort)
     with_document(move command, "fields", projection)
@@ -38,7 +38,7 @@ priv fn modify(mut c: Connection, database: str, command: mongo.bson.Document) -
 ///
 /// A rejected write, such as a duplicate key, is `Error.Command`. After `Error.WriteConcern` the
 /// change has happened, but the document is not returned.
-pub fn Connection.find_one_and_update<U: Update>(mut c: Connection, coll: Collection, filter: mongo.bson.Document, change: U, options: FindOneAndUpdateOptions = FindOneAndUpdateOptions {}) -> Option<mongo.bson.Document>
+pub fn Connection.find_one_and_update<U: Update>(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, change: U, options: FindOneAndUpdateOptions = FindOneAndUpdateOptions {}) -> Option<mongo.bson.Document>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -52,7 +52,7 @@ pub fn Connection.find_one_and_update<U: Update>(mut c: Connection, coll: Collec
 
 /// Replaces the first match, keeping its `_id`, and returns it as [[Connection.find_one_and_update]]
 /// does.
-pub fn Connection.find_one_and_replace(mut c: Connection, coll: Collection, filter: mongo.bson.Document, replacement: mongo.bson.Document, options: FindOneAndReplaceOptions = FindOneAndReplaceOptions {}) -> Option<mongo.bson.Document>
+pub fn Connection.find_one_and_replace(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, replacement: mongo.bson.Document, options: FindOneAndReplaceOptions = FindOneAndReplaceOptions {}) -> Option<mongo.bson.Document>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -65,7 +65,7 @@ pub fn Connection.find_one_and_replace(mut c: Connection, coll: Collection, filt
 }
 
 /// Deletes the first match and returns it, `None` if nothing matched.
-pub fn Connection.find_one_and_delete(mut c: Connection, coll: Collection, filter: mongo.bson.Document, options: FindOneAndDeleteOptions = FindOneAndDeleteOptions {}) -> Option<mongo.bson.Document>
+pub fn Connection.find_one_and_delete(mut c: Connection, coll: Namespace, filter: mongo.bson.Document, options: FindOneAndDeleteOptions = FindOneAndDeleteOptions {}) -> Option<mongo.bson.Document>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -78,7 +78,7 @@ pub fn Connection.find_one_and_delete(mut c: Connection, coll: Collection, filte
 
 /// The different values of `field` among the documents matching `filter`. An array field counts
 /// each element. The server answers in one reply, so it fails above 16 MiB of values.
-pub fn Connection.distinct(mut c: Connection, coll: Collection, field: str, filter: mongo.bson.Document, options: DistinctOptions = DistinctOptions {}) -> Vec<mongo.bson.Value>
+pub fn Connection.distinct(mut c: Connection, coll: Namespace, field: str, filter: mongo.bson.Document, options: DistinctOptions = DistinctOptions {}) -> Vec<mongo.bson.Value>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -100,7 +100,7 @@ pub fn Connection.distinct(mut c: Connection, coll: Collection, field: str, filt
 
 /// How many documents the collection holds, from its metadata: fast, without a filter, and not
 /// exact on a sharded cluster or after an unclean shutdown. See [[Connection.count_documents]].
-pub fn Connection.estimated_document_count(mut c: Connection, coll: Collection, options: EstimatedCountOptions = EstimatedCountOptions {}) -> u64
+pub fn Connection.estimated_document_count(mut c: Connection, coll: Namespace, options: EstimatedCountOptions = EstimatedCountOptions {}) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
